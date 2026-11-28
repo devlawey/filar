@@ -114,6 +114,13 @@ pub struct AuditRecord {
     /// `proposal_id` of the originating `CommandProposed`, when known.
     #[serde(default)]
     pub proposal_id: Option<u64>,
+    /// Identifier of the process run that wrote the record (#700 review).
+    /// `session_id` is a process-local tab counter, so on its own it cannot
+    /// tell this run's first tab from an earlier run's first tab. Records
+    /// written before this field existed carry `None` and are never
+    /// attributed to a later run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// `hash` of the previous record in this file ([`GENESIS_HASH`] for
     /// the first one). Present only in chained journals (#697).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,6 +156,7 @@ impl AuditRecord {
             exit_code: None,
             duration_ms: None,
             proposal_id: None,
+            run_id: None,
             prev_hash: None,
             hash: None,
         }

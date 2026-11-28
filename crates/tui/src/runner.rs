@@ -1970,6 +1970,18 @@ async fn run_app(
     // [audit] section gates it: disabled (the default) writes nothing;
     // enabled with an unusable directory is a hard start-up error, not a
     // silent disable.
+    // One identifier per process run (#700 review): tab ids restart from 1
+    // on every launch, so the Ctrl+S session tail needs this to tell this
+    // run's records from an earlier run's records in the same journal.
+    let audit_run_id = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    app.audit_run_id = Some(audit_run_id.clone());
     let (audit_handle, audit_task) = if config.audit.enabled {
         let dir = config.audit.resolve_dir()?;
         // Both start-up sweeps do synchronous file I/O — offload them like
@@ -2020,7 +2032,7 @@ async fn run_app(
         )
         .with_hash_chain(config.audit.hash_chain);
         let (handle, task) =
-            crate::audit::spawn(writer, masking, config.risk_scorer.is_some());
+            crate::audit::spawn(writer, masking, config.risk_scorer.is_some(), audit_run_id);
         app.audit = Some(handle.clone());
         app.audit_dir = Some(dir.clone());
         (Some(handle), Some(task))

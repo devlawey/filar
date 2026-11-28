@@ -24,6 +24,10 @@ pub const EXPORT_TAIL: usize = 20;
 pub struct AuditViewer {
     /// Journal directory the records were loaded from.
     pub dir: PathBuf,
+    /// Which opening of the viewer this is (#700 review): load/export
+    /// results carry the generation they were started with, and a result
+    /// from an earlier opening is discarded instead of updating this one.
+    pub generation: u64,
     /// Loaded records, newest first.
     pub records: Vec<AuditRecord>,
     /// A load task is in flight.
@@ -50,6 +54,7 @@ impl AuditViewer {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
+            generation: 0,
             records: Vec::new(),
             loading: true,
             load_error: None,
@@ -125,10 +130,11 @@ pub fn decision_label(d: AuditDecision) -> &'static str {
 /// renderer cuts to the terminal width, exports keep it whole.
 pub fn format_record_line(r: &AuditRecord, sep: &str) -> String {
     // RFC 3339 second precision: "2026-01-02T03:04:05Z" → date + time.
-    let time = if r.ts.len() >= 19 {
-        format!("{} {}", &r.ts[..10], &r.ts[11..19])
-    } else {
-        r.ts.clone()
+    // Checked slices (#700 review): the journal is external input, and a
+    // multi-byte `ts` must render as-is, never panic on a byte boundary.
+    let time = match (r.ts.get(..10), r.ts.get(11..19)) {
+        (Some(date), Some(clock)) => format!("{date} {clock}"),
+        _ => r.ts.clone(),
     };
     let target = if r.target.name.is_empty() {
         r.target.kind.clone()
@@ -150,6 +156,10 @@ pub fn format_record_line(r: &AuditRecord, sep: &str) -> String {
 /// Load up to `limit` recent records from the journal directory, newest
 /// first, plus the first read problem encountered (if any).
 ///
+/// Records are ordered by timestamp across all files before the cut
+/// (#700 review): the writer may resume the base file after an indexed
+/// rollover (a chain-mode switch), so file order alone is not chronology.
+///
 /// Synchronous file I/O — callers on the runtime offload this via
 /// `spawn_blocking`. A file that cannot be read (a malformed line is an
 /// error, #696) is skipped with its error surfaced; the remaining files
@@ -159,28 +169,24 @@ pub fn load_recent(dir: &Path, limit: usize) -> (Vec<AuditRecord>, Option<String
         Ok(files) => files,
         Err(e) => return (Vec::new(), Some(e.to_string())),
     };
-    let mut out = Vec::new();
+    let mut all = Vec::new();
     let mut error = None;
-    for path in files.iter().rev() {
+    for path in &files {
         match filar_core::audit::read_records(path) {
-            Ok(records) => {
-                for r in records.into_iter().rev() {
-                    if out.len() >= limit {
-                        break;
-                    }
-                    out.push(r);
-                }
-            }
+            Ok(records) => all.extend(records),
             Err(e) => {
                 if error.is_none() {
                     error = Some(format!("{}: {e}", path.display()));
                 }
             }
         }
-        if out.len() >= limit {
-            break;
-        }
     }
+    // RFC 3339 UTC stamps of the writer sort lexicographically; a stable
+    // sort keeps file order for equal (or malformed) timestamps.
+    all.sort_by(|a, b| a.ts.cmp(&b.ts));
+    let start = all.len().saturating_sub(limit);
+    let mut out: Vec<AuditRecord> = all.split_off(start);
+    out.reverse();
     (out, error)
 }
 
@@ -229,10 +235,21 @@ pub fn export_records(base_dir: &Path, records: &[AuditRecord]) -> Result<PathBu
 /// The audit section appended to a Ctrl+S session export (#700): a link
 /// to the journal directory and the tail of this session's records.
 ///
+/// A record belongs to this session only when both its `session_id` and
+/// its `run_id` match (#700 review): tab ids are process-local counters,
+/// so an earlier run's first tab must not leak into this run's export.
+/// Records without a `run_id` (written before the field existed) are never
+/// attributed; `run_id == None` selects nothing.
+///
 /// `None` when the directory does not exist (nothing to link to) or
 /// cannot be listed — a journal problem must never fail the session
 /// export. Synchronous file I/O; offload via `spawn_blocking`.
-pub fn session_audit_section(dir: &Path, session_id: &str, tail: usize) -> Option<String> {
+pub fn session_audit_section(
+    dir: &Path,
+    session_id: &str,
+    run_id: Option<&str>,
+    tail: usize,
+) -> Option<String> {
     if !dir.is_dir() {
         return None;
     }
@@ -246,16 +263,18 @@ pub fn session_audit_section(dir: &Path, session_id: &str, tail: usize) -> Optio
     let mut own: Vec<AuditRecord> = Vec::new();
     for path in &files {
         match filar_core::audit::read_records(path) {
-            Ok(records) => own.extend(
-                records
-                    .into_iter()
-                    .filter(|r| r.session_id == session_id),
-            ),
+            Ok(records) => own.extend(records.into_iter().filter(|r| {
+                r.session_id == session_id
+                    && run_id.is_some_and(|run| r.run_id.as_deref() == Some(run))
+            })),
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "audit section: journal file skipped");
             }
         }
     }
+    // Chronological even when the writer resumed the base file after an
+    // indexed rollover (#700 review) — same rule as `load_recent`.
+    own.sort_by(|a, b| a.ts.cmp(&b.ts));
     let mut section = format!(
         "\n## Audit journal\n\nJournal directory: `{}`. View it in filar: F1, then A (read-only).\n\n",
         dir.display()
@@ -282,13 +301,19 @@ pub fn session_audit_section(dir: &Path, session_id: &str, tail: usize) -> Optio
 #[derive(Debug)]
 pub enum AuditViewMsg {
     /// The journal load finished: records newest-first, plus the first
-    /// read problem if any file or the directory itself failed.
+    /// read problem if any file or the directory itself failed. Carries
+    /// the viewer generation it was started for (#700 review).
     Loaded {
+        generation: u64,
         records: Vec<AuditRecord>,
         error: Option<String>,
     },
-    /// The export finished: the written path, or the error.
-    Exported(Result<String, String>),
+    /// The export finished: the written path, or the error. Carries the
+    /// viewer generation it was started for (#700 review).
+    Exported {
+        generation: u64,
+        result: Result<String, String>,
+    },
 }
 
 #[cfg(test)]
@@ -420,6 +445,16 @@ mod tests {
     }
 
     #[test]
+    fn line_format_survives_a_multibyte_timestamp() {
+        let mut r = record("1", "web-1", AuditDecision::Approved, "uptime");
+        // Long enough in bytes, but byte 10 sits inside a multi-byte char:
+        // the checked slices must fall back to the raw stamp, not panic.
+        r.ts = "2026-01-0\u{044f}T03:04:05Z".into();
+        let line = format_record_line(&r, "-");
+        assert!(line.starts_with("2026-01-0\u{044f}T03:04:05Z - "), "raw ts kept: {line}");
+    }
+
+    #[test]
     fn load_recent_is_newest_first_and_bounded() {
         let dir = tmp_dir("load");
         let mut w = AuditWriter::new(&dir);
@@ -453,6 +488,39 @@ mod tests {
         let (records, error) = load_recent(&dir, 100);
         assert_eq!(records.len(), 1, "the good file still loads");
         assert!(error.is_some_and(|e| e.contains("audit-2026-01-01.jsonl")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_recent_orders_records_when_the_writer_resumed_the_base_file() {
+        // A chain-mode switch rolls over to .1 and back (#696): the base
+        // file holds 01:00 and 03:00, .1 holds 02:00. File order alone
+        // would pick 02:00 as the newest — the timestamp order must win.
+        let dir = tmp_dir("resumed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |h: &str, cmd: &str| {
+            let mut r = record("1", "web-1", AuditDecision::Approved, cmd);
+            r.ts = format!("2026-01-02T{h}:00:00Z");
+            r.run_id = Some("run-a".into());
+            serde_json::to_string(&r).unwrap()
+        };
+        std::fs::write(
+            dir.join("audit-2026-01-02.jsonl"),
+            format!("{}\n{}\n", line("01", "echo first"), line("03", "echo last")),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("audit-2026-01-02.1.jsonl"),
+            format!("{}\n", line("02", "echo middle")),
+        )
+        .unwrap();
+        let (records, error) = load_recent(&dir, 1);
+        assert!(error.is_none());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].command, "echo last", "newest by ts, not by file");
+        let section = session_audit_section(&dir, "1", Some("run-a"), 1).unwrap();
+        assert!(section.contains("echo last"));
+        assert!(!section.contains("echo middle"), "tail is chronological too");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -508,25 +576,53 @@ mod tests {
         for i in 0..5 {
             let mut r = record("7", "web-1", AuditDecision::Approved, &format!("echo own-{i}"));
             r.ts = format!("2026-01-02T0{i}:00:00Z");
+            r.run_id = Some("run-a".into());
             w.append(&r, None).unwrap();
         }
-        let other = record("8", "web-1", AuditDecision::Denied, "echo foreign");
+        let mut other = record("8", "web-1", AuditDecision::Denied, "echo foreign");
+        other.run_id = Some("run-a".into());
         w.append(&other, None).unwrap();
 
-        let section = session_audit_section(&dir, "7", 2).unwrap();
+        let section = session_audit_section(&dir, "7", Some("run-a"), 2).unwrap();
         assert!(section.contains(&dir.display().to_string()), "links the directory");
         assert!(section.contains("echo own-3") && section.contains("echo own-4"));
         assert!(!section.contains("echo own-2"), "only the tail");
         assert!(!section.contains("echo foreign"), "other sessions stay out");
 
-        let empty = session_audit_section(&dir, "no-such-session", 2).unwrap();
+        let empty = session_audit_section(&dir, "no-such-session", Some("run-a"), 2).unwrap();
         assert!(empty.contains("No journal records for this session."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_section_excludes_earlier_runs_and_legacy_records() {
+        // Tab ids are process-local counters: an earlier run's tab "7" and
+        // a legacy record without run_id must never enter this run's tail.
+        let dir = tmp_dir("runs");
+        let mut w = AuditWriter::new(&dir);
+        let mut old = record("7", "web-1", AuditDecision::Approved, "echo old-run");
+        old.run_id = Some("run-earlier".into());
+        w.append(&old, None).unwrap();
+        let legacy = record("7", "web-1", AuditDecision::Approved, "echo legacy");
+        w.append(&legacy, None).unwrap();
+        let mut own = record("7", "web-1", AuditDecision::Approved, "echo this-run");
+        own.run_id = Some("run-a".into());
+        w.append(&own, None).unwrap();
+
+        let section = session_audit_section(&dir, "7", Some("run-a"), 10).unwrap();
+        assert!(section.contains("echo this-run"));
+        assert!(!section.contains("echo old-run"), "earlier run stays out");
+        assert!(!section.contains("echo legacy"), "unattributable record stays out");
+        assert!(section.contains("Last 1 record(s)"));
+
+        let none = session_audit_section(&dir, "7", None, 10).unwrap();
+        assert!(none.contains("No journal records for this session."), "no run id selects nothing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn session_section_is_none_without_a_journal_directory() {
         let dir = tmp_dir("sectionmissing").join("never-created");
-        assert!(session_audit_section(&dir, "1", 2).is_none());
+        assert!(session_audit_section(&dir, "1", Some("run-a"), 2).is_none());
     }
 }

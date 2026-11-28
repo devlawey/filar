@@ -696,6 +696,14 @@ pub struct App {
     /// Directory the audit journal lives in (#700): the resolved `[audit]`
     /// path when enabled, else the OS default. `None` when unknown.
     pub audit_dir: Option<std::path::PathBuf>,
+    /// Identifier of this process run for the audit journal (#700 review):
+    /// the collector stamps every record with it and Ctrl+S scopes the
+    /// session tail to it — tab ids alone repeat across runs. Set by the
+    /// runner; `None` means no record can be attributed to this run.
+    pub audit_run_id: Option<String>,
+    /// Counter of viewer openings (#700 review): load/export results from
+    /// an earlier opening are discarded, not applied to the current one.
+    audit_view_generation: u64,
     /// Where fleet hosts' passwords are looked up on entry (#436): the OS
     /// credential store in the app, an in-memory store in tests. With a
     /// `[secret_provider]` chain (#694) the runner prefetches the chain
@@ -1233,6 +1241,8 @@ impl App {
             audit_view: None,
             audit_view_tx: None,
             audit_dir: None,
+            audit_run_id: None,
+            audit_view_generation: 0,
             runbook_enabled: true,
             risk_scorer_on: false,
             risk_thresholds: (
@@ -4130,6 +4140,7 @@ impl App {
         // Audit-journal link + the tail of this session's records (#700).
         let audit_dir = self.audit_dir.clone();
         let audit_session_id = self.sessions[self.active].id.0.to_string();
+        let audit_run_id = self.audit_run_id.clone();
 
         // Arm the runbook before the save task is spawned (#401): the job
         // carries the same snapshot the `.md` is written from, so the two
@@ -4205,8 +4216,14 @@ impl App {
             // best-effort: a journal problem must not fail the export.
             if let Some(dir) = audit_dir {
                 let sid = audit_session_id.clone();
+                let run = audit_run_id.clone();
                 let section = tokio::task::spawn_blocking(move || {
-                    crate::audit_view::session_audit_section(&dir, &sid, crate::audit_view::EXPORT_TAIL)
+                    crate::audit_view::session_audit_section(
+                        &dir,
+                        &sid,
+                        run.as_deref(),
+                        crate::audit_view::EXPORT_TAIL,
+                    )
                 })
                 .await
                 .unwrap_or(None);
@@ -4263,6 +4280,11 @@ impl App {
             return;
         };
         let mut view = crate::audit_view::AuditViewer::new(dir.clone());
+        // A fresh generation (#700 review): results of tasks started for an
+        // earlier opening must not land on this one.
+        self.audit_view_generation += 1;
+        let generation = self.audit_view_generation;
+        view.generation = generation;
         match self.audit_view_tx.clone() {
             Some(tx) => {
                 tokio::spawn(async move {
@@ -4273,8 +4295,12 @@ impl App {
                     .unwrap_or_else(|e| {
                         (Vec::new(), Some(format!("audit load task failed: {e}")))
                     });
-                    tx.send(crate::audit_view::AuditViewMsg::Loaded { records, error })
-                        .ok();
+                    tx.send(crate::audit_view::AuditViewMsg::Loaded {
+                        generation,
+                        records,
+                        error,
+                    })
+                    .ok();
                 });
             }
             None => {
@@ -4289,20 +4315,33 @@ impl App {
     }
 
     /// Apply a viewer load/export result. A result that lands after the
-    /// viewer was closed is dropped — there is nothing to update.
+    /// viewer was closed is dropped — there is nothing to update. A result
+    /// from an earlier opening (generation mismatch, #700 review) is
+    /// dropped too: it must not replace this viewer's records or clear
+    /// its in-flight export flag.
     pub fn apply_audit_view_msg(&mut self, msg: crate::audit_view::AuditViewMsg) {
         use crate::audit_view::AuditViewMsg;
         let Some(view) = self.audit_view.as_mut() else {
             return;
         };
         match msg {
-            AuditViewMsg::Loaded { records, error } => {
+            AuditViewMsg::Loaded {
+                generation,
+                records,
+                error,
+            } => {
+                if generation != view.generation {
+                    return;
+                }
                 view.records = records;
                 view.loading = false;
                 view.load_error = error;
                 view.clamp_scroll();
             }
-            AuditViewMsg::Exported(result) => {
+            AuditViewMsg::Exported { generation, result } => {
+                if generation != view.generation {
+                    return;
+                }
                 view.exporting = false;
                 view.export_status = Some(match result {
                     Ok(path) => format!("Exported: {path}"),
@@ -4410,6 +4449,7 @@ impl App {
             Some(tx) => {
                 view.exporting = true;
                 view.export_status = None;
+                let generation = view.generation;
                 tokio::spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
                         crate::audit_view::export_records(&base_dir, &records)
@@ -4418,7 +4458,8 @@ impl App {
                     .map_err(|e| format!("audit export task failed: {e}"))
                     .and_then(|r| r)
                     .map(|p| p.display().to_string());
-                    tx.send(crate::audit_view::AuditViewMsg::Exported(result)).ok();
+                    tx.send(crate::audit_view::AuditViewMsg::Exported { generation, result })
+                        .ok();
                 });
             }
             None => {
@@ -16696,6 +16737,7 @@ mod tests {
                 AuditDecisionSource::User,
             );
             r.ts = "2026-01-02T03:04:05Z".into();
+            r.run_id = Some("run-test".into());
             w.append(&r, None).unwrap();
         }
     }
@@ -16796,6 +16838,7 @@ mod tests {
         write_audit_journal(&dir, &sid);
         write_audit_journal(&dir, "other-session");
         app.audit_dir = Some(dir.clone());
+        app.audit_run_id = Some("run-test".into());
         app.save_dir = Some(base.clone());
         app.runbook_enabled = false;
         let done = run_save_to_completion(&mut app).await;
@@ -16810,6 +16853,42 @@ mod tests {
         assert_eq!(text.matches("uptime").count(), 1, "{text}");
         let _ = tokio::fs::remove_dir_all(&dir).await;
         let _ = tokio::fs::remove_dir_all(&base).await;
+    }
+
+    #[test]
+    fn stale_viewer_results_are_discarded_by_generation() {
+        let dir = audit_tmp_dir("stale");
+        write_audit_journal(&dir, "1");
+        let mut app = App::new("local".into(), CommandConfirmMode::Always);
+        app.audit_dir = Some(dir.clone());
+        app.open_audit_view();
+        let generation = app.audit_view.as_ref().unwrap().generation;
+        assert_eq!(app.audit_view.as_ref().unwrap().records.len(), 2);
+        // A load from an earlier opening must not replace the records.
+        app.apply_audit_view_msg(crate::audit_view::AuditViewMsg::Loaded {
+            generation: generation - 1,
+            records: Vec::new(),
+            error: None,
+        });
+        assert_eq!(app.audit_view.as_ref().unwrap().records.len(), 2);
+        // An export result from an earlier opening must not land either.
+        app.audit_view.as_mut().unwrap().exporting = true;
+        app.apply_audit_view_msg(crate::audit_view::AuditViewMsg::Exported {
+            generation: generation - 1,
+            result: Ok("stale-path".into()),
+        });
+        let view = app.audit_view.as_ref().unwrap();
+        assert!(view.exporting, "the current export is still in flight");
+        assert!(view.export_status.is_none());
+        // The current generation still applies normally.
+        app.apply_audit_view_msg(crate::audit_view::AuditViewMsg::Exported {
+            generation,
+            result: Ok("fresh-path".into()),
+        });
+        let view = app.audit_view.as_ref().unwrap();
+        assert!(!view.exporting);
+        assert_eq!(view.export_status.as_deref(), Some("Exported: fresh-path"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

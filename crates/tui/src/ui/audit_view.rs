@@ -106,28 +106,43 @@ pub(crate) fn render_audit_view(f: &mut Frame, app: &App, area: Rect) {
     };
     f.render_widget(Paragraph::new(filter_line), chunks[0]);
 
-    // Row 1: loading / load problem / export outcome, whichever is live.
-    let status = if view.loading {
-        Some(("loading...".to_string(), app.theme.muted()))
+    // Row 1: load state and export state side by side — a load problem
+    // must not hide an export in flight or its outcome (#700 review).
+    let mut parts: Vec<(String, Style)> = Vec::new();
+    if view.loading {
+        parts.push(("loading...".to_string(), app.theme.muted()));
     } else if let Some(err) = &view.load_error {
-        Some((format!("load problem: {err}"), app.theme.warning_fg()))
-    } else if view.exporting {
-        Some(("exporting...".to_string(), app.theme.muted()))
+        parts.push((format!("load problem: {err}"), app.theme.warning_fg()));
+    }
+    if view.exporting {
+        parts.push(("exporting...".to_string(), app.theme.muted()));
     } else if let Some(status) = &view.export_status {
         let style = if status.starts_with("Exported") {
             app.theme.success_fg()
         } else {
             app.theme.warning_fg()
         };
-        Some((status.clone(), style))
-    } else {
-        None
-    };
-    if let Some((text, style)) = status {
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(cut_to_width(&text, inner_width), style))),
-            chunks[1],
-        );
+        parts.push((status.clone(), style));
+    }
+    if !parts.is_empty() {
+        let mut spans: Vec<Span> = Vec::new();
+        let mut left = inner_width;
+        for (i, (text, style)) in parts.iter().enumerate() {
+            if i > 0 {
+                if left <= 2 {
+                    break;
+                }
+                spans.push(Span::raw("  "));
+                left -= 2;
+            }
+            if left == 0 {
+                break;
+            }
+            let piece = cut_to_width(text, left);
+            left = left.saturating_sub(piece.width());
+            spans.push(Span::styled(piece, *style));
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), chunks[1]);
     }
 
     // The record rows, newest first from the scroll offset.
@@ -272,6 +287,31 @@ mod tests {
         for line in text.lines() {
             assert!(line.width() <= 40, "row wider than the terminal: {line:?}");
         }
+    }
+
+    #[test]
+    fn load_problem_does_not_hide_the_export_state() {
+        let mut app = app_with_view(vec![record(AuditDecision::Approved, "uptime")]);
+        {
+            let view = app.audit_view.as_mut().unwrap();
+            view.load_error = Some("1 file skipped".into());
+            view.exporting = true;
+        }
+        let mut t = Terminal::new(TestBackend::new(90, 15)).unwrap();
+        t.draw(|f| render_audit_view(f, &app, f.area())).unwrap();
+        let text = buffer_text(&t);
+        assert!(text.contains("load problem: 1 file skipped"));
+        assert!(text.contains("exporting..."), "export progress stays visible");
+
+        {
+            let view = app.audit_view.as_mut().unwrap();
+            view.exporting = false;
+            view.export_status = Some("Exported: C:\\tmp\\a.jsonl".into());
+        }
+        t.draw(|f| render_audit_view(f, &app, f.area())).unwrap();
+        let text = buffer_text(&t);
+        assert!(text.contains("load problem: 1 file skipped"));
+        assert!(text.contains("Exported:"), "export outcome stays visible");
     }
 
     #[test]

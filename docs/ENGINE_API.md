@@ -1034,6 +1034,7 @@ let _agent = builder.log_sources(sources);
 | `AgentEvent::CommandProposed` gained `confirm_mode`; new `AgentEvent::CommandRefused { proposal_id, reason }`; `ChainSecretProvider::links()` (#698 review) | `CommandProposed` patterns without `..` and hand-built literals need `confirm_mode`; `CommandRefused` breaks nothing — `AgentEvent` is `#[non_exhaustive]` | Add the agent's effective (tag-policy-floored) `confirm_mode`; handling `CommandRefused` is opt-in — add an arm only if you want to surface a gate refusal (no finish follows it) |
 | `fleet_view::FleetView` gained `source: OperationId`; `FleetView::build` takes the source composition id (#698 review) | `FleetView` literals without `..` need `source`; `build` callers need the extra argument | Pass the frozen composition the run was reopened from (the tab's fleet id); `operation` stays the fresh per-run id used for ordering and deduplication |
 | `filar_core::AuditConfig`, new field `Config::audit`; `audit::ensure_writable_dir`, `audit::apply_retention` (#699) | `Config` literals without `..Default::default()` need `audit`; the helpers are additive | Add `audit: AuditConfig::default()` (journal off); opt in with `enabled: true`. `validate()` names the offending field, `resolve_dir()` falls back to the OS data directory, `ensure_writable_dir` is a hard start-up check and `apply_retention` prunes old journal files (never the current day's) |
+| `audit::AuditRecord` gained `run_id: Option<String>` (#700 review) | `AuditRecord` literals without `..` need the field; readers are unaffected (`serde(default)`) | Add `run_id: None`, or stamp a per-process-run id when writing — `session_id` restarts each run, so the Ctrl+S session tail matches on `run_id` too |
 
 `CommandExecutor` and `LlmClient` are unchanged.
 
@@ -1257,8 +1258,12 @@ journal. Nothing leaves the machine: the writer only touches the file system.
   `destructive`, `decision` (`AuditDecision`: approved / denied / auto /
   cancelled), `decision_source` (`AuditDecisionSource`: user / allowlist /
   never / policy), `risk_score`, `arbiter_verdict`, `arbiter_reason`,
-  `arbiter_model`, `exit_code`, `duration_ms`, `proposal_id`. Optional fields
-  are `None` when the information was not available.
+  `arbiter_model`, `exit_code`, `duration_ms`, `proposal_id`, `run_id`
+  (#700 review — identifier of the process run that wrote the record;
+  `session_id` alone is a process-local tab counter and repeats across
+  runs). Optional fields are `None` when the information was not available;
+  records written before `run_id` existed carry `None` and the field is
+  omitted from their serialization, so chained journals stay verifiable.
 - `AuditWriter` — append-only writer. Files live in
   `dirs::data_local_dir()/filar/audit/` (`audit::default_dir()`), named
   `audit-<YYYY-MM-DD>.jsonl` from the record timestamp; when a file would

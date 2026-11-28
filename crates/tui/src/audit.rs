@@ -183,10 +183,14 @@ impl AuditHandle {
 ///
 /// `writer` is prepared by the caller from `[audit]` (#699): its directory,
 /// rollover size and hash-chain flag. The collector only appends through it.
+/// `run_id` identifies this process run (#700 review): every record is
+/// stamped with it so the Ctrl+S session tail can tell this run's tabs
+/// from an earlier run's tabs with the same process-local ids.
 pub fn spawn(
     writer: AuditWriter,
     provider: Arc<dyn SecretProvider>,
     scoring: bool,
+    run_id: String,
 ) -> (AuditHandle, tokio::task::JoinHandle<()>) {
     // Bounded (#698 review): an unbounded queue could grow without end if
     // the writer stalls; 1024 observations is far more than a turn produces.
@@ -195,13 +199,15 @@ pub fn spawn(
     let task = tokio::spawn(async move {
         let mut collector = AuditCollector::with_scoring(scoring);
         while let Some(input) = rx.recv().await {
-            for record in collector.handle(input) {
+            for mut record in collector.handle(input) {
+                record.run_id = Some(run_id.clone());
                 append_record(&writer, &provider, record).await;
             }
         }
         // Every sender is gone (shutdown): flush what is still in flight so
         // a quit never loses the last records (#698 review).
-        for record in collector.finish() {
+        for mut record in collector.finish() {
+            record.run_id = Some(run_id.clone());
             append_record(&writer, &provider, record).await;
         }
     });
@@ -1901,7 +1907,8 @@ mod tests {
         let provider = Arc::new(StaticSecretProvider::with_secrets(
             [("$FILAR_SECRET_TOKEN".to_string(), "hunter2-tui-secret".to_string())].into(),
         ));
-        let (handle, task) = spawn(AuditWriter::new(dir.clone()), provider, false);
+        let (handle, task) =
+            spawn(AuditWriter::new(dir.clone()), provider, false, "run-test".into());
         handle.send(proposed("1", 1, "curl -H 'Bearer hunter2-tui-secret' https://x"));
         handle.send(AuditInput::Audited {
             session_id: "1".into(),
