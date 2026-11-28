@@ -7,6 +7,9 @@
 //! and feeds load/export results back through [`AuditViewMsg`].
 
 use filar_core::audit::{AuditDecision, AuditRecord};
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 /// How many recent records the viewer loads, newest first.
@@ -169,25 +172,92 @@ pub fn load_recent(dir: &Path, limit: usize) -> (Vec<AuditRecord>, Option<String
         Ok(files) => files,
         Err(e) => return (Vec::new(), Some(e.to_string())),
     };
-    let mut all = Vec::new();
+    // Retain only the newest `limit` candidates while scanning (#700
+    // review): a large retained journal must not exhaust memory just to
+    // show 500 rows. A min-heap keyed by (ts, scan order) evicts the
+    // oldest candidate; the scan-order tie-break keeps the stable-sort
+    // behaviour for equal timestamps (later-scanned records win).
+    let mut heap: BinaryHeap<Reverse<Newest>> = BinaryHeap::new();
     let mut error = None;
+    let mut seq = 0u64;
     for path in &files {
-        match filar_core::audit::read_records(path) {
-            Ok(records) => all.extend(records),
+        match scan_newest(path, limit, &mut seq) {
+            Ok(file_heap) => {
+                heap.extend(file_heap);
+                while heap.len() > limit {
+                    heap.pop();
+                }
+            }
             Err(e) => {
                 if error.is_none() {
-                    error = Some(format!("{}: {e}", path.display()));
+                    error = Some(e);
                 }
             }
         }
     }
-    // RFC 3339 UTC stamps of the writer sort lexicographically; a stable
-    // sort keeps file order for equal (or malformed) timestamps.
-    all.sort_by(|a, b| a.ts.cmp(&b.ts));
-    let start = all.len().saturating_sub(limit);
-    let mut out: Vec<AuditRecord> = all.split_off(start);
-    out.reverse();
+    // Ascending by `Reverse<Newest>` is newest-first by (ts, scan order).
+    let out = heap
+        .into_sorted_vec()
+        .into_iter()
+        .map(|Reverse(n)| n.record)
+        .collect();
     (out, error)
+}
+
+/// A retained load candidate: timestamp order, scan order as tie-break.
+struct Newest {
+    ts: String,
+    seq: u64,
+    record: AuditRecord,
+}
+
+impl PartialEq for Newest {
+    fn eq(&self, other: &Self) -> bool {
+        self.ts == other.ts && self.seq == other.seq
+    }
+}
+
+impl Eq for Newest {}
+
+impl PartialOrd for Newest {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Newest {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.ts.cmp(&other.ts).then(self.seq.cmp(&other.seq))
+    }
+}
+
+/// Scan one journal file line by line, keeping at most `limit` newest
+/// records in a local min-heap. A malformed line discards the whole file
+/// (same contract as `read_records`); the caller merges the local heap
+/// only on success, so a bad file contributes nothing.
+fn scan_newest(
+    path: &Path,
+    limit: usize,
+    seq: &mut u64,
+) -> Result<BinaryHeap<Reverse<Newest>>, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut heap: BinaryHeap<Reverse<Newest>> = BinaryHeap::new();
+    for (i, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|e| format!("{}: {e}", path.display()))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let record: AuditRecord = serde_json::from_str(&line)
+            .map_err(|e| format!("{} line {}: {e}", path.display(), i + 1))?;
+        *seq += 1;
+        if limit > 0 {
+            heap.push(Reverse(Newest { ts: record.ts.clone(), seq: *seq, record }));
+            if heap.len() > limit {
+                heap.pop();
+            }
+        }
+    }
+    Ok(heap)
 }
 
 /// Write records (newest-first, as the viewer holds them) to a separate
@@ -521,6 +591,52 @@ mod tests {
         let section = session_audit_section(&dir, "1", Some("run-a"), 1).unwrap();
         assert!(section.contains("echo last"));
         assert!(!section.contains("echo middle"), "tail is chronological too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_recent_keeps_only_the_newest_candidates_across_files() {
+        // The bounded scan must still pick the globally newest records:
+        // base holds 01:00 and 04:00, .1 holds 02:00 and 03:00.
+        let dir = tmp_dir("bounded");
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |h: &str, cmd: &str| {
+            let mut r = record("1", "web-1", AuditDecision::Approved, cmd);
+            r.ts = format!("2026-01-02T{h}:00:00Z");
+            serde_json::to_string(&r).unwrap()
+        };
+        std::fs::write(
+            dir.join("audit-2026-01-02.jsonl"),
+            format!("{}\n{}\n", line("01", "echo a"), line("04", "echo d")),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("audit-2026-01-02.1.jsonl"),
+            format!("{}\n{}\n", line("02", "echo b"), line("03", "echo c")),
+        )
+        .unwrap();
+        let (records, error) = load_recent(&dir, 2);
+        assert!(error.is_none());
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].command, "echo d");
+        assert_eq!(records[1].command, "echo c");
+
+        // Equal timestamps keep the stable-sort behaviour: the
+        // later-scanned (indexed) file wins the single slot.
+        std::fs::write(
+            dir.join("audit-2026-01-02.jsonl"),
+            format!("{}\n", line("05", "echo same-base")),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("audit-2026-01-02.1.jsonl"),
+            format!("{}\n", line("05", "echo same-indexed")),
+        )
+        .unwrap();
+        let (records, error) = load_recent(&dir, 1);
+        assert!(error.is_none());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].command, "echo same-indexed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
