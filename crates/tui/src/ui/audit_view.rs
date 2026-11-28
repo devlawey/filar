@@ -127,6 +127,18 @@ pub(crate) fn render_audit_view(f: &mut Frame, app: &App, area: Rect) {
     if !parts.is_empty() {
         let mut spans: Vec<Span> = Vec::new();
         let mut left = inner_width;
+        // With both parts present the export part's share is reserved
+        // first: a long load error (it names the journal file) must not
+        // eat the whole row and hide the export again (#700 review).
+        let mut budgets: Vec<usize> = vec![inner_width; parts.len()];
+        if parts.len() == 2 && inner_width > 2 {
+            let avail = inner_width - 2;
+            let load_w = parts[0].0.width();
+            let export_w = parts[1].0.width();
+            let export_share = export_w.min((avail / 2).max(avail.saturating_sub(load_w)));
+            budgets[0] = avail - export_share;
+            budgets[1] = export_share;
+        }
         for (i, (text, style)) in parts.iter().enumerate() {
             if i > 0 {
                 if left <= 2 {
@@ -138,7 +150,7 @@ pub(crate) fn render_audit_view(f: &mut Frame, app: &App, area: Rect) {
             if left == 0 {
                 break;
             }
-            let piece = cut_to_width(text, left);
+            let piece = cut_to_width(text, left.min(budgets[i]));
             left = left.saturating_sub(piece.width());
             spans.push(Span::styled(piece, *style));
         }
@@ -312,6 +324,38 @@ mod tests {
         let text = buffer_text(&t);
         assert!(text.contains("load problem: 1 file skipped"));
         assert!(text.contains("Exported:"), "export outcome stays visible");
+    }
+
+    #[test]
+    fn long_load_error_still_leaves_room_for_the_export_status() {
+        let mut app = app_with_view(vec![record(AuditDecision::Approved, "uptime")]);
+        {
+            let view = app.audit_view.as_mut().unwrap();
+            view.load_error = Some("cannot read C:\\journal\\audit-2026-01-02.jsonl".into());
+            view.exporting = true;
+        }
+        let mut t = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        t.draw(|f| render_audit_view(f, &app, f.area())).unwrap();
+        let text = buffer_text(&t);
+        assert!(text.contains("exporting..."), "progress survives a long load error");
+
+        // Success and failure outcomes keep their reserved share too.
+        for (status, marker) in [
+            ("Exported: C:\\tmp\\audit-export-2026.jsonl", "Exported:"),
+            ("Export failed: disk full", "Export failed"),
+        ] {
+            {
+                let view = app.audit_view.as_mut().unwrap();
+                view.exporting = false;
+                view.export_status = Some(status.into());
+            }
+            t.draw(|f| render_audit_view(f, &app, f.area())).unwrap();
+            let text = buffer_text(&t);
+            assert!(text.contains(marker), "outcome hidden by the load error: {status}");
+            for line in text.lines() {
+                assert!(line.width() <= 40, "row wider than the terminal: {line:?}");
+            }
+        }
     }
 
     #[test]
