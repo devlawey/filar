@@ -114,6 +114,13 @@ pub struct AuditRecord {
     /// `proposal_id` of the originating `CommandProposed`, when known.
     #[serde(default)]
     pub proposal_id: Option<u64>,
+    /// Identifier of the process run that wrote the record (#700 review).
+    /// `session_id` is a process-local tab counter, so on its own it cannot
+    /// tell this run's first tab from an earlier run's first tab. Records
+    /// written before this field existed carry `None` and are never
+    /// attributed to a later run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// `hash` of the previous record in this file ([`GENESIS_HASH`] for
     /// the first one). Present only in chained journals (#697).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,6 +156,7 @@ impl AuditRecord {
             exit_code: None,
             duration_ms: None,
             proposal_id: None,
+            run_id: None,
             prev_hash: None,
             hash: None,
         }
@@ -281,10 +289,10 @@ fn days_in_month(y: i64, m: u32) -> u32 {
     }
 }
 
-/// Days since the epoch of the date in an `audit-<YYYY-MM-DD>[.<n>].jsonl`
-/// file name; `None` for a name that is not a journal file or whose date or
-/// suffix is malformed — such files are never deleted by retention.
-fn journal_file_days(name: &str) -> Option<i64> {
+/// Sort key of an `audit-<YYYY-MM-DD>[.<n>].jsonl` file name: days since
+/// the epoch plus the rollover index (0 for the base file). `None` for a
+/// name that is not a journal file or whose date or suffix is malformed.
+fn journal_file_key(name: &str) -> Option<(i64, u64)> {
     let rest = name.strip_prefix("audit-")?;
     let date = rest.get(..10)?;
     let b = date.as_bytes();
@@ -300,13 +308,64 @@ fn journal_file_days(name: &str) -> Option<i64> {
         return None;
     }
     let tail = &rest[10..];
-    if tail != ".jsonl" {
+    let index = if tail == ".jsonl" {
+        0
+    } else {
         let idx = tail.strip_prefix('.')?.strip_suffix(".jsonl")?;
         if idx.is_empty() || !idx.bytes().all(|c| c.is_ascii_digit()) {
             return None;
         }
+        idx.parse().ok()?
+    };
+    Some((days_from_civil(y, m, d), index))
+}
+
+/// Days since the epoch of the date in an `audit-<YYYY-MM-DD>[.<n>].jsonl`
+/// file name; `None` for a name that is not a journal file or whose date or
+/// suffix is malformed — such files are never deleted by retention.
+fn journal_file_days(name: &str) -> Option<i64> {
+    journal_file_key(name).map(|(days, _)| days)
+}
+
+/// List the well-formed journal files of `dir`, oldest first (#700).
+///
+/// Ordering is by the name's date, then the numeric rollover index —
+/// `audit-<date>.2.jsonl` comes before `audit-<date>.10.jsonl`. Files with
+/// malformed names are skipped (they are not journals filar wrote). A
+/// missing directory is an empty list, not an error: a viewer opening
+/// before the first write sees "no records". Unreadable directory entries
+/// are logged and skipped, like retention does.
+pub fn journal_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(CoreError::Other(format!(
+                "audit journal directory {} cannot be read: {e}",
+                dir.display()
+            )));
+        }
+    };
+    let mut keyed: Vec<((i64, u64), PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!(error = %e, "audit journal listing: directory entry not readable");
+                continue;
+            }
+        };
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(key) = journal_file_key(&name) {
+            keyed.push((key, path));
+        }
     }
-    Some(days_from_civil(y, m, d))
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(keyed.into_iter().map(|(_, path)| path).collect())
 }
 
 /// Delete journal files older than `retention_days` at start-up (#699).
@@ -1422,6 +1481,49 @@ mod tests {
         assert!(impossible.exists() && apr31.exists(), "impossible dates are malformed names");
         assert!(!leap_day.exists(), "a valid leap-day journal is pruned normally");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_files_orders_by_date_then_numeric_index() {
+        let dir = tmp_dir("jfiles");
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = [
+            "audit-2026-01-02.10.jsonl",
+            "audit-2026-01-01.jsonl",
+            "audit-2026-01-02.2.jsonl",
+            "audit-2026-01-02.jsonl",
+            "audit-2026-01-02.1.jsonl",
+            // Not journals filar wrote: malformed or foreign names.
+            "audit-2025-02-31.jsonl",
+            "audit-2026-01-03.jsonl.tmp",
+            "notes.txt",
+        ];
+        for n in names {
+            std::fs::write(dir.join(n), "{}").unwrap();
+        }
+        let files = journal_files(&dir).unwrap();
+        let listed: Vec<String> = files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                "audit-2026-01-01.jsonl",
+                "audit-2026-01-02.jsonl",
+                "audit-2026-01-02.1.jsonl",
+                "audit-2026-01-02.2.jsonl",
+                "audit-2026-01-02.10.jsonl",
+            ],
+            "oldest first, numeric index order, malformed names skipped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_files_missing_dir_is_empty() {
+        let dir = tmp_dir("jfilesmissing").join("never-created");
+        assert!(journal_files(&dir).unwrap().is_empty());
     }
 
     #[test]

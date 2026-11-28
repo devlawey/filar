@@ -29,6 +29,7 @@ pub fn interactive_grid_rows(total_height: u16) -> u16 {
 }
 
 mod bars;
+mod audit_view;
 mod chat;
 mod confirm;
 mod file_panels;
@@ -150,6 +151,11 @@ pub fn render(f: &mut Frame, app: &mut App) {
     if app.help_overlay_visible {
         let full = f.area();
         help::render_help_overlay(f, app, full);
+    }
+
+    // The read-only audit-journal viewer (#700), opened from help (F1, A).
+    if app.audit_view.is_some() {
+        audit_view::render_audit_view(f, app, f.area());
     }
 
     // Render host-selection overlay on top of everything if active.
@@ -300,6 +306,11 @@ fn render_interactive(f: &mut Frame, app: &mut App) {
     if app.help_overlay_visible {
         let full = f.area();
         help::render_help_overlay(f, app, full);
+    }
+
+    // The read-only audit-journal viewer (#700), opened from help (F1, A).
+    if app.audit_view.is_some() {
+        audit_view::render_audit_view(f, app, f.area());
     }
 
     // Render host-selection overlay on top of everything if active.
