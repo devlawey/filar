@@ -10,6 +10,8 @@
 pub mod app;
 /// Audit event collection into the local journal (#698).
 pub mod audit;
+/// Read-only audit-journal viewer and export helpers (#700).
+pub mod audit_view;
 pub mod confirmer;
 pub mod event;
 /// File panels (Ctrl+G): two-pane browsing of local and SSH filesystems.

@@ -1,0 +1,532 @@
+//! Read-only audit-journal viewer (#700): state, filters, line formatting
+//! and export helpers.
+//!
+//! The viewer never writes to the journal — it only reads the files the
+//! collector ([`crate::audit`]) appends to. Rendering lives in
+//! `ui::audit_view`; the app opens it from the help overlay (F1, then A)
+//! and feeds load/export results back through [`AuditViewMsg`].
+
+use filar_core::audit::{AuditDecision, AuditRecord};
+use std::path::{Path, PathBuf};
+
+/// How many recent records the viewer loads, newest first.
+pub const VIEW_RECORD_LIMIT: usize = 500;
+
+/// How many of the session's own records the Ctrl+S export appends as a
+/// tail under the journal link.
+pub const EXPORT_TAIL: usize = 20;
+
+/// State of the audit-journal overlay while it is open.
+///
+/// `records` is newest-first (the order the viewer shows and scrolls);
+/// exports reverse it back to chronological order.
+#[derive(Debug)]
+pub struct AuditViewer {
+    /// Journal directory the records were loaded from.
+    pub dir: PathBuf,
+    /// Loaded records, newest first.
+    pub records: Vec<AuditRecord>,
+    /// A load task is in flight.
+    pub loading: bool,
+    /// A load problem to surface (unreadable directory or file); records
+    /// from the remaining files are still shown.
+    pub load_error: Option<String>,
+    /// Index of the first visible row within the filtered list.
+    pub scroll: usize,
+    /// Decision filter, cycled with `d`. `None` = all decisions.
+    pub decision: Option<AuditDecision>,
+    /// Target substring filter (case-insensitive over kind, name, host).
+    pub target_query: String,
+    /// The target filter line being edited, if any (`t` opens it).
+    pub target_input: Option<String>,
+    /// An export task is in flight.
+    pub exporting: bool,
+    /// Outcome of the last export, shown in the overlay.
+    pub export_status: Option<String>,
+}
+
+impl AuditViewer {
+    /// A viewer about to load `dir`'s recent records.
+    pub fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            records: Vec::new(),
+            loading: true,
+            load_error: None,
+            scroll: 0,
+            decision: None,
+            target_query: String::new(),
+            target_input: None,
+            exporting: false,
+            export_status: None,
+        }
+    }
+
+    /// Whether a record passes the current decision and target filters.
+    pub fn matches(&self, r: &AuditRecord) -> bool {
+        if let Some(d) = self.decision {
+            if r.decision != d {
+                return false;
+            }
+        }
+        if !self.target_query.is_empty() {
+            let q = self.target_query.to_lowercase();
+            let hit = r.target.kind.to_lowercase().contains(&q)
+                || r.target.name.to_lowercase().contains(&q)
+                || r
+                    .target
+                    .host
+                    .as_deref()
+                    .is_some_and(|h| h.to_lowercase().contains(&q));
+            if !hit {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The records passing the filters, newest first.
+    pub fn filtered(&self) -> Vec<&AuditRecord> {
+        self.records.iter().filter(|r| self.matches(r)).collect()
+    }
+
+    /// Cycle the decision filter: all → approved → denied → cancelled → all.
+    pub fn cycle_decision(&mut self) {
+        self.decision = match self.decision {
+            None => Some(AuditDecision::Approved),
+            Some(AuditDecision::Approved) => Some(AuditDecision::Denied),
+            Some(AuditDecision::Denied) => Some(AuditDecision::Cancelled),
+            Some(_) => None,
+        };
+        self.scroll = 0;
+    }
+
+    /// Keep the scroll inside the filtered list (last row at the bottom).
+    pub fn clamp_scroll(&mut self) {
+        let max = self.filtered().len().saturating_sub(1);
+        self.scroll = self.scroll.min(max);
+    }
+}
+
+/// The lowercase decision label used in lines and filters.
+pub fn decision_label(d: AuditDecision) -> &'static str {
+    match d {
+        AuditDecision::Approved => "approved",
+        AuditDecision::Denied => "denied",
+        AuditDecision::Auto => "auto",
+        AuditDecision::Cancelled => "cancelled",
+    }
+}
+
+/// One record as the issue's line: «время · цель · решение · rating ·
+/// вердикт · команда». `sep` is the separator glyph (the theme's
+/// `middle_dot`, ASCII `-` on consoles without it); missing optional
+/// fields render as `-`. The command is never truncated here — the
+/// renderer cuts to the terminal width, exports keep it whole.
+pub fn format_record_line(r: &AuditRecord, sep: &str) -> String {
+    // RFC 3339 second precision: "2026-01-02T03:04:05Z" → date + time.
+    let time = if r.ts.len() >= 19 {
+        format!("{} {}", &r.ts[..10], &r.ts[11..19])
+    } else {
+        r.ts.clone()
+    };
+    let target = if r.target.name.is_empty() {
+        r.target.kind.clone()
+    } else {
+        format!("{}:{}", r.target.kind, r.target.name)
+    };
+    let rating = r
+        .risk_score
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let verdict = r.arbiter_verdict.as_deref().unwrap_or("-");
+    format!(
+        "{time} {sep} {target} {sep} {} {sep} {rating} {sep} {verdict} {sep} {}",
+        decision_label(r.decision),
+        r.command
+    )
+}
+
+/// Load up to `limit` recent records from the journal directory, newest
+/// first, plus the first read problem encountered (if any).
+///
+/// Synchronous file I/O — callers on the runtime offload this via
+/// `spawn_blocking`. A file that cannot be read (a malformed line is an
+/// error, #696) is skipped with its error surfaced; the remaining files
+/// still load, so one bad file does not blank the whole view.
+pub fn load_recent(dir: &Path, limit: usize) -> (Vec<AuditRecord>, Option<String>) {
+    let files = match filar_core::audit::journal_files(dir) {
+        Ok(files) => files,
+        Err(e) => return (Vec::new(), Some(e.to_string())),
+    };
+    let mut out = Vec::new();
+    let mut error = None;
+    for path in files.iter().rev() {
+        match filar_core::audit::read_records(path) {
+            Ok(records) => {
+                for r in records.into_iter().rev() {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    out.push(r);
+                }
+            }
+            Err(e) => {
+                if error.is_none() {
+                    error = Some(format!("{}: {e}", path.display()));
+                }
+            }
+        }
+        if out.len() >= limit {
+            break;
+        }
+    }
+    (out, error)
+}
+
+/// Write records (newest-first, as the viewer holds them) to a separate
+/// `audit-export-<timestamp>.jsonl` under `base_dir`, in chronological
+/// order. The journal itself is never touched.
+///
+/// Records were masked when the collector wrote them (#698), so the
+/// export carries no secret values either. A name collision gets a
+/// numeric suffix; the file is created exclusively, never overwritten.
+pub fn export_records(base_dir: &Path, records: &[AuditRecord]) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(base_dir)
+        .map_err(|e| format!("cannot create export directory {}: {e}", base_dir.display()))?;
+    let mut data = String::new();
+    for r in records.iter().rev() {
+        let line = serde_json::to_string(r).map_err(|e| format!("cannot serialize record: {e}"))?;
+        data.push_str(&line);
+        data.push('\n');
+    }
+    let stamp = filar_core::audit::now_rfc3339().replace(':', "-");
+    for n in 0..1000u32 {
+        let name = if n == 0 {
+            format!("audit-export-{stamp}.jsonl")
+        } else {
+            format!("audit-export-{stamp}.{n}.jsonl")
+        };
+        let path = base_dir.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                file.write_all(data.as_bytes())
+                    .map_err(|e| format!("cannot write export {}: {e}", path.display()))?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create export {}: {e}", path.display())),
+        }
+    }
+    Err("too many export files with the same timestamp".to_string())
+}
+
+/// The audit section appended to a Ctrl+S session export (#700): a link
+/// to the journal directory and the tail of this session's records.
+///
+/// `None` when the directory does not exist (nothing to link to) or
+/// cannot be listed — a journal problem must never fail the session
+/// export. Synchronous file I/O; offload via `spawn_blocking`.
+pub fn session_audit_section(dir: &Path, session_id: &str, tail: usize) -> Option<String> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let files = match filar_core::audit::journal_files(dir) {
+        Ok(files) => files,
+        Err(e) => {
+            tracing::warn!(error = %e, "audit section: journal directory not listable");
+            return None;
+        }
+    };
+    let mut own: Vec<AuditRecord> = Vec::new();
+    for path in &files {
+        match filar_core::audit::read_records(path) {
+            Ok(records) => own.extend(
+                records
+                    .into_iter()
+                    .filter(|r| r.session_id == session_id),
+            ),
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "audit section: journal file skipped");
+            }
+        }
+    }
+    let mut section = format!(
+        "\n## Audit journal\n\nJournal directory: `{}`. View it in filar: F1, then A (read-only).\n\n",
+        dir.display()
+    );
+    if own.is_empty() {
+        section.push_str("No journal records for this session.\n");
+    } else {
+        let start = own.len().saturating_sub(tail);
+        section.push_str(&format!(
+            "Last {} record(s) of this session:\n\n```text\n",
+            own.len() - start
+        ));
+        for r in &own[start..] {
+            section.push_str(&format_record_line(r, "·"));
+            section.push('\n');
+        }
+        section.push_str("```\n");
+    }
+    Some(section)
+}
+
+/// Results of the viewer's background tasks, sent to the app through the
+/// runner's channel (the `save_tx` pattern).
+#[derive(Debug)]
+pub enum AuditViewMsg {
+    /// The journal load finished: records newest-first, plus the first
+    /// read problem if any file or the directory itself failed.
+    Loaded {
+        records: Vec<AuditRecord>,
+        error: Option<String>,
+    },
+    /// The export finished: the written path, or the error.
+    Exported(Result<String, String>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use filar_core::audit::{AuditDecisionSource, AuditTarget, AuditWriter};
+    use filar_core::StaticSecretProvider;
+
+    fn tmp_dir(label: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "filar-audit-view-{label}-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn record(session: &str, target: &str, decision: AuditDecision, command: &str) -> AuditRecord {
+        let mut r = AuditRecord::new(
+            session,
+            AuditTarget {
+                kind: "ssh".into(),
+                name: target.into(),
+                host: Some("10.0.0.1".into()),
+                tags: vec![],
+            },
+            command,
+            decision,
+            AuditDecisionSource::User,
+        );
+        r.ts = "2026-01-02T03:04:05Z".into();
+        r
+    }
+
+    fn viewer_with(records: Vec<AuditRecord>) -> AuditViewer {
+        let mut v = AuditViewer::new(PathBuf::from("unused"));
+        v.records = records;
+        v.loading = false;
+        v
+    }
+
+    #[test]
+    fn decision_filter_selects_only_matching_records() {
+        let mut v = viewer_with(vec![
+            record("1", "web-1", AuditDecision::Denied, "rm -rf /srv"),
+            record("1", "web-1", AuditDecision::Approved, "uptime"),
+            record("1", "web-1", AuditDecision::Cancelled, "sleep 60"),
+            record("1", "web-1", AuditDecision::Auto, "ls"),
+        ]);
+        assert_eq!(v.filtered().len(), 4, "no filter shows everything");
+        v.decision = Some(AuditDecision::Denied);
+        let f = v.filtered();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].command, "rm -rf /srv");
+        v.decision = Some(AuditDecision::Cancelled);
+        assert_eq!(v.filtered()[0].command, "sleep 60");
+    }
+
+    #[test]
+    fn decision_cycle_visits_the_issue_filters_and_resets() {
+        let mut v = viewer_with(vec![]);
+        v.scroll = 5;
+        v.cycle_decision();
+        assert_eq!(v.decision, Some(AuditDecision::Approved));
+        assert_eq!(v.scroll, 0, "a new filter starts at the top");
+        v.cycle_decision();
+        assert_eq!(v.decision, Some(AuditDecision::Denied));
+        v.cycle_decision();
+        assert_eq!(v.decision, Some(AuditDecision::Cancelled));
+        v.cycle_decision();
+        assert_eq!(v.decision, None);
+    }
+
+    #[test]
+    fn target_filter_matches_kind_name_and_host_case_insensitively() {
+        let mut v = viewer_with(vec![
+            record("1", "web-1", AuditDecision::Approved, "uptime"),
+            record("1", "db-1", AuditDecision::Approved, "vacuum"),
+        ]);
+        v.records[1].target.host = Some("192.168.7.7".into());
+        v.target_query = "WEB".into();
+        assert_eq!(v.filtered().len(), 1);
+        assert_eq!(v.filtered()[0].target.name, "web-1");
+        v.target_query = "192.168.7".into();
+        assert_eq!(v.filtered()[0].target.name, "db-1", "host matches too");
+        v.target_query = "ssh".into();
+        assert_eq!(v.filtered().len(), 2, "kind matches too");
+        v.target_query = "no-such-target".into();
+        assert!(v.filtered().is_empty());
+    }
+
+    #[test]
+    fn filters_combine() {
+        let mut v = viewer_with(vec![
+            record("1", "web-1", AuditDecision::Denied, "rm -rf /srv"),
+            record("1", "db-1", AuditDecision::Denied, "drop table"),
+            record("1", "web-1", AuditDecision::Approved, "uptime"),
+        ]);
+        v.decision = Some(AuditDecision::Denied);
+        v.target_query = "web".into();
+        let f = v.filtered();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].command, "rm -rf /srv");
+    }
+
+    #[test]
+    fn line_format_carries_all_six_fields() {
+        let mut r = record("1", "web-1", AuditDecision::Denied, "systemctl restart nginx");
+        r.risk_score = Some(42);
+        r.arbiter_verdict = Some("MISMATCH".into());
+        let line = format_record_line(&r, "·");
+        assert_eq!(
+            line,
+            "2026-01-02 03:04:05 · ssh:web-1 · denied · 42 · MISMATCH · systemctl restart nginx"
+        );
+    }
+
+    #[test]
+    fn line_format_marks_missing_optionals_and_short_ts() {
+        let mut r = record("1", "web-1", AuditDecision::Approved, "uptime");
+        r.ts = "not-a-timestamp".into();
+        r.target.name = String::new();
+        let line = format_record_line(&r, "-");
+        assert_eq!(line, "not-a-timestamp - ssh - approved - - - - - uptime");
+    }
+
+    #[test]
+    fn load_recent_is_newest_first_and_bounded() {
+        let dir = tmp_dir("load");
+        let mut w = AuditWriter::new(&dir);
+        for day in ["2026-01-01", "2026-01-02"] {
+            for h in ["01", "02", "03"] {
+                let mut r = record("1", "web-1", AuditDecision::Approved, &format!("echo {day}-{h}"));
+                r.ts = format!("{day}T{h}:00:00Z");
+                w.append(&r, None).unwrap();
+            }
+        }
+        let (records, error) = load_recent(&dir, 4);
+        assert!(error.is_none());
+        let commands: Vec<&str> = records.iter().map(|r| r.command.as_str()).collect();
+        assert_eq!(
+            commands,
+            ["echo 2026-01-02-03", "echo 2026-01-02-02", "echo 2026-01-02-01", "echo 2026-01-01-03"],
+            "newest first across files, cut at the limit"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_recent_surfaces_a_bad_file_but_keeps_the_rest() {
+        let dir = tmp_dir("loadbad");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("audit-2026-01-01.jsonl"), "not json\n").unwrap();
+        let mut w = AuditWriter::new(&dir);
+        let mut r = record("1", "web-1", AuditDecision::Approved, "uptime");
+        r.ts = "2026-01-02T03:04:05Z".into();
+        w.append(&r, None).unwrap();
+        let (records, error) = load_recent(&dir, 100);
+        assert_eq!(records.len(), 1, "the good file still loads");
+        assert!(error.is_some_and(|e| e.contains("audit-2026-01-01.jsonl")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_writes_masked_records_chronologically() {
+        let dir = tmp_dir("export");
+        let provider = StaticSecretProvider::with_secrets(
+            [("$FILAR_SECRET_TOKEN".to_string(), "hunter2-export-secret".to_string())].into(),
+        );
+        let mut w = AuditWriter::new(&dir);
+        for (h, cmd) in [
+            ("01", "curl -H 'Bearer hunter2-export-secret' https://api.example.com"),
+            ("02", "echo done"),
+        ] {
+            let mut r = record("1", "web-1", AuditDecision::Approved, cmd);
+            r.ts = format!("2026-01-02T{h}:00:00Z");
+            w.append(&r, Some(&provider)).unwrap();
+        }
+        let (records, _) = load_recent(&dir, 100);
+        let out_dir = tmp_dir("exportout");
+        let path = export_records(&out_dir, &records).unwrap();
+        assert!(path.file_name().unwrap().to_string_lossy().starts_with("audit-export-"));
+        let data = std::fs::read_to_string(&path).unwrap();
+        assert!(!data.contains("hunter2-export-secret"), "export must stay masked");
+        assert!(data.contains("FILAR_SECRET_TOKEN"), "mask names the slot");
+        let lines: Vec<AuditRecord> = data
+            .lines()
+            .map(|l| AuditRecord::parse_line(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ts < lines[1].ts, "export is chronological");
+        // The journal itself is untouched by the export.
+        assert!(path.parent() != Some(dir.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn export_never_overwrites_an_existing_file() {
+        let out_dir = tmp_dir("exportcollide");
+        let records = vec![record("1", "web-1", AuditDecision::Approved, "uptime")];
+        let p1 = export_records(&out_dir, &records).unwrap();
+        let p2 = export_records(&out_dir, &records).unwrap();
+        assert_ne!(p1, p2, "a same-second export gets its own file");
+        assert!(p1.exists() && p2.exists());
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn session_section_links_the_journal_and_tails_only_this_session() {
+        let dir = tmp_dir("section");
+        let mut w = AuditWriter::new(&dir);
+        for i in 0..5 {
+            let mut r = record("7", "web-1", AuditDecision::Approved, &format!("echo own-{i}"));
+            r.ts = format!("2026-01-02T0{i}:00:00Z");
+            w.append(&r, None).unwrap();
+        }
+        let other = record("8", "web-1", AuditDecision::Denied, "echo foreign");
+        w.append(&other, None).unwrap();
+
+        let section = session_audit_section(&dir, "7", 2).unwrap();
+        assert!(section.contains(&dir.display().to_string()), "links the directory");
+        assert!(section.contains("echo own-3") && section.contains("echo own-4"));
+        assert!(!section.contains("echo own-2"), "only the tail");
+        assert!(!section.contains("echo foreign"), "other sessions stay out");
+
+        let empty = session_audit_section(&dir, "no-such-session", 2).unwrap();
+        assert!(empty.contains("No journal records for this session."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_section_is_none_without_a_journal_directory() {
+        let dir = tmp_dir("sectionmissing").join("never-created");
+        assert!(session_audit_section(&dir, "1", 2).is_none());
+    }
+}

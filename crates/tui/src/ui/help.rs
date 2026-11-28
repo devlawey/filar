@@ -60,6 +60,12 @@ pub(crate) fn help_registry() -> Vec<HelpEntry> {
             section: "Help",
             available: |_| true,
         },
+        HelpEntry {
+            key: "F1: A",
+            desc: "Audit journal viewer: recent records, filters by decision and target, export (read-only)",
+            section: "Help",
+            available: |m| m != AppMode::PasswordInput,
+        },
         // ── Modes ─────────────────────────────────────────────────────
         HelpEntry {
             key: "^T",

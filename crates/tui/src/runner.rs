@@ -2022,8 +2022,12 @@ async fn run_app(
         let (handle, task) =
             crate::audit::spawn(writer, masking, config.risk_scorer.is_some());
         app.audit = Some(handle.clone());
+        app.audit_dir = Some(dir.clone());
         (Some(handle), Some(task))
     } else {
+        // The viewer (#700) is read-only: with the journal disabled it may
+        // still show files earlier runs left in the default directory.
+        app.audit_dir = filar_core::audit::default_dir().ok();
         (None, None)
     };
     // Fleet hosts' own passwords come from the OS credential store (#436).
@@ -2080,6 +2084,11 @@ async fn run_app(
     // The runner keeps a clone of its own: the runbook task it spawns after a
     // `Done` reports back through this same channel (#401).
     app.save_tx = Some(save_tx.clone());
+
+    // Channel for the audit viewer's load/export results (#700).
+    let (audit_view_tx, mut audit_view_rx) =
+        tokio::sync::mpsc::unbounded_channel::<crate::audit_view::AuditViewMsg>();
+    app.audit_view_tx = Some(audit_view_tx);
 
     // Replay plans extracted from runbooks (#668).
     let (replay_plan_tx, mut replay_plan_rx) =
@@ -2290,6 +2299,16 @@ async fn run_app(
                         &config.secret_provider,
                         &save_tx,
                     );
+                }
+                needs_redraw = true;
+            }
+
+            // Audit-viewer load/export results (#700): same pattern as the
+            // save channel — the overlay updates while the user is idle.
+            Some(msg) = audit_view_rx.recv() => {
+                app.apply_audit_view_msg(msg);
+                while let Ok(m) = audit_view_rx.try_recv() {
+                    app.apply_audit_view_msg(m);
                 }
                 needs_redraw = true;
             }

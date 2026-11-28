@@ -1288,6 +1288,9 @@ journal. Nothing leaves the machine: the writer only touches the file system.
   collector does exactly that (#698, see below).
 - `audit::read_records(path)` reads a file back in order; a malformed line
   is an error naming its number.
+- `audit::journal_files(dir)` lists the well-formed journal files of a
+  directory, oldest first (date, then numeric rollover index); a missing
+  directory is an empty list, malformed names are skipped (#700).
 
 ```rust
 use filar_core::{AuditDecision, AuditDecisionSource, AuditRecord, AuditTarget, AuditWriter};
