@@ -500,6 +500,10 @@ impl KubeAgent {
         }
         tools.extend(self.write_tools());
         let mut missing_explanations = 0;
+        // Calls proposed in this turn (#753): tool name + arguments without
+        // the explanation.
+        let mut proposed: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
 
         for _ in 0..MAX_ITERATIONS {
             let request = ChatRequest {
@@ -555,15 +559,90 @@ impl KubeAgent {
                 missing_explanations = 0;
             }
 
+            // Once the agent is caught repeating itself (#753) the rest of
+            // the batch is answered without running anything.
+            let mut stop: Option<crate::LoopStop> = None;
             for call in &response.tool_calls {
+                if stop.is_some() {
+                    messages.push(ChatMessage::tool(
+                        &call.id,
+                        "Not executed: the agent is repeating itself; the turn is stopping.".to_string(),
+                    ));
+                    continue;
+                }
                 let reply = self.process_tool_call(call, &messages, scores).await?;
                 messages.push(reply);
+                let key = kube_repeat_key(call);
+                let times = proposed.entry(key.clone()).or_insert(0);
+                *times += 1;
+                if *times >= crate::agent::LOOP_REPEAT_THRESHOLD {
+                    stop = Some(crate::LoopStop::Repeating {
+                        command: crate::agent::display_command(&key),
+                        times: *times,
+                    });
+                }
+            }
+            if let Some(stop) = stop {
+                return self
+                    .stop_with_summary(stop, &mut messages, crate::agent::NUDGE_REPEATING)
+                    .await;
             }
         }
 
-        Err(CoreError::Other(format!(
-            "Kubernetes agent loop exceeded maximum iterations ({MAX_ITERATIONS})"
-        )))
+        let stop = crate::LoopStop::IterationLimit { max: MAX_ITERATIONS };
+        self.stop_with_summary(stop, &mut messages, crate::agent::NUDGE_ITERATION_LIMIT)
+            .await
+    }
+
+    /// End a turn the agent did not finish on its own (#753): the one-line
+    /// [`AgentEvent::LoopStopped`], then one request with no tools whose
+    /// text is the answer. A failed request still ends the turn (with the
+    /// line alone); a cancellation stays a cancellation.
+    async fn stop_with_summary(
+        &self,
+        stop: crate::LoopStop,
+        messages: &mut Vec<ChatMessage>,
+        nudge: &str,
+    ) -> Result<String> {
+        self.emit(AgentEvent::LoopStopped(stop));
+        messages.push(ChatMessage::user(nudge));
+        let request = ChatRequest {
+            messages: messages.clone(),
+            tools: Vec::new(),
+        };
+        let response = if let Some(sink) = &self.event_sink {
+            let sink = sink.clone();
+            let on_delta = move |delta: String| sink(AgentEvent::TextDelta(delta));
+            self.cancellable(self.llm.chat_stream(&request, &on_delta)).await
+        } else {
+            self.cancellable(self.llm.chat(&request)).await
+        };
+        match response {
+            Ok(response) => {
+                if let Some(usage) = &response.usage {
+                    self.emit(AgentEvent::TokenUsage {
+                        tokens_in: usage.prompt_tokens.unwrap_or(0),
+                        tokens_out: usage.completion_tokens.unwrap_or(0),
+                        cost: usage.cost,
+                        model: response.model.clone(),
+                        arbiter: false,
+                    });
+                }
+                Ok(response.text)
+            }
+            Err(e)
+                if self
+                    .cancellation
+                    .as_ref()
+                    .is_some_and(|token| token.is_cancelled()) =>
+            {
+                Err(e)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "summary after a stopped Kubernetes loop failed");
+                Ok(String::new())
+            }
+        }
     }
 
     /// One model tool call: parse it, put it through the confirmation gate
@@ -1135,6 +1214,16 @@ fn explanation_error(call: &ToolCall) -> Option<String> {
     }
 }
 
+/// The key a Kubernetes tool call is counted under for repeat detection
+/// (#753): the tool name and its arguments without the explanation.
+fn kube_repeat_key(call: &ToolCall) -> String {
+    let mut args = call.arguments.clone();
+    if let Some(map) = args.as_object_mut() {
+        map.remove("explanation");
+    }
+    format!("{} {}", call.name, args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1280,6 +1369,69 @@ mod tests {
         let events = events.lock().unwrap().clone();
         let audited_before = confirmer.audited_before.lock().unwrap().clone();
         (events, audited_before)
+    }
+
+    /// #753: the same Kubernetes call three times ends the turn with a
+    /// tool-less summary; no fourth call runs.
+    #[tokio::test]
+    async fn a_repeated_kubernetes_call_stops_the_turn_after_three() {
+        let events: Arc<Mutex<Vec<AgentEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let confirmer = Arc::new(RecordingConfirmer {
+            events: Arc::clone(&events),
+            audited_before: Mutex::new(Vec::new()),
+        });
+        let sink_events = Arc::clone(&events);
+        let sink: EventSink = Arc::new(move |event| sink_events.lock().unwrap().push(event));
+        let llm = ScriptedLlm::new(vec![
+            get_pods(),
+            get_pods(),
+            get_pods(),
+            ChatResponse::text("The pod list does not change; what should I look at?"),
+            get_pods(),
+        ]);
+        let agent = KubeAgent::new(
+            Arc::clone(&llm) as Arc<dyn LlmClient>,
+            executor(MockCluster::default()),
+            target(),
+            Some("shop".into()),
+            Arc::clone(&confirmer) as Arc<dyn CommandConfirmer>,
+            CommandConfirmMode::Always,
+            Vec::new(),
+        )
+        .event_sink(sink);
+        let answer = agent.run("show pods", &[]).await.unwrap();
+        assert!(answer.contains("what should I look at"), "{answer}");
+        assert_eq!(confirmer.audited_before.lock().unwrap().len(), 3, "no fourth call");
+        let stops: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::LoopStopped(stop) => Some(stop.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(stops.as_slice(), [crate::LoopStop::Repeating { times: 3, .. }]),
+            "{stops:?}"
+        );
+        let requests = llm.requests.lock().unwrap();
+        assert!(requests.last().unwrap().tools.is_empty(), "the summary has no tools");
+    }
+
+    #[test]
+    fn the_kubernetes_repeat_key_ignores_the_explanation() {
+        let a = ToolCall {
+            id: "1".into(),
+            name: "k8s_get".into(),
+            arguments: serde_json::json!({"kind": "Pod", "explanation": "first"}),
+        };
+        let b = ToolCall {
+            id: "2".into(),
+            name: "k8s_get".into(),
+            arguments: serde_json::json!({"kind": "Pod", "explanation": "second wording"}),
+        };
+        assert_eq!(kube_repeat_key(&a), kube_repeat_key(&b));
     }
 
     #[tokio::test]

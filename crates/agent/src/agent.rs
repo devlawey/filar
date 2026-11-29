@@ -42,6 +42,25 @@ const DEFAULT_MAX_OUTPUT_CHARS: usize = 10_000;
 /// Maximum number of retries for missing explanation in Explain mode.
 const MAX_MISSING_EXPLANATION_RETRIES: u32 = 2;
 
+/// How many times one turn may propose the same command before the loop
+/// stops and asks the model to summarise instead (#753).
+pub(crate) const LOOP_REPEAT_THRESHOLD: usize = 3;
+
+/// Display length of a repeated command in [`crate::LoopStop::line`].
+const LOOP_COMMAND_DISPLAY_CHARS: usize = 80;
+
+/// Sent to the model when it repeats a command (#753). The next request has
+/// no tools, so the turn ends with text.
+pub(crate) const NUDGE_REPEATING: &str = "[filar] You have proposed the same command several times in this turn \
+and are going in circles. Stop running commands. Tell the user, briefly and in their language: \
+what you tried, what you observed, why you think it did not work, and ask how to proceed.";
+
+/// Sent to the model when the turn runs out of iterations (#753). The next
+/// request has no tools, so the turn ends with text.
+pub(crate) const NUDGE_ITERATION_LIMIT: &str = "[filar] This turn has used all of its steps. Do not run \
+anything else. Tell the user, briefly and in their language: what was done, what did not work \
+and why, and what you suggest next.";
+
 /// Sent to the model when its answer announced an action ("Let me check:")
 /// but carried no tool call — once per run (#525).
 const NUDGE_ANNOUNCED_ACTION: &str = "[filar] Your previous message announced an action but ended \
@@ -66,6 +85,27 @@ fn announces_unperformed_action(text: &str) -> bool {
         return false;
     }
     trimmed.ends_with(':') || trimmed.ends_with('：')
+}
+
+/// The key a tool call is counted under for repeat detection (#753): the
+/// whitespace-normalised command of `run_command` / `start_background_job`.
+/// Other tools — reading files, polling a job — repeat legitimately.
+fn repeat_key(tc: &crate::ToolCall) -> Option<String> {
+    if tc.name != tools::TOOL_RUN_COMMAND && tc.name != tools::TOOL_START_BACKGROUND_JOB {
+        return None;
+    }
+    let command = tc.arguments.get("command")?.as_str()?;
+    let normalised = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!normalised.is_empty()).then_some(normalised)
+}
+
+/// A repeated command cut to a display length for the feed line.
+pub(crate) fn display_command(command: &str) -> String {
+    if command.chars().count() <= LOOP_COMMAND_DISPLAY_CHARS {
+        return command.to_string();
+    }
+    let cut: String = command.chars().take(LOOP_COMMAND_DISPLAY_CHARS).collect();
+    format!("{cut}…")
 }
 
 /// Whether `text` imitates running a command: a `Command:` line followed by
@@ -1006,6 +1046,9 @@ impl Agent {
         // the final answer is returned with it, so the block the frontend
         // replaces on `Finished` keeps what the user saw.
         let mut carried = String::new();
+        // Commands proposed in this turn, whitespace-normalised (#753).
+        let mut proposed: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
 
         for iteration in 0..self.max_iterations {
             info!(iteration, "sending request to LLM");
@@ -1091,10 +1134,34 @@ impl Agent {
                     missing_explanation_count = 0;
                 }
 
-                // Process each tool call.
+                // Process each tool call. Once the agent is caught repeating
+                // itself (#753), the rest of the batch is answered without
+                // running anything: every tool call still needs a result.
+                let mut stop: Option<crate::LoopStop> = None;
                 for tc in &tool_calls {
+                    if stop.is_some() {
+                        messages.push(ChatMessage::tool(
+                            &tc.id,
+                            "Not executed: the agent is repeating itself; the turn is stopping.".to_string(),
+                        ));
+                        continue;
+                    }
                     let result = self.process_tool_call(tc, &messages, scores).await?;
                     messages.push(result);
+                    if let Some(command) = repeat_key(tc) {
+                        let times = proposed.entry(command.clone()).or_insert(0);
+                        *times += 1;
+                        if *times >= LOOP_REPEAT_THRESHOLD {
+                            stop = Some(crate::LoopStop::Repeating {
+                                command: display_command(&command),
+                                times: *times,
+                            });
+                        }
+                    }
+                }
+                if let Some(stop) = stop {
+                    warn!(iteration, "agent is repeating a command; stopping the turn");
+                    return self.stop_with_summary(stop, &mut messages, NUDGE_REPEATING).await;
                 }
                 // The frontend starts a new answer block after a command.
                 carried.clear();
@@ -1133,12 +1200,66 @@ impl Agent {
             }
         }
 
-        // Exceeded max iterations.
+        // Exceeded max iterations: say so, then ask for a summary (#753).
         warn!(max_iterations = self.max_iterations, "agent loop exceeded max iterations");
-        Err(CoreError::Other(format!(
-            "agent loop exceeded maximum iterations ({})",
-            self.max_iterations
-        )))
+        let stop = crate::LoopStop::IterationLimit {
+            max: self.max_iterations,
+        };
+        self.stop_with_summary(stop, &mut messages, NUDGE_ITERATION_LIMIT)
+            .await
+    }
+
+    /// End a turn the agent did not finish on its own (#753): emit the
+    /// one-line [`AgentEvent::LoopStopped`], then make one more request with
+    /// no tools so the model reports what it did and what failed. That text
+    /// is the turn's answer. If the request fails the turn still ends, with
+    /// the line alone; a cancellation stays a cancellation.
+    async fn stop_with_summary(
+        &self,
+        stop: crate::LoopStop,
+        messages: &mut Vec<ChatMessage>,
+        nudge: &str,
+    ) -> Result<String> {
+        self.emit(AgentEvent::LoopStopped(stop));
+        messages.push(ChatMessage::user(nudge));
+        let request = ChatRequest {
+            messages: messages.clone(),
+            tools: Vec::new(),
+        };
+        let response = if self.on_text_delta.is_some() || self.event_sink.is_some() {
+            let cb = self.on_text_delta.clone();
+            let sink = self.event_sink.clone();
+            let callback = move |delta: String| {
+                if let Some(ref cb) = cb {
+                    cb(delta.clone());
+                }
+                if let Some(ref sink) = sink {
+                    sink(AgentEvent::TextDelta(delta));
+                }
+            };
+            with_cancellation(self.cancellation.as_ref(), self.llm.chat_stream(&request, &callback)).await
+        } else {
+            with_cancellation(self.cancellation.as_ref(), self.llm.chat(&request)).await
+        };
+        match response {
+            Ok(response) => {
+                if let Some(ref u) = response.usage {
+                    self.emit(AgentEvent::TokenUsage {
+                        tokens_in: u.prompt_tokens.unwrap_or(0),
+                        tokens_out: u.completion_tokens.unwrap_or(0),
+                        cost: u.cost,
+                        model: response.model.clone(),
+                        arbiter: false,
+                    });
+                }
+                Ok(response.text)
+            }
+            Err(e) if self.is_cancelled() => Err(e),
+            Err(e) => {
+                warn!(error = %e, "summary after a stopped loop failed");
+                Ok(String::new())
+            }
+        }
     }
 
     /// Process a single tool call: parse, confirm, execute, and return the
@@ -2088,40 +2209,225 @@ mod tests {
         assert!(outputs[0].contains("$FILAR_SECRET_1"));
     }
 
-    #[tokio::test]
-    async fn agent_max_iterations() {
-        // Always return a tool call — never produce text.
-        let tool_call = ChatResponse::tool_calls("", vec![ToolCall {
-            id: "call_1".into(),
+    fn command_call(id: &str, command: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
             name: "run_command".into(),
-            arguments: serde_json::json!({
-                "command": "echo loop",
-                "explanation": "Looping"
-            }),
-        }]);
+            arguments: serde_json::json!({ "command": command, "explanation": "step" }),
+        }
+    }
 
-        // Need enough responses for all iterations.
-        let responses: Vec<ChatResponse> = (0..20).map(|_| tool_call.clone()).collect();
-        let llm = Arc::new(MockLlm::new(responses));
+    /// Executor that counts the commands it ran.
+    struct CountingExecutor {
+        commands: std::sync::Mutex<Vec<String>>,
+    }
 
-        let executor = Arc::new(MockExecutor {
-            last_command: std::sync::Mutex::new(String::new()),
-        });
-        let confirmer = Arc::new(MockConfirmer { approve: true });
+    #[async_trait::async_trait]
+    impl CommandExecutor for CountingExecutor {
+        async fn run(&self, command: &str) -> Result<CommandResult> {
+            self.commands.lock().unwrap().push(command.to_string());
+            Ok(CommandResult {
+                stdout: "same output".into(),
+                stderr: String::new(),
+                exit_code: Some(0),
+                duration: Duration::from_millis(1),
+                cwd: None,
+            })
+        }
 
+        async fn cancel(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// LLM that fails every call after the first `ok` responses.
+    struct FailingAfterLlm {
+        inner: RecordingLlm,
+        ok: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmClient for FailingAfterLlm {
+        async fn chat(&self, request: &ChatRequest) -> Result<ChatResponse> {
+            if self.inner.requests.lock().unwrap().len() >= self.ok {
+                self.inner.requests.lock().unwrap().push(request.clone());
+                return Err(CoreError::Other("provider down".into()));
+            }
+            self.inner.chat(request).await
+        }
+    }
+
+    struct LoopRun {
+        result: Result<String>,
+        events: Vec<AgentEvent>,
+        requests: Vec<ChatRequest>,
+        commands: Vec<String>,
+    }
+
+    async fn run_loop_case(llm: Arc<dyn LlmClient>, recorded: impl Fn() -> Vec<ChatRequest>, max: usize) -> LoopRun {
+        let executor = Arc::new(CountingExecutor { commands: std::sync::Mutex::new(Vec::new()) });
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ev = events.clone();
         let agent = Agent::builder()
             .llm(llm)
-            .executor(executor)
-            .confirmer(confirmer)
+            .executor(executor.clone())
+            .confirmer(Arc::new(MockConfirmer { approve: true }))
             .confirm_mode(CommandConfirmMode::Never)
-            .max_iterations(3)
+            .max_iterations(max)
+            .event_sink(Arc::new(move |e| ev.lock().unwrap().push(e)))
             .build()
             .unwrap();
+        let result = agent.run("do it", &[]).await;
+        let events = events.lock().unwrap().clone();
+        let commands = executor.commands.lock().unwrap().clone();
+        LoopRun { result, events, requests: recorded(), commands }
+    }
 
-        let result = agent.run("loop forever", &[]).await;
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("maximum iterations"));
+    fn loop_stops(events: &[AgentEvent]) -> Vec<crate::LoopStop> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::LoopStopped(stop) => Some(stop.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #753: running out of iterations ends with the limit line and one more,
+    /// tool-less request whose text is the turn's answer.
+    #[tokio::test]
+    async fn agent_max_iterations_ends_with_a_tool_less_summary() {
+        let responses = vec![
+            ChatResponse::tool_calls("", vec![command_call("c1", "echo one")]),
+            ChatResponse::tool_calls("", vec![command_call("c2", "echo two")]),
+            ChatResponse::tool_calls("", vec![command_call("c3", "echo three")]),
+            ChatResponse::text("Done: ran three steps; nothing failed; next run four."),
+        ];
+        let llm = Arc::new(RecordingLlm {
+            inner: MockLlm::new(responses),
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let rec = llm.clone();
+        let run = run_loop_case(llm, move || rec.requests.lock().unwrap().clone(), 3).await;
+        assert_eq!(
+            run.result.expect("the turn ends normally"),
+            "Done: ran three steps; nothing failed; next run four."
+        );
+        assert_eq!(loop_stops(&run.events), vec![crate::LoopStop::IterationLimit { max: 3 }]);
+        assert_eq!(run.requests.len(), 4, "exactly one extra request");
+        let last = run.requests.last().unwrap();
+        assert!(last.tools.is_empty(), "the summary request offers no tools");
+        assert!(last.messages.last().unwrap().content.contains("used all of its steps"));
+        assert_eq!(run.commands.len(), 3);
+        assert!(run.events.iter().any(|e| matches!(e, AgentEvent::Finished(_))));
+        assert!(
+            loop_stops(&run.events)[0].line().contains("maximum iterations (3)"),
+            "the familiar line stays in the feed"
+        );
+    }
+
+    /// #753: a failing summary request still ends the turn, with the line alone.
+    #[tokio::test]
+    async fn a_failed_summary_still_ends_the_turn_with_the_limit_line() {
+        let responses = vec![
+            ChatResponse::tool_calls("", vec![command_call("c1", "echo one")]),
+            ChatResponse::tool_calls("", vec![command_call("c2", "echo two")]),
+        ];
+        let llm = Arc::new(FailingAfterLlm {
+            inner: RecordingLlm {
+                inner: MockLlm::new(responses),
+                requests: std::sync::Mutex::new(Vec::new()),
+            },
+            ok: 2,
+        });
+        let rec = llm.clone();
+        let run = run_loop_case(llm, move || rec.inner.requests.lock().unwrap().clone(), 2).await;
+        assert_eq!(run.result.expect("the turn is not an error"), "");
+        assert_eq!(loop_stops(&run.events), vec![crate::LoopStop::IterationLimit { max: 2 }]);
+        assert_eq!(run.requests.len(), 3, "one summary attempt, no retry loop");
+        assert!(!run.events.iter().any(|e| matches!(e, AgentEvent::Error(_))));
+    }
+
+    /// #753: the same command three times — the turn ends with text and a
+    /// fourth command is never run.
+    #[tokio::test]
+    async fn a_repeated_command_stops_the_turn_after_three() {
+        let responses = vec![
+            ChatResponse::tool_calls("", vec![command_call("c1", "cp a.bak a")]),
+            ChatResponse::tool_calls("", vec![command_call("c2", "cp  a.bak   a")]),
+            ChatResponse::tool_calls("", vec![command_call("c3", "cp a.bak a")]),
+            ChatResponse::text("I keep restoring the backup and the check shows the same result; how should I proceed?"),
+            ChatResponse::tool_calls("", vec![command_call("c4", "cp a.bak a")]),
+        ];
+        let llm = Arc::new(RecordingLlm {
+            inner: MockLlm::new(responses),
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let rec = llm.clone();
+        let run = run_loop_case(llm, move || rec.requests.lock().unwrap().clone(), 50).await;
+        assert!(run.result.expect("text answer").contains("how should I proceed"));
+        assert_eq!(run.commands.len(), 3, "no fourth command: {:?}", run.commands);
+        assert_eq!(
+            loop_stops(&run.events),
+            vec![crate::LoopStop::Repeating { command: "cp a.bak a".into(), times: 3 }]
+        );
+        let last = run.requests.last().unwrap();
+        assert!(last.tools.is_empty());
+        assert!(last.messages.last().unwrap().content.contains("going in circles"));
+    }
+
+    /// #753: different commands do not trip the detector.
+    #[tokio::test]
+    async fn different_commands_do_not_stop_the_turn() {
+        let responses = vec![
+            ChatResponse::tool_calls("", vec![command_call("c1", "cp a.bak a")]),
+            ChatResponse::tool_calls("", vec![command_call("c2", "cat a")]),
+            ChatResponse::tool_calls("", vec![command_call("c3", "sed -i s/x/y/ a")]),
+            ChatResponse::tool_calls("", vec![command_call("c4", "grep y a")]),
+            ChatResponse::text("Fixed."),
+        ];
+        let llm = Arc::new(RecordingLlm {
+            inner: MockLlm::new(responses),
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let rec = llm.clone();
+        let run = run_loop_case(llm, move || rec.requests.lock().unwrap().clone(), 50).await;
+        assert_eq!(run.result.unwrap(), "Fixed.");
+        assert!(loop_stops(&run.events).is_empty());
+        assert_eq!(run.commands.len(), 4);
+    }
+
+    /// #753: three copies in one batch — the rest of the batch gets a result
+    /// without running.
+    #[tokio::test]
+    async fn the_rest_of_a_batch_is_not_run_once_repeating() {
+        let responses = vec![
+            ChatResponse::tool_calls(
+                "",
+                vec![
+                    command_call("c1", "systemctl restart app"),
+                    command_call("c2", "systemctl restart app"),
+                    command_call("c3", "systemctl restart app"),
+                    command_call("c4", "systemctl restart app"),
+                ],
+            ),
+            ChatResponse::text("Restarting does not help."),
+        ];
+        let llm = Arc::new(RecordingLlm {
+            inner: MockLlm::new(responses),
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let rec = llm.clone();
+        let run = run_loop_case(llm, move || rec.requests.lock().unwrap().clone(), 50).await;
+        assert_eq!(run.commands.len(), 3);
+        let summary = run.requests.last().unwrap();
+        let skipped = summary
+            .messages
+            .iter()
+            .filter(|m| m.content.contains("Not executed: the agent is repeating itself"))
+            .count();
+        assert_eq!(skipped, 1, "every tool call still has a result");
+        assert_eq!(run.result.unwrap(), "Restarting does not help.");
     }
 
     #[test]
