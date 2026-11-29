@@ -14374,3 +14374,12 @@ run_command/read_file/list_dir; обёрнутый executor и фоновая з
 Тесты: `foreground_command_with_a_marker_is_rejected_without_a_provider`,
 `redact_secrets_is_idempotent_when_a_value_is_a_substring_of_the_marker`.
 
+Ревью (раунд 2, PR #760): замечание CodeRabbit о bypass принято. Защита
+маркеров в `protect_existing_markers` ограничена подлинными маркерами —
+внутреннее имя должно точно совпадать с голым именем известного слота
+(`known_names` из `slots`). Маркероподобный недоверенный текст (`‹secret
+hunter2›`, где `hunter2` — значение, а не имя слота) больше не сохраняется
+дословно, а проходит обычную редакцию: иначе сырое значение утекало бы в
+журнал аудита (нарушение инварианта 3). Тест:
+`redact_secrets_masks_a_value_inside_untrusted_marker_shaped_text`.
+

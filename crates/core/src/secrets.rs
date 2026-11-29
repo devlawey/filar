@@ -320,8 +320,15 @@ pub fn redact_secrets(text: &str, provider: &dyn SecretProvider) -> String {
     // Protect already-masked spans so a second pass leaves them intact: the
     // TUI redacts a record and `AuditWriter::append` redacts it again with the
     // same snapshot, and the marker keyword "secret" (or the bare slot name)
-    // can itself be a secret value (#750 review).
-    let (mut out, protected) = protect_existing_markers(text);
+    // can itself be a secret value (#750 review). Only genuine markers — those
+    // naming a known slot — are protected; marker-shaped untrusted text such
+    // as `‹secret hunter2›` (a value, not a slot name) must still be redacted,
+    // never preserved verbatim (#750 review round 2).
+    let known_names: Vec<String> = slots
+        .iter()
+        .map(|(name, _)| name.strip_prefix('$').unwrap_or(name).to_string())
+        .collect();
+    let (mut out, protected) = protect_existing_markers(text, &known_names);
     for (name, value) in slots {
         // The `\u{0}` runs break containment, so no marker is a substring of
         // another and each restore is exact. Two distinct markers per slot:
@@ -357,29 +364,31 @@ pub fn redact_secrets(text: &str, provider: &dyn SecretProvider) -> String {
     out
 }
 
-/// Stash every complete display marker (`‹secret …›`) in `text` behind a
-/// unique control-character placeholder, returning the rewritten text and the
-/// `(placeholder, original)` pairs to restore afterwards. This makes
-/// [`redact_secrets`] idempotent: a second pass leaves an existing marker
-/// intact even when a secret value is a substring of the marker text (the
-/// keyword `secret`, or the bare slot name) — otherwise the value pattern
-/// would rewrite the inside of the marker and corrupt it (#750 review).
-/// Placeholders use `\u{2}` runs, distinct from the `\u{1}` slot markers, so
-/// neither restore touches the other.
-fn protect_existing_markers(text: &str) -> (String, Vec<(String, String)>) {
+/// Stash every *genuine* display marker (`‹secret NAME›` where `NAME` is a
+/// known slot's bare name) in `text` behind a unique control-character
+/// placeholder, returning the rewritten text and the `(placeholder, original)`
+/// pairs to restore afterwards. This makes [`redact_secrets`] idempotent: a
+/// second pass leaves an existing marker intact even when a secret value is a
+/// substring of the marker text (the keyword `secret`, or the bare slot name)
+/// — otherwise the value pattern would rewrite the inside of the marker and
+/// corrupt it (#750 review).
+///
+/// Marker-shaped text that does NOT name a known slot is left for the normal
+/// redaction passes: it is untrusted input, not proof of prior redaction, and
+/// may carry a raw secret value (`‹secret hunter2›`) that must never reach the
+/// journal verbatim (#750 review round 2). Placeholders use `\u{2}` runs,
+/// distinct from the `\u{1}` slot markers, so neither restore touches the other.
+fn protect_existing_markers(text: &str, known_names: &[String]) -> (String, Vec<(String, String)>) {
     let mut out = String::with_capacity(text.len());
     let mut protected: Vec<(String, String)> = Vec::new();
     let mut cursor = 0;
     while let Some(pos) = text[cursor..].find(SECRET_MARKER_OPEN) {
         let start = cursor + pos;
         let after = start + SECRET_MARKER_OPEN.len();
-        match text[after..].find(SECRET_MARKER_CLOSE) {
-            // An empty name is not a complete marker: keep it as literal text.
-            Some(0) => {
-                out.push_str(&text[cursor..after]);
-                cursor = after;
-            }
-            Some(close) => {
+        // A genuine marker closes with `›` and names a known slot exactly.
+        if let Some(close) = text[after..].find(SECRET_MARKER_CLOSE) {
+            let name = &text[after..after + close];
+            if !name.is_empty() && known_names.iter().any(|n| n == name) {
                 let end = after + close + SECRET_MARKER_CLOSE.len_utf8();
                 out.push_str(&text[cursor..start]);
                 let placeholder = format!(
@@ -389,13 +398,13 @@ fn protect_existing_markers(text: &str) -> (String, Vec<(String, String)>) {
                 out.push_str(&placeholder);
                 protected.push((placeholder, text[start..end].to_string()));
                 cursor = end;
-            }
-            // No closing delimiter: the rest is literal text.
-            None => {
-                out.push_str(&text[cursor..]);
-                cursor = text.len();
+                continue;
             }
         }
+        // Not a genuine marker: keep the opening prefix as literal text and
+        // carry on scanning after it, so any value inside is still redacted.
+        out.push_str(&text[cursor..after]);
+        cursor = after;
     }
     out.push_str(&text[cursor..]);
     (out, protected)
@@ -1898,6 +1907,25 @@ mod tests {
         let once2 = redact_secrets("token FILAR_SECRET_1", &provider2);
         assert_eq!(once2, "token ‹secret FILAR_SECRET_1›");
         assert_eq!(redact_secrets(&once2, &provider2), once2);
+    }
+
+    #[test]
+    fn redact_secrets_masks_a_value_inside_untrusted_marker_shaped_text() {
+        // #750 review round 2: marker-shaped text is not proof of prior
+        // redaction. `‹secret hunter2›` names a value, not a known slot, so it
+        // must still be redacted — protecting it verbatim would leak the raw
+        // value into the audit journal.
+        let provider = StaticSecretProvider::new();
+        provider.insert("$FILAR_SECRET_1", "hunter2");
+        let out = redact_secrets("‹secret hunter2›", &provider);
+        assert!(!out.contains("hunter2"), "the raw value must be gone: {out}");
+        assert!(
+            out.contains("‹secret FILAR_SECRET_1›"),
+            "the value is masked to the genuine marker: {out}"
+        );
+        // A second pass stays stable: the genuine inner marker is preserved,
+        // the untrusted outer span carries no raw value.
+        assert_eq!(redact_secrets(&out, &provider), out);
     }
 
     #[test]
