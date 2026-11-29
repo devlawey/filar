@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use filar_core::{CoreError, Result, SecretProvider};
-use filar_transport::{CommandExecutor, ShellSyntax};
+use filar_transport::CommandExecutor;
 use tracing::{debug, info, warn};
 
 // ---------------------------------------------------------------------------
@@ -565,13 +565,8 @@ pub async fn start_job_with_secrets(
     let job_id = with_session(session_id, |session| Ok(job_id_for(session)))?;
 
     let pid = if is_local {
-        let syntax = if cfg!(windows) {
-            ShellSyntax::PowerShell
-        } else {
-            ShellSyntax::Posix
-        };
         let resolved = secrets
-            .map(|p| filar_transport::referenced_secrets(command, p, syntax))
+            .map(|p| filar_transport::referenced_secrets(command, p))
             .unwrap_or_default();
         let (child, output_buf, readers_open) = spawn_local_job(command, &resolved).await?;
         let pid = child.id();
@@ -1444,9 +1439,9 @@ mod tests {
         let exec = mock(vec![]);
         let provider = filar_core::StaticSecretProvider::new();
         provider.insert("$FILAR_SECRET_1", "unused-bg");
-        // The command names the variable only as a printenv argument — no
-        // expandable reference, so nothing is injected.
-        start_job_with_secrets(&sid, "printenv FILAR_SECRET_1", true, &exec, Some(&provider))
+        // The command never mentions the registered name — nothing is
+        // injected, so printenv of an unrelated name fails.
+        start_job_with_secrets(&sid, "printenv FILAR_SECRET_9", true, &exec, Some(&provider))
             .await
             .unwrap();
         let snap = settled_snapshot(&sid).await;

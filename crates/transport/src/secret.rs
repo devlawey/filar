@@ -2,13 +2,15 @@
 //! `$FILAR_SECRET_N` as a real shell variable and sanitise output through a
 //! [`SecretProvider`].
 //!
-//! Before executing a command, every secret the command references in an
-//! expandable position is set as a real variable in the target shell with
-//! safe quoting (`NAME='…'; export NAME` on POSIX, #749). The shell itself
-//! then expands `$NAME`, `${NAME}` and `${#NAME}` with normal shell
+//! Before executing a command, every secret whose name occurs in the
+//! command as a whole word is set as a real variable in the target shell
+//! with safe quoting (`NAME='…'; export NAME` on POSIX, #749). The shell
+//! itself then expands `$NAME`, `${NAME}` and `${#NAME}` with normal shell
 //! semantics: a single-quoted `'$NAME'` stays literal, and the value is
 //! never re-parsed as shell code (no injection through `"`, `` ` ``,
-//! `$(…)`). After the command the variables are unset, leaving the
+//! `$(…)`). A bare name occurrence (e.g. `os.environ["FILAR_SECRET_1"]`
+//! inside `python3 -c`) also sets the variable, so the child environment
+//! carries it. After the command the variables are unset, leaving the
 //! command's own exit code for the marker protocol.
 //!
 //! After execution, any occurrence of a secret value in stdout/stderr (or
@@ -45,86 +47,46 @@ pub enum ShellSyntax {
 // Reference detection and quoting
 // ---------------------------------------------------------------------------
 
-/// Whether `command` references the secret `bare` (its name without the
-/// leading `$`) in a position the shell would expand: outside single quotes
-/// and not backslash-escaped (backtick-escaped in PowerShell).
+/// Whether `command` mentions the secret `bare` (its name without the
+/// leading `$`) as a whole word: identifier boundaries on both sides, so
+/// `FILAR_SECRET_1` does not match inside `FILAR_SECRET_10` or
+/// `XFILAR_SECRET_1`.
 ///
-/// Recognised forms: `$NAME`, `${NAME}`, `${#NAME}` (POSIX length), and
-/// `$env:NAME` / `${env:NAME}` in PowerShell. A name embedded in a longer
-/// identifier (`$FILAR_SECRET_10` for `FILAR_SECRET_1`) is not a reference.
-///
-/// Single-quote state is tracked with a naive toggle, which handles both
-/// POSIX `'…'\''…'` and PowerShell `'…''…'` spellings correctly. Heredoc
-/// bodies with a quoted delimiter are treated as expandable text: setting a
-/// variable the shell will not actually expand is harmless (it is unset
-/// right after), and read-only hosts refuse heredocs outright anyway.
-fn is_referenced(command: &str, bare: &str, syntax: ShellSyntax) -> bool {
+/// The occurrence may sit anywhere in the command — `$NAME`, `${NAME}`,
+/// `${#NAME}`, `$env:NAME`, or a bare name inside a quoted program body
+/// (`python3 -c 'import os; os.environ["FILAR_SECRET_1"]'`). Quoting is
+/// deliberately ignored: setting a variable the shell will not expand is
+/// harmless (it is unset right after), and the `os.environ` acceptance
+/// criterion of #749 requires the variable for a name that only appears
+/// inside single quotes. The read-only gate stays fail-closed: the envelope
+/// it sees is not allowlisted, so a read-only target refuses any command
+/// that mentions a secret — the same stance the fleet gate takes by name.
+fn is_referenced(command: &str, bare: &str) -> bool {
     let b = command.as_bytes();
-    let escape: u8 = match syntax {
-        ShellSyntax::Posix => b'\\',
-        ShellSyntax::PowerShell => b'`',
-    };
-    let mut in_single = false;
+    let name = bare.as_bytes();
+    if name.is_empty() {
+        return false;
+    }
     let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        if in_single {
-            if c == b'\'' {
-                in_single = false;
+    while i + name.len() <= b.len() {
+        if b[i..].starts_with(name) {
+            let before_ok = i == 0 || !is_ident_byte(b[i - 1]);
+            let after_ok = match b.get(i + name.len()) {
+                None => true,
+                Some(&c) => !is_ident_byte(c),
+            };
+            if before_ok && after_ok {
+                return true;
             }
-            i += 1;
-            continue;
-        }
-        if c == escape {
-            // Skip the escaped character. A multi-byte character's
-            // continuation bytes never equal an ASCII metacharacter, so
-            // landing inside one is harmless.
-            i += 2;
-            continue;
-        }
-        if c == b'\'' {
-            in_single = true;
-            i += 1;
-            continue;
-        }
-        if c == b'$' && reference_at(b, i + 1, bare, syntax) {
-            return true;
         }
         i += 1;
     }
     false
 }
 
-/// Whether the bytes after a `$` (starting at `start`) spell a reference to
-/// the secret `name`.
-fn reference_at(b: &[u8], start: usize, name: &str, syntax: ShellSyntax) -> bool {
-    let name = name.as_bytes();
-    let mut p = start;
-    if syntax == ShellSyntax::PowerShell && b[p..].starts_with(b"env:") {
-        return name_matches(b, p + 4, name);
-    }
-    if b.get(p) == Some(&b'{') {
-        p += 1;
-        if syntax == ShellSyntax::PowerShell && b[p..].starts_with(b"env:") {
-            p += 4;
-        } else if b.get(p) == Some(&b'#') {
-            // `${#NAME}` — the POSIX length form.
-            p += 1;
-        }
-    }
-    name_matches(b, p, name)
-}
-
-/// Whether `name` appears at `p` and ends on a non-identifier boundary (so
-/// `FILAR_SECRET_1` does not match inside `FILAR_SECRET_10`).
-fn name_matches(b: &[u8], p: usize, name: &[u8]) -> bool {
-    if !b[p..].starts_with(name) {
-        return false;
-    }
-    match b.get(p + name.len()) {
-        None => true,
-        Some(&c) => !(c.is_ascii_alphanumeric() || c == b'_'),
-    }
+/// A byte that can continue a shell identifier (letters, digits, `_`).
+fn is_ident_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
 }
 
 /// POSIX single-quoting: wrap in `'…'`, turning every `'` into `'\''`.
@@ -138,8 +100,8 @@ fn powershell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-/// Secrets from `provider` that `command` references in an expandable
-/// position, as `(name without $, value)` pairs, longest name first.
+/// Secrets from `provider` whose names `command` mentions as whole words,
+/// as `(name without $, value)` pairs, longest name first.
 ///
 /// Only `$`-prefixed names (the command-secret form, e.g. `$FILAR_SECRET_1`)
 /// with a non-empty value are returned — an API key stored without the `$`
@@ -149,7 +111,6 @@ fn powershell_quote(value: &str) -> String {
 pub fn referenced_secrets(
     command: &str,
     provider: &dyn SecretProvider,
-    syntax: ShellSyntax,
 ) -> Vec<(String, String)> {
     let mut names: Vec<String> = provider
         .secret_names()
@@ -163,7 +124,7 @@ pub fn referenced_secrets(
     let mut out = Vec::new();
     for name in names {
         let bare = &name[1..];
-        if !is_referenced(command, bare, syntax) {
+        if !is_referenced(command, bare) {
             continue;
         }
         if let Ok(value) = provider.get(&name) {
@@ -296,7 +257,7 @@ impl SecretSubstitutingExecutor {
 #[async_trait::async_trait]
 impl CommandExecutor for SecretSubstitutingExecutor {
     async fn run(&self, command: &str) -> Result<crate::CommandResult> {
-        let used = referenced_secrets(command, self.provider.as_ref(), self.syntax);
+        let used = referenced_secrets(command, self.provider.as_ref());
         let actual_command = self.wrap_command(command, &used);
 
         // Capture the result so we can sanitise the error path too —
@@ -620,40 +581,38 @@ mod tests {
 
     #[test]
     fn detection_forms_and_boundaries() {
-        let posix = ShellSyntax::Posix;
-        assert!(is_referenced("echo $FILAR_SECRET_1", "FILAR_SECRET_1", posix));
-        assert!(is_referenced("echo ${FILAR_SECRET_1}", "FILAR_SECRET_1", posix));
-        assert!(is_referenced("echo ${#FILAR_SECRET_1}", "FILAR_SECRET_1", posix));
-        assert!(is_referenced("echo \"${FILAR_SECRET_1:-x}\"", "FILAR_SECRET_1", posix));
-        // A longer identifier is not a reference to the shorter name.
-        assert!(!is_referenced("echo $FILAR_SECRET_10", "FILAR_SECRET_1", posix));
-        assert!(!is_referenced("echo $FILAR_SECRET_1X", "FILAR_SECRET_1", posix));
-        // Single quotes keep the reference literal — no variable is set.
-        assert!(!is_referenced("echo '$FILAR_SECRET_1'", "FILAR_SECRET_1", posix));
-        assert!(!is_referenced("echo '${#FILAR_SECRET_1}'", "FILAR_SECRET_1", posix));
-        // An escaped dollar is literal too.
-        assert!(!is_referenced("echo \\$FILAR_SECRET_1", "FILAR_SECRET_1", posix));
+        assert!(is_referenced("echo $FILAR_SECRET_1", "FILAR_SECRET_1"));
+        assert!(is_referenced("echo ${FILAR_SECRET_1}", "FILAR_SECRET_1"));
+        assert!(is_referenced("echo ${#FILAR_SECRET_1}", "FILAR_SECRET_1"));
+        assert!(is_referenced("echo \"${FILAR_SECRET_1:-x}\"", "FILAR_SECRET_1"));
+        // A bare name inside a quoted program body counts too — the
+        // `os.environ` acceptance criterion of #749.
+        assert!(is_referenced(
+            "python3 -c 'import os; print(os.environ[\"FILAR_SECRET_1\"])'",
+            "FILAR_SECRET_1"
+        ));
+        // A single-quoted reference sets the variable as well; the shell
+        // keeps the quoted text literal, so nothing expands there.
+        assert!(is_referenced("echo '$FILAR_SECRET_1'", "FILAR_SECRET_1"));
+        assert!(is_referenced("echo '${#FILAR_SECRET_1}'", "FILAR_SECRET_1"));
+        // A longer identifier is not a reference to the shorter name,
+        // on either side.
+        assert!(!is_referenced("echo $FILAR_SECRET_10", "FILAR_SECRET_1"));
+        assert!(!is_referenced("echo $FILAR_SECRET_1X", "FILAR_SECRET_1"));
+        assert!(!is_referenced("echo XFILAR_SECRET_1", "FILAR_SECRET_1"));
+        assert!(!is_referenced("echo FILAR_SECRET_10", "FILAR_SECRET_1"));
         // Double quotes expand.
-        assert!(is_referenced("echo \"$FILAR_SECRET_1\"", "FILAR_SECRET_1", posix));
-        // An escaped quote outside single quotes (`'a'\'`): the double-quoted
-        // reference that follows expands…
-        assert!(is_referenced("echo 'a'\\'\"$FILAR_SECRET_1\"", "FILAR_SECRET_1", posix));
-        // …but the `'…'\''…'` idiom re-opens single quotes, so the reference
-        // inside them stays literal.
-        assert!(!is_referenced("echo 'a'\\''$FILAR_SECRET_1'", "FILAR_SECRET_1", posix));
+        assert!(is_referenced("echo \"$FILAR_SECRET_1\"", "FILAR_SECRET_1"));
     }
 
     #[test]
     fn detection_powershell_forms() {
-        let ps = ShellSyntax::PowerShell;
-        assert!(is_referenced("Write-Output $FILAR_SECRET_1", "FILAR_SECRET_1", ps));
-        assert!(is_referenced("Write-Output $env:FILAR_SECRET_1", "FILAR_SECRET_1", ps));
-        assert!(is_referenced("Write-Output ${env:FILAR_SECRET_1}", "FILAR_SECRET_1", ps));
-        assert!(is_referenced("Write-Output ${FILAR_SECRET_1}", "FILAR_SECRET_1", ps));
-        assert!(!is_referenced("Write-Output '$FILAR_SECRET_1'", "FILAR_SECRET_1", ps));
-        // PowerShell escapes with a backtick, not a backslash.
-        assert!(!is_referenced("Write-Output `$FILAR_SECRET_1", "FILAR_SECRET_1", ps));
-        assert!(!is_referenced("Write-Output $FILAR_SECRET_10", "FILAR_SECRET_1", ps));
+        assert!(is_referenced("Write-Output $FILAR_SECRET_1", "FILAR_SECRET_1"));
+        assert!(is_referenced("Write-Output $env:FILAR_SECRET_1", "FILAR_SECRET_1"));
+        assert!(is_referenced("Write-Output ${env:FILAR_SECRET_1}", "FILAR_SECRET_1"));
+        assert!(is_referenced("Write-Output ${FILAR_SECRET_1}", "FILAR_SECRET_1"));
+        assert!(is_referenced("Write-Output '$FILAR_SECRET_1'", "FILAR_SECRET_1"));
+        assert!(!is_referenced("Write-Output $FILAR_SECRET_10", "FILAR_SECRET_1"));
     }
 
     #[test]
@@ -893,10 +852,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(first.exit_code, Some(0));
-        // A later command that does not reference the secret sees no variable.
-        let second = exec.run("printenv FILAR_SECRET_1").await.unwrap();
+        // A later command that does not mention the secret name sees no
+        // variable: the probe greps the environment by prefix, so the name
+        // itself never occurs and no new envelope is added.
+        let second = exec.run("printenv | grep -c '^FILAR_SECRET'").await.unwrap();
         assert_eq!(second.exit_code, Some(1));
-        assert!(second.stdout.is_empty());
+        assert_eq!(second.stdout.trim(), "0");
     }
 
     #[cfg(all(unix, feature = "local"))]
