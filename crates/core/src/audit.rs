@@ -1409,9 +1409,9 @@ mod tests {
         assert!(!data.contains("hunter2-chain-secret"), "masked before hashing and writing");
         // Every masked field carries the placeholder, not just `command`.
         let records = read_records(&path).unwrap();
-        assert!(records[0].command.contains("$FILAR_SECRET_TOKEN"), "command is masked per-field");
+        assert!(records[0].command.contains("‹secret FILAR_SECRET_TOKEN›"), "command is masked per-field");
         let reason = records[0].arbiter_reason.as_deref().unwrap_or_default();
-        assert!(reason.contains("$FILAR_SECRET_TOKEN"), "arbiter_reason is masked per-field: {reason}");
+        assert!(reason.contains("‹secret FILAR_SECRET_TOKEN›"), "arbiter_reason is masked per-field: {reason}");
         // The hash covers the masked content, so verification passes.
         assert_eq!(verify_chain(&records).unwrap().outcome, ChainOutcome::Intact);
         let _ = std::fs::remove_dir_all(&dir);

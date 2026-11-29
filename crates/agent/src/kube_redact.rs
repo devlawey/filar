@@ -1082,7 +1082,7 @@ mod tests {
         let KubeToolOutput::Logs(output) = output else {
             unreachable!("logs stay logs")
         };
-        assert!(output.contains("$FILAR_SECRET_1"));
+        assert!(output.contains("‹secret FILAR_SECRET_1›"));
         assert!(output.contains(&format!("Bearer {HIDDEN_VALUE}")));
         assert!(output.contains(&format!("postgres://{HIDDEN_VALUE}@db.internal/shop")));
         assert!(output.contains("host=db.internal port=5432"));

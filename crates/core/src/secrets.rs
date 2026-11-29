@@ -228,7 +228,42 @@ pub fn redact(s: &str) -> String {
     format!("{prefix}… (len {len})")
 }
 
-/// Replace every known secret value in `text` with its placeholder.
+/// Opening delimiter of the masked-secret display marker (#750).
+const SECRET_MARKER_OPEN: &str = "‹secret ";
+/// Closing delimiter of the masked-secret display marker (#750).
+const SECRET_MARKER_CLOSE: char = '›';
+
+/// The product-wide display marker for a masked secret value (#750):
+/// `‹secret FILAR_SECRET_1›`. Deliberately neither a valid shell expansion
+/// nor the `$FILAR_SECRET_N` placeholder itself, so a masked value can
+/// never be mistaken for an unsubstituted literal in command output. The
+/// leading `$` of a slot name is dropped — the marker is display text, not
+/// a variable reference.
+pub fn secret_marker(name: &str) -> String {
+    let bare = name.strip_prefix('$').unwrap_or(name);
+    format!("{SECRET_MARKER_OPEN}{bare}{SECRET_MARKER_CLOSE}")
+}
+
+/// Whether `text` contains a masked-secret marker (`‹secret …›`, #750).
+/// A command carrying one must be rejected before execution: the marker is
+/// display text standing in for a hidden value, so copying it into a
+/// command would write the marker itself into the target instead of the
+/// secret. The caller explains this to the model instead of running.
+pub fn contains_secret_marker(text: &str) -> bool {
+    let mut from = 0;
+    while let Some(pos) = text[from..].find(SECRET_MARKER_OPEN) {
+        let after = from + pos + SECRET_MARKER_OPEN.len();
+        match text[after..].find(SECRET_MARKER_CLOSE) {
+            // An empty name is not a marker; keep looking.
+            Some(0) => from = after,
+            Some(_) => return true,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Replace every known secret value in `text` with its display marker.
 ///
 /// The complement of [`redact`]: where that hides a name in an error message,
 /// this removes *values* from free-form text that is about to leave the
@@ -236,11 +271,13 @@ pub fn redact(s: &str) -> String {
 /// Command output is already sanitised by the executor, but a value the user
 /// typed into the chat directly never passed through it.
 ///
-/// A `$`-prefixed slot (`$FILAR_SECRET_N`) is restored to its own name — the
-/// same form the operator sees in a command line, and the form the executor
-/// substitutes. A plain name (an API key) is internal configuration with no
-/// place in a document meant to be shared: both its value and occurrences of
-/// the bare name itself become `<secret>` (#404 review).
+/// A `$`-prefixed slot's value becomes the display marker
+/// `‹secret FILAR_SECRET_N›` ([`secret_marker`], #750) — distinct from the
+/// `$FILAR_SECRET_N` placeholder, which stays as-is wherever it literally
+/// occurs: an unsubstituted placeholder and a masked value must remain
+/// distinguishable. A plain name (an API key) is internal configuration
+/// with no place in a document meant to be shared: both its value and
+/// occurrences of the bare name itself become `<secret>` (#404 review).
 ///
 /// Plain names and slot placeholders can overlap (`SECRET` inside
 /// `$FILAR_SECRET_1`), so slot occurrences leave the text as control-character
@@ -280,17 +317,36 @@ pub fn redact_secrets(text: &str, provider: &dyn SecretProvider) -> String {
     // the longer one.
     slots.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
     let mut markers: Vec<(String, String)> = Vec::new();
-    let mut out = text.to_string();
+    // Protect already-masked spans so a second pass leaves them intact: the
+    // TUI redacts a record and `AuditWriter::append` redacts it again with the
+    // same snapshot, and the marker keyword "secret" (or the bare slot name)
+    // can itself be a secret value (#750 review). Only genuine markers — those
+    // naming a known slot — are protected; marker-shaped untrusted text such
+    // as `‹secret hunter2›` (a value, not a slot name) must still be redacted,
+    // never preserved verbatim (#750 review round 2).
+    let known_names: Vec<String> = slots
+        .iter()
+        .map(|(name, _)| name.strip_prefix('$').unwrap_or(name).to_string())
+        .collect();
+    let (mut out, protected) = protect_existing_markers(text, &known_names);
     for (name, value) in slots {
         // The `\u{0}` runs break containment, so no marker is a substring of
-        // another and each restore is exact.
-        let marker = format!(
+        // another and each restore is exact. Two distinct markers per slot:
+        // a literal placeholder occurrence comes back as the placeholder
+        // itself, a VALUE occurrence as the display marker (#750) — the two
+        // cases must stay distinguishable in the redacted text.
+        let name_marker = format!(
             "\u{0}\u{0}\u{0}{}\u{0}\u{0}\u{0}",
             "\u{1}".repeat(markers.len() + 1)
         );
-        out = out.replace(&name, &marker);
-        patterns.push((value.len(), value, marker.clone()));
-        markers.push((marker, name));
+        out = out.replace(&name, &name_marker);
+        let value_marker = format!(
+            "\u{0}\u{0}\u{0}{}\u{0}\u{0}\u{0}",
+            "\u{1}".repeat(markers.len() + 2)
+        );
+        patterns.push((value.len(), value, value_marker.clone()));
+        markers.push((name_marker, name.clone()));
+        markers.push((value_marker, secret_marker(&name)));
     }
 
     patterns.sort_by(|a, b| b.0.cmp(&a.0));
@@ -300,7 +356,58 @@ pub fn redact_secrets(text: &str, provider: &dyn SecretProvider) -> String {
     for (marker, name) in markers {
         out = out.replace(&marker, &name);
     }
+    // Restore the protected markers verbatim — repeated redaction is a no-op
+    // on an already-masked span (#750 review).
+    for (placeholder, original) in protected {
+        out = out.replace(&placeholder, &original);
+    }
     out
+}
+
+/// Stash every *genuine* display marker (`‹secret NAME›` where `NAME` is a
+/// known slot's bare name) in `text` behind a unique control-character
+/// placeholder, returning the rewritten text and the `(placeholder, original)`
+/// pairs to restore afterwards. This makes [`redact_secrets`] idempotent: a
+/// second pass leaves an existing marker intact even when a secret value is a
+/// substring of the marker text (the keyword `secret`, or the bare slot name)
+/// — otherwise the value pattern would rewrite the inside of the marker and
+/// corrupt it (#750 review).
+///
+/// Marker-shaped text that does NOT name a known slot is left for the normal
+/// redaction passes: it is untrusted input, not proof of prior redaction, and
+/// may carry a raw secret value (`‹secret hunter2›`) that must never reach the
+/// journal verbatim (#750 review round 2). Placeholders use `\u{2}` runs,
+/// distinct from the `\u{1}` slot markers, so neither restore touches the other.
+fn protect_existing_markers(text: &str, known_names: &[String]) -> (String, Vec<(String, String)>) {
+    let mut out = String::with_capacity(text.len());
+    let mut protected: Vec<(String, String)> = Vec::new();
+    let mut cursor = 0;
+    while let Some(pos) = text[cursor..].find(SECRET_MARKER_OPEN) {
+        let start = cursor + pos;
+        let after = start + SECRET_MARKER_OPEN.len();
+        // A genuine marker closes with `›` and names a known slot exactly.
+        if let Some(close) = text[after..].find(SECRET_MARKER_CLOSE) {
+            let name = &text[after..after + close];
+            if !name.is_empty() && known_names.iter().any(|n| n == name) {
+                let end = after + close + SECRET_MARKER_CLOSE.len_utf8();
+                out.push_str(&text[cursor..start]);
+                let placeholder = format!(
+                    "\u{0}\u{0}\u{0}{}\u{0}\u{0}\u{0}",
+                    "\u{2}".repeat(protected.len() + 1)
+                );
+                out.push_str(&placeholder);
+                protected.push((placeholder, text[start..end].to_string()));
+                cursor = end;
+                continue;
+            }
+        }
+        // Not a genuine marker: keep the opening prefix as literal text and
+        // carry on scanning after it, so any value inside is still redacted.
+        out.push_str(&text[cursor..after]);
+        cursor = after;
+    }
+    out.push_str(&text[cursor..]);
+    (out, protected)
 }
 
 // ---------------------------------------------------------------------------
@@ -1754,17 +1861,89 @@ mod tests {
     // ── redact_secrets (value redaction for outgoing text, #401) ──────
 
     #[test]
-    fn redact_secrets_replaces_values_with_their_placeholders() {
+    fn redact_secrets_replaces_values_with_their_markers() {
         let provider = StaticSecretProvider::new();
         provider.insert("$FILAR_SECRET_1", "hunter2");
         let text = "Step 1: ssh with password hunter2 and check disks.";
         let out = redact_secrets(text, &provider);
         assert!(!out.contains("hunter2"), "value must be gone: {out}");
         assert!(
-            out.contains("$FILAR_SECRET_1"),
-            "placeholder must stand in for the value: {out}"
+            out.contains("‹secret FILAR_SECRET_1›"),
+            "the display marker must stand in for the value: {out}"
         );
         assert!(out.contains("Step 1:"), "the rest of the text survives: {out}");
+    }
+
+    #[test]
+    fn redact_secrets_keeps_a_masked_value_distinct_from_a_literal() {
+        // #750: a masked VALUE and an unsubstituted literal placeholder must
+        // look different — the agent mistook one for the other and reverted
+        // a correct file over and over.
+        let provider = StaticSecretProvider::new();
+        provider.insert("$FILAR_SECRET_1", "hunter2");
+        let out = redact_secrets("value hunter2, literal $FILAR_SECRET_1", &provider);
+        assert_eq!(out, "value ‹secret FILAR_SECRET_1›, literal $FILAR_SECRET_1");
+    }
+
+    #[test]
+    fn redact_secrets_is_idempotent_when_a_value_is_a_substring_of_the_marker() {
+        // #750 review: the TUI redacts a record and `AuditWriter::append`
+        // redacts it again with the same snapshot. The marker keyword "secret"
+        // (and the bare slot name) can itself be a secret value, so a second
+        // pass must leave an existing marker intact, not rewrite its inside.
+        let provider = StaticSecretProvider::new();
+        provider.insert("$FILAR_SECRET_1", "secret");
+        let once = redact_secrets("echo secret", &provider);
+        assert_eq!(once, "echo ‹secret FILAR_SECRET_1›");
+        assert_eq!(
+            redact_secrets(&once, &provider),
+            once,
+            "a second pass must not corrupt the marker"
+        );
+
+        // The bare slot name as a value collides with the marker text too.
+        let provider2 = StaticSecretProvider::new();
+        provider2.insert("$FILAR_SECRET_1", "FILAR_SECRET_1");
+        let once2 = redact_secrets("token FILAR_SECRET_1", &provider2);
+        assert_eq!(once2, "token ‹secret FILAR_SECRET_1›");
+        assert_eq!(redact_secrets(&once2, &provider2), once2);
+    }
+
+    #[test]
+    fn redact_secrets_masks_a_value_inside_untrusted_marker_shaped_text() {
+        // #750 review round 2: marker-shaped text is not proof of prior
+        // redaction. `‹secret hunter2›` names a value, not a known slot, so it
+        // must still be redacted — protecting it verbatim would leak the raw
+        // value into the audit journal.
+        let provider = StaticSecretProvider::new();
+        provider.insert("$FILAR_SECRET_1", "hunter2");
+        let out = redact_secrets("‹secret hunter2›", &provider);
+        assert!(!out.contains("hunter2"), "the raw value must be gone: {out}");
+        assert!(
+            out.contains("‹secret FILAR_SECRET_1›"),
+            "the value is masked to the genuine marker: {out}"
+        );
+        // A second pass stays stable: the genuine inner marker is preserved,
+        // the untrusted outer span carries no raw value.
+        assert_eq!(redact_secrets(&out, &provider), out);
+    }
+
+    #[test]
+    fn secret_marker_drops_the_dollar_prefix() {
+        assert_eq!(secret_marker("$FILAR_SECRET_1"), "‹secret FILAR_SECRET_1›");
+        assert_eq!(secret_marker("TOKEN"), "‹secret TOKEN›");
+    }
+
+    #[test]
+    fn contains_secret_marker_recognises_only_complete_markers() {
+        assert!(contains_secret_marker("echo ‹secret FILAR_SECRET_1›"));
+        assert!(contains_secret_marker("‹secret X›"));
+        assert!(!contains_secret_marker("echo $FILAR_SECRET_1"));
+        assert!(!contains_secret_marker("‹secret ›"));
+        assert!(!contains_secret_marker("‹secret unclosed"));
+        assert!(!contains_secret_marker("plain text"));
+        // An empty-name decoy does not hide a real marker behind it.
+        assert!(contains_secret_marker("‹secret › then ‹secret A›"));
     }
 
     #[test]
@@ -1800,7 +1979,7 @@ mod tests {
         let out = redact_secrets("SECRET=zzz and ssh with hunter2, keep $FILAR_SECRET_1", &provider);
         assert_eq!(
             out,
-            "<secret>=<secret> and ssh with $FILAR_SECRET_1, keep $FILAR_SECRET_1"
+            "<secret>=<secret> and ssh with ‹secret FILAR_SECRET_1›, keep $FILAR_SECRET_1"
         );
     }
 
@@ -1823,7 +2002,7 @@ mod tests {
         provider.insert("$FILAR_SECRET_1", "abc");
         provider.insert("$FILAR_SECRET_2", "abcdef");
         let out = redact_secrets("value abcdef", &provider);
-        assert_eq!(out, "value $FILAR_SECRET_2");
+        assert_eq!(out, "value ‹secret FILAR_SECRET_2›");
     }
 
     #[test]
@@ -2122,7 +2301,7 @@ mod tests {
         assert_eq!(c.get("$FILAR_SECRET_1").unwrap(), "hunter2");
         let out = redact_secrets("ssh with hunter2", &c);
         assert!(!out.contains("hunter2"), "cached value must be masked: {out}");
-        assert!(out.contains("$FILAR_SECRET_1"), "{out}");
+        assert!(out.contains("‹secret FILAR_SECRET_1›"), "{out}");
     }
 
     // -----------------------------------------------------------------------

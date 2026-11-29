@@ -6453,8 +6453,8 @@ mod tests {
             "the secret must not reach the file"
         );
         assert!(
-            written.contains("$FILAR_SECRET_1"),
-            "the placeholder is kept instead"
+            written.contains("‹secret FILAR_SECRET_1›"),
+            "the display marker is kept instead"
         );
         let sent = llm.captured_prompt();
         assert!(
@@ -6462,8 +6462,8 @@ mod tests {
             "the secret must not leave the machine"
         );
         assert!(
-            sent.contains("$FILAR_SECRET_1"),
-            "the placeholder replaces it in the request"
+            sent.contains("‹secret FILAR_SECRET_1›"),
+            "the display marker replaces it in the request"
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;

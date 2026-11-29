@@ -62,8 +62,8 @@ struct JobRecord {
     /// "output complete" are separate facts (#431).
     readers_open: Option<Arc<AtomicUsize>>,
     /// Local jobs: `(name without $, value)` pairs injected into the child's
-    /// environment (#749), kept in memory only to mask the job's output back
-    /// to placeholder names. Remote jobs are masked by the secret-wrapped
+    /// environment (#749), kept in memory only to mask the job's output to
+    /// display markers. Remote jobs are masked by the secret-wrapped
     /// executor at poll time and store nothing here.
     secrets: Vec<(String, String)>,
 }
@@ -422,22 +422,22 @@ fn withheld_suffix_len(text: &str, secrets: &[(String, String)]) -> usize {
     hold
 }
 
-/// Mask a local job's secret values back to their placeholder names (#749).
-/// Spans are matched on the original text ([`filar_transport::mask_spans`]),
-/// so overlapping values cannot corrupt each other's matches and inserted
-/// placeholders are never re-scanned. In-memory only — nothing here is
-/// written to disk.
+/// Mask a local job's secret values to their display markers
+/// `‹secret NAME›` (#749, #750). Spans are matched on the original text
+/// ([`filar_transport::mask_spans`]), so overlapping values cannot corrupt
+/// each other's matches and inserted markers are never re-scanned.
+/// In-memory only — nothing here is written to disk.
 fn mask_job_secrets(text: &str, secrets: &[(String, String)]) -> String {
     filar_transport::mask_spans(text, &secret_replacements(secrets))
 }
 
-/// `(value, $name)` replacement pairs for the masking helpers; empty
-/// values are skipped.
+/// `(value, ‹secret name›)` replacement pairs for the masking helpers;
+/// empty values are skipped.
 fn secret_replacements(secrets: &[(String, String)]) -> Vec<(String, String)> {
     secrets
         .iter()
         .filter(|(_, v)| !v.is_empty())
-        .map(|(n, v)| (v.clone(), format!("${n}")))
+        .map(|(n, v)| (v.clone(), filar_core::secret_marker(n)))
         .collect()
 }
 
@@ -625,6 +625,19 @@ pub async fn start_job_with_secrets(
     executor: &dyn CommandExecutor,
     secrets: Option<&dyn SecretProvider>,
 ) -> Result<String> {
+    // A masked-secret marker copied from earlier output is display text,
+    // not the value — reject before anything starts, with an explanation
+    // for the model (#750). Remote commands hit the same gate in the
+    // secret-wrapped executor; this covers the local path too.
+    if filar_core::contains_secret_marker(command) {
+        return Err(CoreError::Other(
+            "command contains a masked-secret marker (‹secret …›): it is a \
+             display placeholder for a hidden value, not the value itself. \
+             Do not copy it into commands or files — reference the secret \
+             by its $FILAR_SECRET_N variable instead."
+                .to_string(),
+        ));
+    }
     let job_id = with_session(session_id, |session| Ok(job_id_for(session)))?;
 
     let pid = if is_local {
@@ -1478,11 +1491,11 @@ mod tests {
         let snap = settled_snapshot(&sid).await;
         assert_eq!(snap.state, JobState::Done { exit_code: 0 });
         // The child expanded the variable from its environment; the value
-        // is masked back to the placeholder in the UI snapshot.
-        assert_eq!(snap.output_tail, "$FILAR_SECRET_1");
+        // is masked to the display marker in the UI snapshot.
+        assert_eq!(snap.output_tail, "‹secret FILAR_SECRET_1›");
 
         let status = job_status(&sid, "job-1", 20, true, &exec).await.unwrap();
-        assert!(status.contains("$FILAR_SECRET_1"), "{status}");
+        assert!(status.contains("‹secret FILAR_SECRET_1›"), "{status}");
         assert!(!status.contains("bg-secret-749"), "secret leaked: {status}");
     }
 
@@ -1505,7 +1518,7 @@ mod tests {
 
         let snap = settled_snapshot(&sid).await;
         assert_eq!(snap.state, JobState::Done { exit_code: 0 });
-        assert_eq!(snap.output_tail.trim(), "$FILAR_SECRET_1");
+        assert_eq!(snap.output_tail.trim(), "‹secret FILAR_SECRET_1›");
 
         let status = job_status(&sid, "job-1", 20, true, &exec).await.unwrap();
         assert!(!status.contains("bg-secret-749"), "secret leaked: {status}");
@@ -1538,13 +1551,16 @@ mod tests {
     }
 
     #[test]
-    fn mask_job_secrets_replaces_values_with_placeholders() {
+    fn mask_job_secrets_replaces_values_with_markers() {
         let secrets = vec![
             ("FILAR_SECRET_10".to_string(), "long-value".to_string()),
             ("FILAR_SECRET_1".to_string(), "short".to_string()),
         ];
         let out = mask_job_secrets("long-value and short", &secrets);
-        assert_eq!(out, "$FILAR_SECRET_10 and $FILAR_SECRET_1");
+        assert_eq!(out, "‹secret FILAR_SECRET_10› and ‹secret FILAR_SECRET_1›");
+        // An unsubstituted literal placeholder is not a value — it stays.
+        let out = mask_job_secrets("literal $FILAR_SECRET_1", &secrets);
+        assert_eq!(out, "literal $FILAR_SECRET_1");
     }
 
     #[test]
@@ -1556,20 +1572,20 @@ mod tests {
             ("FILAR_SECRET_1".to_string(), "prefix-credential".to_string()),
         ];
         let out = mask_job_secrets("prefix-credential and prefix", &secrets);
-        assert_eq!(out, "$FILAR_SECRET_1 and $FILAR_SECRET_10");
+        assert_eq!(out, "‹secret FILAR_SECRET_1› and ‹secret FILAR_SECRET_10›");
         // A match starting inside an earlier one is merged, not skipped:
         // no fragment of either value stays visible.
         let overlap = vec![
             ("FILAR_SECRET_1".to_string(), "abc".to_string()),
             ("FILAR_SECRET_2".to_string(), "bcdef".to_string()),
         ];
-        assert_eq!(mask_job_secrets("abcdef", &overlap), "$FILAR_SECRET_2");
+        assert_eq!(mask_job_secrets("abcdef", &overlap), "‹secret FILAR_SECRET_2›");
     }
 
     #[test]
     fn mask_job_secrets_never_rescans_placeholders() {
         // A value equal to another secret's placeholder text: the inserted
-        // placeholder must not be masked a second time.
+        // marker must not be masked a second time.
         let secrets = vec![
             ("FILAR_SECRET_1".to_string(), "abc".to_string()),
             (
@@ -1577,7 +1593,26 @@ mod tests {
                 "$FILAR_SECRET_1".to_string(),
             ),
         ];
-        assert_eq!(mask_job_secrets("abc", &secrets), "$FILAR_SECRET_1");
+        assert_eq!(mask_job_secrets("abc", &secrets), "‹secret FILAR_SECRET_1›");
+    }
+
+    #[tokio::test]
+    async fn a_marker_in_a_job_command_is_rejected_before_it_starts() {
+        // #750: the model copied the display marker into a background job —
+        // nothing may start, and the error explains the marker.
+        let sid = test_session();
+        let exec = mock(vec![]);
+        let err = start_job_with_secrets(
+            &sid,
+            "printf '%s' '‹secret FILAR_SECRET_1›' > f",
+            true,
+            &exec,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("masked-secret marker"), "{err}");
+        assert!(snapshot(&sid, 10).is_empty(), "no job may be registered");
     }
 
     #[test]
@@ -1609,7 +1644,7 @@ mod tests {
 
     #[test]
     fn live_output_withholds_incomplete_secret_prefix_until_eof() {
-        let mut record = JobRecord {
+        let record = JobRecord {
             command: "job".to_string(),
             pid: None,
             state: JobState::Running,
@@ -1629,7 +1664,7 @@ mod tests {
             "hello prefix-credential".to_string();
         assert_eq!(
             local_output_tail(&record, 10, readers_still_open(&record)),
-            "hello $FILAR_SECRET_1"
+            "hello ‹secret FILAR_SECRET_1›"
         );
         // EOF: the fragment can never complete — it is shown as-is.
         *record.output_buf.as_ref().unwrap().lock().unwrap() = "hello pre".to_string();
@@ -1658,11 +1693,11 @@ mod tests {
             readers_open: Some(Arc::new(AtomicUsize::new(1))),
             secrets: vec![("FILAR_SECRET_1".to_string(), "abab".to_string())],
         };
-        assert_eq!(local_output_snapshot(&record), "$FILAR_SECRET_1");
-        assert_eq!(local_output_tail(&record, 10, readers_still_open(&record)), "$FILAR_SECRET_1");
+        assert_eq!(local_output_snapshot(&record), "‹secret FILAR_SECRET_1›");
+        assert_eq!(local_output_tail(&record, 10, readers_still_open(&record)), "‹secret FILAR_SECRET_1›");
         // Self-overlapping occurrences merge into one masked span.
         *record.output_buf.as_ref().unwrap().lock().unwrap() = "ababab".to_string();
-        assert_eq!(local_output_tail(&record, 10, readers_still_open(&record)), "$FILAR_SECRET_1");
+        assert_eq!(local_output_tail(&record, 10, readers_still_open(&record)), "‹secret FILAR_SECRET_1›");
         // An incomplete trailing fragment is still withheld while growing.
         record
             .readers_open
@@ -1689,8 +1724,8 @@ mod tests {
             readers_open: Some(Arc::new(AtomicUsize::new(1))),
             secrets: vec![("FILAR_SECRET_1".to_string(), "ABCXYZABC".to_string())],
         };
-        assert_eq!(local_output_snapshot(&record), "$FILAR_SECRET_1");
-        assert_eq!(local_output_tail(&record, 10, readers_still_open(&record)), "$FILAR_SECRET_1");
+        assert_eq!(local_output_snapshot(&record), "‹secret FILAR_SECRET_1›");
+        assert_eq!(local_output_tail(&record, 10, readers_still_open(&record)), "‹secret FILAR_SECRET_1›");
         // EOF releases the fragment (it can never complete) and masks.
         record
             .readers_open
@@ -1699,7 +1734,7 @@ mod tests {
             .store(0, AtomicOrdering::Release);
         assert_eq!(
             local_output_tail(&record, 10, readers_still_open(&record)),
-            "$FILAR_SECRET_1XYZ"
+            "‹secret FILAR_SECRET_1›XYZ"
         );
 
         // Two values, the second's incomplete prefix starts inside the
@@ -1714,10 +1749,10 @@ mod tests {
             .as_ref()
             .unwrap()
             .store(1, AtomicOrdering::Release);
-        assert_eq!(local_output_snapshot(&record), "$FILAR_SECRET_1");
-        assert_eq!(local_output_tail(&record, 10, readers_still_open(&record)), "$FILAR_SECRET_1");
+        assert_eq!(local_output_snapshot(&record), "‹secret FILAR_SECRET_1›");
+        assert_eq!(local_output_tail(&record, 10, readers_still_open(&record)), "‹secret FILAR_SECRET_1›");
         // The final `f` arrives: the merged complete match masks whole.
         *record.output_buf.as_ref().unwrap().lock().unwrap() = "abcdef".to_string();
-        assert_eq!(local_output_tail(&record, 10, readers_still_open(&record)), "$FILAR_SECRET_2");
+        assert_eq!(local_output_tail(&record, 10, readers_still_open(&record)), "‹secret FILAR_SECRET_2›");
     }
 }

@@ -552,6 +552,21 @@ pub async fn execute_tool_call_with_meta(
     call: &ParsedToolCall,
     executor: &dyn CommandExecutor,
 ) -> Result<(String, Option<i32>, Option<u64>)> {
+    // A masked-secret marker copied from earlier output is display text,
+    // not the value: running it would write the marker itself into the
+    // target. Reject before execution with an explanation for the model
+    // (#750). This covers the foreground path even when the executor is
+    // not secret-wrapped (no provider, or fleet mode); the wrapped
+    // executor and the background-job start apply the same gate.
+    if filar_core::contains_secret_marker(&call.command) {
+        return Err(CoreError::Other(
+            "command contains a masked-secret marker (‹secret …›): it is a \
+             display placeholder for a hidden value, not the value itself. \
+             Do not copy it into commands or files — reference the secret \
+             by its $FILAR_SECRET_N variable instead."
+                .to_string(),
+        ));
+    }
     info!(tool = ?call.kind, command = %call.command, "executing tool call");
     debug!(explanation = %call.explanation, "tool explanation");
 
@@ -694,6 +709,52 @@ mod tests {
         let args = serde_json::json!({"not_command": "foo"});
         let result = parse_tool_call("call_y", TOOL_RUN_COMMAND, &args);
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn foreground_command_with_a_marker_is_rejected_without_a_provider() {
+        // #750 review: the foreground dispatch must refuse a marker-bearing
+        // command even when the executor is not secret-wrapped (no provider,
+        // or fleet mode) — otherwise the marker text would be written into
+        // the target.
+        use filar_transport::CommandResult;
+        use std::sync::Mutex as StdMutex;
+        use std::time::Duration;
+
+        struct RecordingExecutor {
+            commands: StdMutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl CommandExecutor for RecordingExecutor {
+            async fn run(&self, command: &str) -> Result<CommandResult> {
+                self.commands.lock().unwrap().push(command.to_string());
+                Ok(CommandResult {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_code: Some(0),
+                    duration: Duration::from_millis(1),
+                    cwd: None,
+                })
+            }
+            async fn cancel(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let exec = RecordingExecutor { commands: StdMutex::new(vec![]) };
+        let args = serde_json::json!({
+            "command": "printf '%s' '‹secret FILAR_SECRET_1›' > f",
+            "explanation": "write the masked value"
+        });
+        let call = parse_tool_call("c1", TOOL_RUN_COMMAND, &args).unwrap();
+        let err = execute_tool_call_with_meta(&call, &exec).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("masked-secret marker"), "{msg}");
+        assert!(msg.contains("$FILAR_SECRET_N"), "explains the way out: {msg}");
+        assert!(
+            exec.commands.lock().unwrap().is_empty(),
+            "the executor must not see the command"
+        );
     }
 
     #[test]

@@ -14,8 +14,11 @@
 //! command's own exit code for the marker protocol.
 //!
 //! After execution, any occurrence of a secret value in stdout/stderr (or
-//! in an error message) is masked back to its placeholder name, so the LLM
-//! never sees the real secret.
+//! in an error message) is masked to the display marker
+//! `‹secret FILAR_SECRET_N›` ([`filar_core::secret_marker`], #750), so the
+//! LLM never sees the real secret and a masked value stays distinguishable
+//! from an unsubstituted `$FILAR_SECRET_N` literal. A command that itself
+//! contains a marker is rejected before execution with an explanation.
 
 use std::sync::Arc;
 
@@ -347,8 +350,10 @@ impl SecretSubstitutingExecutor {
         }
     }
 
-    /// Mask every secret value (and the quoted form the prelude used) back
-    /// to its placeholder name. All patterns are matched on the original
+    /// Mask every secret value (and the quoted form the prelude used) to
+    /// its display marker `‹secret NAME›` (#750) — never to the `$NAME`
+    /// placeholder itself, so a masked value cannot be mistaken for an
+    /// unsubstituted literal. All patterns are matched on the original
     /// text in one pass ([`mask_spans`]): the quoted form of a value starts
     /// earlier and is longer than the raw value, so it wins where both
     /// match, and overlapping values cannot corrupt each other's matches.
@@ -362,8 +367,9 @@ impl SecretSubstitutingExecutor {
                 ShellSyntax::Posix => posix_quote(v),
                 ShellSyntax::PowerShell => powershell_quote(v),
             };
-            replacements.push((quoted, format!("${n}")));
-            replacements.push((v.clone(), format!("${n}")));
+            let marker = filar_core::secret_marker(n);
+            replacements.push((quoted, marker.clone()));
+            replacements.push((v.clone(), marker));
         }
         for name in self.provider.secret_names() {
             if !name.starts_with('$') {
@@ -371,7 +377,7 @@ impl SecretSubstitutingExecutor {
             }
             if let Ok(value) = self.provider.get(&name) {
                 if !value.is_empty() {
-                    replacements.push((value, name));
+                    replacements.push((value, filar_core::secret_marker(&name)));
                 }
             }
         }
@@ -382,6 +388,18 @@ impl SecretSubstitutingExecutor {
 #[async_trait::async_trait]
 impl CommandExecutor for SecretSubstitutingExecutor {
     async fn run(&self, command: &str) -> Result<crate::CommandResult> {
+        // A masked-secret marker copied from earlier output is display
+        // text, not the value: running it would write the marker itself
+        // into the target. Reject with an explanation for the model (#750).
+        if filar_core::contains_secret_marker(command) {
+            return Err(CoreError::Other(
+                "command contains a masked-secret marker (‹secret …›): it is a \
+                 display placeholder for a hidden value, not the value itself. \
+                 Do not copy it into commands or files — reference the secret \
+                 by its $FILAR_SECRET_N variable instead."
+                    .to_string(),
+            ));
+        }
         let used = referenced_secrets_for_syntax(command, self.provider.as_ref(), self.syntax);
         let actual_command = self.wrap_command(command, &used);
 
@@ -494,8 +512,8 @@ mod tests {
         );
 
         // The output is sanitised — the actual secret is replaced with the
-        // placeholder name.
-        assert_eq!(result.stdout, "user:$FILAR_SECRET_1");
+        // display marker, distinct from the placeholder literal (#750).
+        assert_eq!(result.stdout, "user:‹secret FILAR_SECRET_1›");
     }
 
     #[tokio::test]
@@ -511,7 +529,7 @@ mod tests {
         let exec = SecretSubstitutingExecutor::new(mock, provider);
         let result = exec.run("some-cmd").await.unwrap();
 
-        assert_eq!(result.stderr, "error: auth failed for $FILAR_SECRET_1");
+        assert_eq!(result.stderr, "error: auth failed for ‹secret FILAR_SECRET_1›");
     }
 
     #[tokio::test]
@@ -556,7 +574,7 @@ mod tests {
 
         let executed = mock.last_command.lock().unwrap().clone();
         assert!(executed.contains("FILAR_SECRET_2='mypassword'; export FILAR_SECRET_2"));
-        assert_eq!(result.stdout, "pw=$FILAR_SECRET_2");
+        assert_eq!(result.stdout, "pw=‹secret FILAR_SECRET_2›");
     }
 
     #[tokio::test]
@@ -578,7 +596,7 @@ mod tests {
         assert!(executed.contains("FILAR_SECRET_1='alice'; export FILAR_SECRET_1"));
         assert!(executed.contains("FILAR_SECRET_2='bob'; export FILAR_SECRET_2"));
         assert!(executed.contains("unset FILAR_SECRET_1 FILAR_SECRET_2"));
-        assert_eq!(result.stdout, "$FILAR_SECRET_1 and $FILAR_SECRET_2 are here");
+        assert_eq!(result.stdout, "‹secret FILAR_SECRET_1› and ‹secret FILAR_SECRET_2› are here");
     }
 
     /// A provider that rotates its value after the first read: the first
@@ -615,7 +633,45 @@ mod tests {
             .run("printf '%s' \"$FILAR_SECRET_1\"")
             .await
             .unwrap();
-        assert_eq!(result.stdout, "leak: $FILAR_SECRET_1");
+        assert_eq!(result.stdout, "leak: ‹secret FILAR_SECRET_1›");
+    }
+
+    #[tokio::test]
+    async fn masked_value_is_distinct_from_an_unsubstituted_literal() {
+        // #750: `cat` of a file holding the real value shows the marker;
+        // `echo '$FILAR_SECRET_1'` shows the literal. The two must differ.
+        let provider = Arc::new(StaticSecretProvider::new());
+        provider.insert("$FILAR_SECRET_1", "s3cr3t");
+        let provider_trait: Arc<dyn SecretProvider> = provider;
+        let mock = Arc::new(MockExecutor::new("value: s3cr3t literal: $FILAR_SECRET_1"));
+        let exec = SecretSubstitutingExecutor::new(mock, provider_trait);
+        let result = exec.run("cat f; echo '$FILAR_SECRET_1'").await.unwrap();
+        assert_eq!(
+            result.stdout,
+            "value: ‹secret FILAR_SECRET_1› literal: $FILAR_SECRET_1"
+        );
+    }
+
+    #[tokio::test]
+    async fn command_with_a_marker_is_rejected_before_execution() {
+        // #750: the model copied the marker from earlier output into a
+        // command — it must not run, and the error must explain why.
+        let provider = Arc::new(StaticSecretProvider::new());
+        provider.insert("$FILAR_SECRET_1", "s3cr3t");
+        let provider_trait: Arc<dyn SecretProvider> = provider;
+        let mock = Arc::new(MockExecutor::new(""));
+        let exec = SecretSubstitutingExecutor::new(mock.clone(), provider_trait);
+        let err = exec
+            .run("printf '%s' '‹secret FILAR_SECRET_1›' > f")
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("masked-secret marker"), "{msg}");
+        assert!(msg.contains("$FILAR_SECRET_N"), "explains the way out: {msg}");
+        assert!(
+            mock.last_command.lock().unwrap().is_empty(),
+            "the inner executor must not see the command"
+        );
     }
 
     /// A mock executor that always returns an error containing the
@@ -658,8 +714,8 @@ mod tests {
             "secret leaked in error: {err_msg}"
         );
         assert!(
-            err_msg.contains("$FILAR_SECRET_1"),
-            "placeholder missing in error: {err_msg}"
+            err_msg.contains("‹secret FILAR_SECRET_1›"),
+            "marker missing in error: {err_msg}"
         );
     }
 
@@ -679,7 +735,7 @@ mod tests {
         let msg = err.to_string();
         assert!(!msg.contains("x'y"), "raw value leaked: {msg}");
         assert!(!msg.contains("x'\\''y"), "escaped value leaked: {msg}");
-        assert!(msg.contains("$FILAR_SECRET_1"), "{msg}");
+        assert!(msg.contains("‹secret FILAR_SECRET_1›"), "{msg}");
     }
 
     #[tokio::test]
@@ -700,7 +756,7 @@ mod tests {
         let executed = mock.last_command.lock().unwrap().clone();
         assert!(executed.contains("FILAR_SECRET_1='one'"));
         assert!(executed.contains("FILAR_SECRET_10='ten'"));
-        assert_eq!(result.stdout, "$FILAR_SECRET_1 and $FILAR_SECRET_10");
+        assert_eq!(result.stdout, "‹secret FILAR_SECRET_1› and ‹secret FILAR_SECRET_10›");
     }
 
     #[tokio::test]
@@ -734,7 +790,7 @@ mod tests {
 
         let executed = mock.last_command.lock().unwrap().clone();
         assert!(executed.contains("FILAR_SECRET_TESTENV='env-pw-42'; export FILAR_SECRET_TESTENV"));
-        assert_eq!(result.stdout, "auth=$FILAR_SECRET_TESTENV");
+        assert_eq!(result.stdout, "auth=‹secret FILAR_SECRET_TESTENV›");
 
         std::env::remove_var("FILAR_SECRET_TESTENV");
     }
@@ -840,7 +896,7 @@ mod tests {
             .run("echo $FILAR_SECRET_1 $FILAR_SECRET_10")
             .await
             .unwrap();
-        assert_eq!(result.stdout, "$FILAR_SECRET_1 and $FILAR_SECRET_10");
+        assert_eq!(result.stdout, "‹secret FILAR_SECRET_1› and ‹secret FILAR_SECRET_10›");
     }
 
     #[test]
@@ -906,7 +962,7 @@ mod tests {
         assert!(executed.contains("Write-Output $FILAR_SECRET_1"));
         // No POSIX cleanup suffix in PowerShell mode.
         assert!(!executed.contains("unset"));
-        assert_eq!(result.stdout, "$FILAR_SECRET_1");
+        assert_eq!(result.stdout, "‹secret FILAR_SECRET_1›");
     }
 
     // ── #364: heredoc commands and the real local executor path ────────
@@ -953,8 +1009,8 @@ mod tests {
 
         assert_eq!(result.exit_code, Some(0));
         // The shell received the real secret and printed it; sanitisation
-        // masked it back to the placeholder for the LLM.
-        assert_eq!(result.stdout.trim(), "$FILAR_SECRET_1");
+        // masked it to the display marker for the LLM.
+        assert_eq!(result.stdout.trim(), "‹secret FILAR_SECRET_1›");
         assert!(!result.stdout.contains("p@ss-w0rd-364"));
     }
 
@@ -1061,7 +1117,7 @@ mod tests {
             .unwrap();
         assert_eq!(result.exit_code, Some(0), "stderr: {}", result.stderr);
         // The value reached the child environment; sanitisation masks it.
-        assert_eq!(result.stdout.trim(), "$FILAR_SECRET_1");
+        assert_eq!(result.stdout.trim(), "‹secret FILAR_SECRET_1›");
         assert!(!result.stdout.contains("env-visible-42"));
     }
 

@@ -1947,12 +1947,12 @@ mod tests {
             found = true;
             let raw = std::fs::read_to_string(&path).expect("raw journal");
             assert!(!raw.contains("hunter2-tui-secret"), "secret leaked: {raw}");
-            assert!(records[0].command.contains("$FILAR_SECRET_TOKEN"));
+            assert!(records[0].command.contains("‹secret FILAR_SECRET_TOKEN›"));
             assert!(records[0]
                 .arbiter_reason
                 .as_deref()
                 .unwrap_or_default()
-                .contains("$FILAR_SECRET_TOKEN"));
+                .contains("‹secret FILAR_SECRET_TOKEN›"));
         }
         assert!(found, "no journal record was written");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2532,7 +2532,11 @@ mod tests {
         let snapshot = StaticSecretProvider::with_secrets(
             [("$TOKEN".to_string(), "hunter2-boundary-secret".to_string())].into(),
         );
-        let prefix = "x".repeat(MAX_AUDIT_FIELD_CHARS - 10);
+        // The value (23 chars) straddles the bound; the display marker
+        // `‹secret TOKEN›` (14 chars, #750) is longer than the old `$TOKEN`,
+        // so the prefix leaves room for the whole marker while the value
+        // still crosses the cut.
+        let prefix = "x".repeat(MAX_AUDIT_FIELD_CHARS - 20);
         let command = format!("{prefix} hunter2-boundary-secret tail");
         let rec = AuditRecord::new(
             "1",
@@ -2543,7 +2547,7 @@ mod tests {
         );
         let out = redact_and_bound(rec, &snapshot);
         assert!(!out.command.contains("hunter2"), "{}", out.command);
-        assert!(out.command.contains("$TOKEN"), "{}", out.command);
+        assert!(out.command.contains("‹secret TOKEN›"), "{}", out.command);
         assert!(out.command.chars().count() <= MAX_AUDIT_FIELD_CHARS + 1);
     }
 

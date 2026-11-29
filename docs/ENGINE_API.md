@@ -304,8 +304,8 @@ form). On Windows the job's PowerShell script initialises `$NAME` from
 `$env:NAME`, so the value never appears in the `-Command` line a process
 observer could read. Reference detection follows the local shell's case
 rules (PowerShell names are case-insensitive, POSIX exact). The pairs stay
-in memory only to mask the job's output back to
-placeholder names: masking matches values on the original text and merges
+in memory only to mask the job's output to display markers
+`‹secret NAME›` (#750): masking matches values on the original text and merges
 overlapping matches (including self-overlapping ones), so no fragment of a
 secret stays visible; while a local job's readers have not reached EOF a
 trailing fragment that is a proper prefix of a secret value is withheld
@@ -316,7 +316,9 @@ so neither a complete match nor an incomplete prefix starting inside one
 is ever split or exposed. A snapshot's `output_settled` flag comes from the
 same reader-state observation as the holdback, so a tail that withheld a
 fragment is never reported as settled (the frontend keeps polling until the
-EOF release).
+EOF release). A command that itself contains a masked-secret marker
+(`‹secret …›`) is refused before the job starts — the marker is display text
+for a hidden value, not the value; the error explains this to the model.
 
 **Fleet mode.** `AgentBuilder::fleet(true)` marks an agent that works over a
 group of hosts. Only `run_command` is offered: `read_file`, `list_dir` and the
@@ -1057,6 +1059,7 @@ let _agent = builder.log_sources(sources);
 | `filar_core::AuditConfig`, new field `Config::audit`; `audit::ensure_writable_dir`, `audit::apply_retention` (#699) | `Config` literals without `..Default::default()` need `audit`; the helpers are additive | Add `audit: AuditConfig::default()` (journal off); opt in with `enabled: true`. `validate()` names the offending field, `resolve_dir()` falls back to the OS data directory, `ensure_writable_dir` is a hard start-up check and `apply_retention` prunes old journal files (never the current day's) |
 | `audit::AuditRecord` gained `run_id: Option<String>` (#700 review) | `AuditRecord` literals without `..` need the field; readers are unaffected (`serde(default)`) | Add `run_id: None`, or stamp a per-process-run id when writing — `session_id` restarts each run, so the Ctrl+S session tail matches on `run_id` too |
 | `SecretSubstitutingExecutor` sets a real shell variable instead of splicing the value into the command text; new `ShellSyntax` (`Posix` default, `PowerShell`), `SecretSubstitutingExecutor::with_syntax`, `filar_transport::referenced_secrets`, `filar_transport::referenced_secrets_for_syntax`, `filar_transport::mask_spans`, `filar_transport::match_spans`, `filar_transport::powershell_quote`, `filar_agent::background::start_job_with_secrets` (#749) | Nothing compiles differently — `new()` keeps the POSIX behaviour; commands that relied on the value being visible inside single quotes now see the literal placeholder (the shell expands the reference itself) | Wrap with `with_syntax(ShellSyntax::PowerShell)` when the inner executor is a Windows local PowerShell; double-quote references (`"$FILAR_SECRET_N"`) when passing the value as literal data so word splitting and glob expansion cannot alter it — an unquoted reference is only equivalent where neither applies. `'…$FILAR_SECRET_N…'` stays literal by design. A secret is set whenever its name occurs as a whole word anywhere in the command (a bare `os.environ["FILAR_SECRET_N"]` counts; PowerShell matches the name case-insensitively, POSIX exactly); a read-only target therefore refuses any command mentioning a secret — the envelope is not allowlisted, the same stance the fleet gate takes by name |
+| Secret values in output, errors, the audit journal, session exports and `redact_secrets` are masked to the display marker `‹secret FILAR_SECRET_N›` instead of the `$FILAR_SECRET_N` placeholder; new `filar_core::secret_marker`, `filar_core::contains_secret_marker` (#750) | Nothing compiles differently; text that matched the old `$FILAR_SECRET_N` mask (parsers, tests, prompts) sees the marker instead. An unsubstituted `$FILAR_SECRET_N` literal in output now stays as-is — the two cases are distinguishable | Build markers with `secret_marker(name)` (one format product-wide); never parse the marker as a value. A command containing a marker is refused before execution on every path — foreground tool dispatch (`execute_tool_call_with_meta`), `SecretSubstitutingExecutor::run` and `start_job_with_secrets` — with an explanation for the model; do not retry it verbatim. `redact_secrets` is idempotent: repeated passes (the TUI redacts, then `AuditWriter::append` redacts again with the same snapshot) leave existing markers intact. Audit records already written with the old `$FILAR_SECRET_N` mask are not rewritten |
 
 `CommandExecutor` and `LlmClient` are unchanged.
 
