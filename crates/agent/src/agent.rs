@@ -566,7 +566,8 @@ impl AgentBuilder {
     /// When set, the executor is wrapped in [`SecretSubstitutingExecutor`] during
     /// [`build`](Self::build). Referenced `$FILAR_SECRET_N` names become real
     /// shell variables set for the duration of the command (#749), and
-    /// secret values in command output are masked back to placeholders.
+    /// secret values in command output are masked to display markers
+    /// `‹secret FILAR_SECRET_N›` (#750).
     pub fn secret_provider(mut self, provider: Arc<dyn SecretProvider>) -> Self {
         self.secret_provider = Some(provider);
         self

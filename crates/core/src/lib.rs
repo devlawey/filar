@@ -57,7 +57,8 @@ pub use kube_pod::{PodLimits, PodRef, PodSelector};
 pub use log_sources::{K8sFieldPreset, K8sFields, LogAuth, LogSourceConfig, LogSourceKind};
 pub use os_family::{OsFamily, OS_RELEASE_COMMAND};
 pub use secrets::{
-    redact, redact_secrets, ssh_cred_name, ssh_key_passphrase_name, ssh_target_display_name,
+    contains_secret_marker, redact, redact_secrets, secret_marker, ssh_cred_name,
+    ssh_key_passphrase_name, ssh_target_display_name,
     BitwardenProvider, ChainSecretProvider, EnvSecretProvider, KeePassXcProvider,
     KeyringSecretProvider, OnePasswordProvider, SecretProvider, StaticSecretProvider,
     DEFAULT_SECRET_CLI_TIMEOUT_SECS,
