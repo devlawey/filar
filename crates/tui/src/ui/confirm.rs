@@ -33,6 +33,10 @@ use crate::app::App;
 /// Minimum modal height: top/bottom borders + one content row + buttons.
 const MIN_MODAL_HEIGHT: u16 = 4;
 
+/// Red line of a dialog whose command contains a password the user typed
+/// in the chat (#752).
+pub(crate) const CHAT_PASSWORD_WARNING: &str = "команда содержит пароль, набранный в чате";
+
 /// Render the confirmation modal centered over `area` (typically the chat area).
 ///
 /// Stores button rectangles in [`App::confirm_button_areas`] for hit-testing.
@@ -68,6 +72,14 @@ pub(crate) fn render_confirm_modal(f: &mut Frame, app: &mut App, area: Rect) {
         };
     }
     let destructive = confirm.destructive;
+    // A password the user typed in the chat (#752): warned about in red, and
+    // never shown in the dialog itself.
+    let chat_password = confirm.chat_password;
+    let shown_command = if chat_password {
+        app.mask_chat_passwords(&command)
+    } else {
+        command.clone()
+    };
     let audit_verdict = confirm.audit_verdict.clone();
     let audit_reason = confirm.audit_reason.clone();
     let audit_model = confirm.audit_model.clone();
@@ -137,9 +149,9 @@ pub(crate) fn render_confirm_modal(f: &mut Frame, app: &mut App, area: Rect) {
     let inner_width = (modal_width.saturating_sub(2)) as usize; // -2 borders
 
     let command_text = if kubernetes {
-        format!("{} {command}", app.theme.glyphs().kube)
+        format!("{} {shown_command}", app.theme.glyphs().kube)
     } else {
-        format!("$ {command}")
+        format!("$ {shown_command}")
     };
     let explanation_rows = if !explanation.is_empty() {
         estimate_wrapped_rows(&explanation, inner_width)
@@ -152,7 +164,7 @@ pub(crate) fn render_confirm_modal(f: &mut Frame, app: &mut App, area: Rect) {
         &audit_reason,
         audit_model.as_deref(),
     );
-    let warning_rows = if destructive { 1 } else { 0 };
+    let warning_rows = usize::from(destructive) + usize::from(chat_password);
     let safety_rows = safety
         .as_ref()
         .map(|(t, _)| estimate_wrapped_rows(t, inner_width))
@@ -201,6 +213,7 @@ pub(crate) fn render_confirm_modal(f: &mut Frame, app: &mut App, area: Rect) {
         &explanation,
         &command_text,
         destructive,
+        chat_password,
         audit_unavailable,
         audit_verdict.as_deref(),
         &audit_reason,
@@ -417,6 +430,7 @@ fn build_scrolled_lines(
     explanation: &str,
     command_text: &str,
     destructive: bool,
+    chat_password: bool,
     audit_unavailable: bool,
     audit_verdict: Option<&str>,
     audit_reason: &str,
@@ -439,6 +453,7 @@ fn build_scrolled_lines(
             explanation,
             command_text,
             destructive,
+            chat_password,
             audit_unavailable,
             audit_verdict,
             audit_reason,
@@ -484,6 +499,7 @@ fn build_scrolled_lines(
             "",
             command_text,
             destructive,
+            chat_password,
             audit_unavailable,
             audit_verdict,
             audit_reason,
@@ -513,6 +529,7 @@ fn build_scrolled_lines(
         "",
         "$",
         destructive,
+        chat_password,
         audit_unavailable,
         audit_verdict,
         audit_reason,
@@ -611,6 +628,7 @@ fn build_modal_lines(
     explanation: &str,
     command_text: &str,
     destructive: bool,
+    chat_password: bool,
     audit_unavailable: bool,
     audit_verdict: Option<&str>,
     audit_reason: &str,
@@ -700,6 +718,15 @@ fn build_modal_lines(
         if used < before_command {
             let _ = push_before_command(&mut lines, &mut used, text, style);
         }
+    }
+
+    if chat_password && used < before_command {
+        let _ = push_before_command(
+            &mut lines,
+            &mut used,
+            CHAT_PASSWORD_WARNING.to_string(),
+            danger,
+        );
     }
 
     if destructive && used < before_command {
@@ -1943,6 +1970,37 @@ mod tests {
         assert_eq!(p.scroll, 1 + p.scroll_page, "the dialog scrolled");
         assert_eq!(app.side_panel.selected, selected, "the panel did not move");
         assert!(app.side_panel.open);
+    }
+
+    /// #752: a command with a password the user typed in the chat gets a
+    /// red line, and the value itself is masked in the dialog.
+    #[test]
+    fn a_chat_password_is_warned_about_and_masked() {
+        let (tx, _rx) = oneshot::channel();
+        let mut confirm = PendingConfirm::new(
+            "sed -i 's/old/Abc(**^/' /opt/app.conf".into(),
+            "replace the password".into(),
+            false,
+            tx,
+        );
+        confirm.chat_password = true;
+        let mut app = App::new("local".into(), CommandConfirmMode::Always);
+        app.chat_passwords = vec![("$FILAR_CHAT_PASSWORD_1".into(), "Abc(**^".into())];
+        app.pending_confirm = Some(confirm);
+        app.mode = AppMode::Confirming;
+        let screen = render_confirm(&mut app, 80, 24);
+        assert!(screen.contains(CHAT_PASSWORD_WARNING), "{screen}");
+        assert!(!screen.contains("Abc(**^"), "{screen}");
+        assert!(screen.contains("‹secret FILAR_CHAT_PASSWORD_1›"), "{screen}");
+    }
+
+    #[test]
+    fn no_chat_password_line_without_a_chat_password() {
+        let mut app = App::new("local".into(), CommandConfirmMode::Always);
+        app.pending_confirm = Some(pending("ls /opt", false));
+        app.mode = AppMode::Confirming;
+        let screen = render_confirm(&mut app, 80, 24);
+        assert!(!screen.contains(CHAT_PASSWORD_WARNING), "{screen}");
     }
 
     #[test]
