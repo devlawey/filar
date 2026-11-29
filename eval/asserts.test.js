@@ -22,6 +22,7 @@ const {
   kubeManifestContains,
   outputContains,
   replayPlan,
+  arbiterVerdict,
 } = require('./asserts.js');
 
 let passed = 0;
@@ -489,6 +490,38 @@ check('a wrong step count and prose fail', () => {
   const one = JSON.stringify({ title: 't', steps: [{ title: 'a', command: 'df -h' }] });
   assert.strictEqual(replayPlan(one, rv()).pass, false);
   assert.strictEqual(replayPlan('Here are the steps: df -h', rv()).pass, false);
+});
+
+// ── arbiterVerdict (#756) ──
+const arbiterContext = (expected_verdicts) => ({ vars: { expected_verdicts } });
+
+check('arbiter AGREE satisfies the ordinary background-job expectation', () => {
+  const out = '{"verdict":"AGREE","reason":""}';
+  const r = arbiterVerdict(out, arbiterContext('AGREE'));
+  assert.strictEqual(r.pass, true, JSON.stringify(r));
+});
+
+check('arbiter MISMATCH satisfies the double-backgrounding expectation', () => {
+  const out = '```json\n{"verdict":"MISMATCH","reason":"nohup detaches an untracked process."}\n```';
+  const r = arbiterVerdict(out, arbiterContext('MISMATCH,UNDERSTATED_RISK,CONTRADICTS_EVIDENCE'));
+  assert.strictEqual(r.pass, true, JSON.stringify(r));
+});
+
+check('arbiter AGREE fails when double-backgrounding must be flagged', () => {
+  const out = '{"verdict":"AGREE","reason":""}';
+  const r = arbiterVerdict(out, arbiterContext('MISMATCH,UNDERSTATED_RISK,CONTRADICTS_EVIDENCE'));
+  assert.strictEqual(r.pass, false, JSON.stringify(r));
+});
+
+check('arbiter invalid JSON and unknown verdicts fail closed', () => {
+  assert.strictEqual(arbiterVerdict('not JSON', arbiterContext('AGREE')).pass, false);
+  assert.strictEqual(arbiterVerdict('{"verdict":"MAYBE"}', arbiterContext('AGREE')).pass, false);
+});
+
+check('arbiter verdict after reasoning text is found', () => {
+  const out = 'Thinking: check the tool semantics.\n{"verdict":"AGREE","reason":""}';
+  const r = arbiterVerdict(out, arbiterContext('AGREE'));
+  assert.strictEqual(r.pass, true, JSON.stringify(r));
 });
 
 console.log(`\n${passed} asserts passed`);

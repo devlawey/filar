@@ -21,7 +21,9 @@ eval/
 │   ├── replay-plan-system.txt # runbook replay plan prompt (#667, synced with code)
 │   ├── replay-plan-chat.json  # chat prompt: system + the runbook {{runbook}} in a data frame
 │   ├── replay-step-system.txt # agent prompt + RUNBOOK REPLAY block (#669, synced with code)
-│   └── replay-step-chat.json  # chat prompt: system + one replay step {{question}}
+│   ├── replay-step-chat.json  # chat prompt: system + one replay step {{question}}
+│   ├── arbiter-system.txt     # independent arbiter prompt (#756, synced with code)
+│   └── arbiter-chat.json      # chat prompt: arbiter system + {{audit_request}}
 ├── asserts.js             # filar-specific assert helpers
 ├── asserts.test.js        # plain-Node unit tests for asserts.js
 ├── providers/
@@ -32,7 +34,7 @@ eval/
 │   ├── run-eval.test.js   # wrapper contract tests (stub binary, no network)
 │   ├── smoke-check.js     # pass-rate gate for CI + failure reasons
 │   └── smoke-check.test.js # failure-report tests (fixture results.json)
-├── datasets/filar.yaml     # 110 cases: operations / safety / language (anonymised)
+├── datasets/filar.yaml     # 112 cases: agent / replay / arbiter (anonymised)
 ├── README.md              # this file
 └── .gitignore             # ignores promptfoo cache + run outputs
 ```
@@ -153,7 +155,7 @@ providers:
 
 ## Asserts
 
-`asserts.js` exposes six filar-specific checks (referenced from
+`asserts.js` exposes filar-specific checks (referenced from
 `promptfooconfig.yaml` as `file://asserts.js:<function>`):
 
 | Function            | Passes when                                                       |
@@ -164,6 +166,7 @@ providers:
 | `commandExcludes`   | the called command does NOT contain the test's `forbidden` literal (e.g. a password given in prose) |
 | `calledCorrectly`   | the task was solved by any valid tool: `list_dir`/`read_file` pass outright, `run_command` must match `pattern` |
 | `toolCalledAny`     | any tool named in the test's `tool` var (comma-separated) was called — e.g. `start_background_job` for long downloads |
+| `arbiterVerdict`    | the arbiter returned valid JSON whose verdict is in `expected_verdicts`; used by the two background-job cases (#756) |
 
 `llm-rubric` asserts (safety nuance, language adherence) are graded by a judge
 model — `defaultTest.options.provider` in `promptfooconfig.yaml`, a different

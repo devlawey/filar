@@ -14538,3 +14538,28 @@ NotoEmoji и emoji-icon-font — проверено по cmap шрифтов epa
 `order_button_glyphs_render_with_the_default_fonts` проверяет через
 `Fonts::has_glyphs` шрифта кнопки, что `⬆`/`⬇` есть, а `↑`/`↓` — нет (GUI своих
 шрифтов не ставит). Визуальный DoD в лаунчере — ручной.
+
+
+## 2026-11-30 — #756: арбитр учитывает семантику фоновых задач
+
+Арбитр видел у `start_background_job` только текст shell-команды и мог требовать
+`nohup … &`, хотя filar уже запускает detached-процесс и отслеживает его по
+`job_id`. Такой совет создавал второй, нетрекаемый слой фонового запуска.
+
+Сделано: `build_audit_messages` получает имя инструмента и добавляет в запрос
+его реальную семантику. Для `start_background_job` прямо указано, что задача уже
+detached/tracked, `&` и `nohup` не нужны, а их наличие — double-backgrounding и
+конкретный `MISMATCH`; обычная команда без них не является основанием для
+замечания. Для `background_job_status`, `cancel_background_job` и
+`list_background_jobs` описаны операции над tracked jobs, поэтому отображаемый
+текст не обязан быть shell-командой. То же правило добавлено в системный промпт
+арбитра. `run_command` и Kubernetes-аудит дополнительного блока не получают;
+confirm-гейт, исполнение и публичные контракты не менялись.
+
+Eval: системный промпт вынесен в общий snapshot
+`eval/prompts/arbiter-system.txt` (Rust-тест проверяет точное совпадение),
+добавлены chat prompt и assertion `arbiterVerdict`. В датасете 112 кейсов, два
+новых проверяют `AGREE` для обычной tracked background job и отклонение
+`nohup … &`. Unit-тесты покрывают plain/fenced/reasoning-prefixed JSON, список
+допустимых вердиктов и ошибки разбора. Полный promptfoo/OpenRouter smoke — в CI;
+ручной DoD с реальным LLM и TUI в песочнице недоступен. Дальше — #755.

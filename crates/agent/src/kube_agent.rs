@@ -347,6 +347,7 @@ impl KubeAgent {
             destructive,
             &self.arbiter_target(),
             &history_tail,
+            "kubernetes",
         );
         let audit = arbiter::run_audit(
             audit_by.llm.as_ref(),
