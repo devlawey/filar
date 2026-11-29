@@ -2794,11 +2794,22 @@ async fn run_app(
                             );
                             let confirm_mode = app.sessions[app.active].confirm_mode;
                             let fleet_tab = app.sessions[app.active].fleet.is_some();
+                            // A local (non-SSH, non-pod, non-fleet) tab on
+                            // Windows runs PowerShell; the secret variable
+                            // must be set in that syntax (#749).
+                            let local_tab = !fleet_tab
+                                && !app.in_pod_tab()
+                                && app.sessions[app.active].ssh_info.is_none();
                             tokio::spawn(async move {
                                 let wrapped = SecretSubstitutingExecutor::new(
                                     exec,
                                     provider as Arc<dyn SecretProvider>,
                                 );
+                                let wrapped = if local_tab && cfg!(windows) {
+                                    wrapped.with_syntax(filar_transport::ShellSyntax::PowerShell)
+                                } else {
+                                    wrapped
+                                };
                                 let event = match wrapped.run(&cmd).await {
                                     Ok(result) => {
                                         let mut output = result.stdout.clone();

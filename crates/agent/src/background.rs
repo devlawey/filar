@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use filar_core::{CoreError, Result};
+use filar_core::{CoreError, Result, SecretProvider};
 use filar_transport::CommandExecutor;
 use tracing::{debug, info, warn};
 
@@ -61,6 +61,11 @@ struct JobRecord {
     /// child can be reaped before its last output is read, so "exited" and
     /// "output complete" are separate facts (#431).
     readers_open: Option<Arc<AtomicUsize>>,
+    /// Local jobs: `(name without $, value)` pairs injected into the child's
+    /// environment (#749), kept in memory only to mask the job's output back
+    /// to placeholder names. Remote jobs are masked by the secret-wrapped
+    /// executor at poll time and store nothing here.
+    secrets: Vec<(String, String)>,
 }
 
 /// Per-session job table.
@@ -209,10 +214,18 @@ fn detach_from_parent_console(cmd: &mut tokio::process::Command) {
 
 /// The PowerShell script a local background job runs: progress records are
 /// silenced — they go to the console, never to the captured pipes (#523).
+/// Referenced secrets become PowerShell variables for `$NAME` references,
+/// initialised from the child's environment (injected via `Command::env`):
+/// the value never appears in the `-Command` line, which a process observer
+/// could read for the job's whole lifetime (#749 review).
 /// Built on every platform so it is tested everywhere.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn powershell_job_script(command: &str) -> String {
-    format!("$ProgressPreference = 'SilentlyContinue'\n{command}")
+fn powershell_job_script(command: &str, secrets: &[(String, String)]) -> String {
+    let mut prelude = String::from("$ProgressPreference = 'SilentlyContinue'");
+    for (name, _) in secrets {
+        prelude.push_str(&format!("\n${name} = $env:{name}"));
+    }
+    format!("{prelude}\n{command}")
 }
 
 /// Decrements the open-reader count when a reader task ends, however it ends.
@@ -226,13 +239,13 @@ impl Drop for ReaderGuard {
 
 type LocalJob = (tokio::process::Child, Arc<Mutex<String>>, Arc<AtomicUsize>);
 
-async fn spawn_local_job(command: &str) -> Result<LocalJob> {
+async fn spawn_local_job(command: &str, secrets: &[(String, String)]) -> Result<LocalJob> {
     let output_buf = Arc::new(Mutex::new(String::new()));
     let readers_open = Arc::new(AtomicUsize::new(0));
 
     #[cfg(windows)]
     let mut cmd = {
-        let script = powershell_job_script(command);
+        let script = powershell_job_script(command, secrets);
         let mut c = tokio::process::Command::new("powershell");
         c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
         detach_from_parent_console(&mut c);
@@ -244,6 +257,13 @@ async fn spawn_local_job(command: &str) -> Result<LocalJob> {
         c.args(["-c", command]);
         c
     };
+
+    // Referenced secrets reach the child as real environment variables:
+    // `$FILAR_SECRET_N` expands from the environment, nothing is spliced
+    // into the command text, and the variables die with the child (#749).
+    for (name, value) in secrets {
+        cmd.env(name, value);
+    }
 
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
@@ -334,12 +354,91 @@ fn refresh_local_job(record: &mut JobRecord) {
 }
 
 fn local_output_snapshot(record: &JobRecord) -> String {
+    let growing = readers_still_open(record);
     if let Some(ref buf) = record.output_buf {
         if let Ok(guard) = buf.lock() {
-            return guard.clone();
+            return visible_local_output(&guard, &record.secrets, growing);
         }
     }
-    record.output.clone()
+    visible_local_output(&record.output, &record.secrets, growing)
+}
+
+/// Whether a local job's output may still grow: its stdout/stderr readers
+/// have not reached EOF yet.
+fn readers_still_open(record: &JobRecord) -> bool {
+    record
+        .readers_open
+        .as_ref()
+        .is_some_and(|open| open.load(AtomicOrdering::Acquire) > 0)
+}
+
+/// Buffer content safe to show. While output may still grow, a trailing
+/// suffix of the ORIGINAL text that is a proper prefix of a secret value is
+/// withheld: the value can arrive split across reads, and a live snapshot
+/// must not expose it in part. The suffix may begin inside a complete
+/// match (self-overlapping values, or a second value overlapping the
+/// first): the match is never split — it is shown whole, masked, and
+/// everything after it stays withheld. Once the readers reach EOF a
+/// remaining fragment can never complete, so it is released and masked
+/// (#749).
+fn visible_local_output(raw: &str, secrets: &[(String, String)], growing: bool) -> String {
+    if !growing || secrets.is_empty() {
+        return mask_job_secrets(raw, secrets);
+    }
+    let hold = withheld_suffix_len(raw, secrets);
+    if hold == 0 {
+        return mask_job_secrets(raw, secrets);
+    }
+    let mut end = raw.len() - hold;
+    // Never split a complete match: if one straddles the holdback boundary,
+    // show it whole (masked) and withhold everything after it — the tail of
+    // the incomplete prefix is secret material and must not surface.
+    for (start, span_end) in filar_transport::match_spans(raw, &secret_replacements(secrets)) {
+        if start < end && span_end > end {
+            end = span_end;
+            break;
+        }
+    }
+    mask_job_secrets(&raw[..end], secrets)
+}
+
+/// Length of the longest trailing suffix of `text` that is a proper prefix
+/// of some secret value (0 when none). The result stays on a char boundary.
+fn withheld_suffix_len(text: &str, secrets: &[(String, String)]) -> usize {
+    let bytes = text.as_bytes();
+    let mut hold = 0;
+    for (_, value) in secrets {
+        let v = value.as_bytes();
+        let max = v.len().saturating_sub(1).min(bytes.len());
+        for len in (hold + 1)..=max {
+            if bytes.ends_with(&v[..len]) {
+                hold = len;
+            }
+        }
+    }
+    while hold > 0 && !text.is_char_boundary(text.len() - hold) {
+        hold -= 1;
+    }
+    hold
+}
+
+/// Mask a local job's secret values back to their placeholder names (#749).
+/// Spans are matched on the original text ([`filar_transport::mask_spans`]),
+/// so overlapping values cannot corrupt each other's matches and inserted
+/// placeholders are never re-scanned. In-memory only — nothing here is
+/// written to disk.
+fn mask_job_secrets(text: &str, secrets: &[(String, String)]) -> String {
+    filar_transport::mask_spans(text, &secret_replacements(secrets))
+}
+
+/// `(value, $name)` replacement pairs for the masking helpers; empty
+/// values are skipped.
+fn secret_replacements(secrets: &[(String, String)]) -> Vec<(String, String)> {
+    secrets
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(n, v)| (v.clone(), format!("${n}")))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -506,10 +605,40 @@ pub async fn start_job(
     is_local: bool,
     executor: &dyn CommandExecutor,
 ) -> Result<String> {
+    start_job_with_secrets(session_id, command, is_local, executor, None).await
+}
+
+/// Start a background job, injecting referenced Ctrl+P secrets (#749).
+///
+/// **Local:** the secrets the command references become the child's real
+/// environment variables (plus PowerShell variables on Windows); they die
+/// with the child and are masked out of its captured output.
+///
+/// **Remote:** the command goes through the secret-wrapped executor, which
+/// exports the variable in the persistent shell for the `nohup` spawn and
+/// unsets it right after — the job keeps its inherited copy, the shell does
+/// not keep the variable.
+pub async fn start_job_with_secrets(
+    session_id: &str,
+    command: &str,
+    is_local: bool,
+    executor: &dyn CommandExecutor,
+    secrets: Option<&dyn SecretProvider>,
+) -> Result<String> {
     let job_id = with_session(session_id, |session| Ok(job_id_for(session)))?;
 
     let pid = if is_local {
-        let (child, output_buf, readers_open) = spawn_local_job(command).await?;
+        // Detection follows the local shell's case rules: PowerShell names
+        // are case-insensitive, POSIX names are exact (#749 review).
+        let syntax = if cfg!(windows) {
+            filar_transport::ShellSyntax::PowerShell
+        } else {
+            filar_transport::ShellSyntax::Posix
+        };
+        let resolved = secrets
+            .map(|p| filar_transport::referenced_secrets_for_syntax(command, p, syntax))
+            .unwrap_or_default();
+        let (child, output_buf, readers_open) = spawn_local_job(command, &resolved).await?;
         let pid = child.id();
         with_session(session_id, |session| {
             session.jobs.insert(
@@ -523,6 +652,7 @@ pub async fn start_job(
                     local_child: Some(child),
                     output_buf: Some(output_buf),
                     readers_open: Some(readers_open),
+                    secrets: resolved,
                 },
             );
             Ok(())
@@ -543,6 +673,7 @@ pub async fn start_job(
                     local_child: None,
                     output_buf: None,
                     readers_open: None,
+                    secrets: Vec::new(),
                 },
             );
             Ok(())
@@ -795,11 +926,13 @@ pub fn snapshot(session_id: &str, tail_lines: usize) -> Vec<JobSnapshot> {
         .iter_mut()
         .map(|(id, record)| {
             refresh_local_job(record);
-            let output_tail = local_output_tail(record, tail_lines);
-            let output_settled = record
-                .readers_open
-                .as_ref()
-                .is_none_or(|open| open.load(AtomicOrdering::Acquire) == 0);
+            // One observation of the reader state drives both the holdback
+            // and the settled flag: a tail that withheld a fragment must
+            // never be reported as settled, or the frontend would stop
+            // polling before the EOF release (#749 review).
+            let growing = readers_still_open(record);
+            let output_tail = local_output_tail(record, tail_lines, growing);
+            let output_settled = !growing;
             let num = id
                 .strip_prefix("job-")
                 .and_then(|n| n.parse().ok())
@@ -821,15 +954,25 @@ pub fn snapshot(session_id: &str, tail_lines: usize) -> Vec<JobSnapshot> {
     jobs.into_iter().map(|(_, snap)| snap).collect()
 }
 
-/// Last `tail_lines` lines of a job's output, read under the buffer lock
-/// without copying the whole buffer.
-fn local_output_tail(record: &JobRecord, tail_lines: usize) -> String {
+/// Last `tail_lines` lines of a job's output. Secret values are masked
+/// before the tail is cut (#749): cutting first could split a value at the
+/// boundary and leak a fragment that no longer matches for masking. With
+/// no secrets there is nothing to mask or withhold — the tail is taken
+/// directly from the locked buffer, without copying it whole. `growing`
+/// is the caller's single observation of the reader state, shared with
+/// the snapshot's settled flag.
+fn local_output_tail(record: &JobRecord, tail_lines: usize, growing: bool) -> String {
     if let Some(ref buf) = record.output_buf {
         if let Ok(guard) = buf.lock() {
-            return last_lines(&guard, tail_lines);
+            if record.secrets.is_empty() {
+                return last_lines(&guard, tail_lines);
+            }
+            let visible = visible_local_output(&guard, &record.secrets, growing);
+            return last_lines(&visible, tail_lines);
         }
     }
-    last_lines(&record.output, tail_lines)
+    let visible = visible_local_output(&record.output, &record.secrets, growing);
+    last_lines(&visible, tail_lines)
 }
 
 /// Last `n` lines of `text` (without a trailing newline).
@@ -877,11 +1020,25 @@ mod tests {
     /// Progress is silenced before the job's command runs (#523).
     #[test]
     fn powershell_job_script_silences_progress_first() {
-        let script = powershell_job_script("Test-NetConnection 10.0.0.1");
+        let script = powershell_job_script("Test-NetConnection 10.0.0.1", &[]);
         assert_eq!(
             script,
             "$ProgressPreference = 'SilentlyContinue'\nTest-NetConnection 10.0.0.1"
         );
+    }
+
+    /// Referenced secrets become PowerShell variables before the command,
+    /// initialised from the child environment — the value itself never
+    /// appears in the script (the `-Command` line) (#749).
+    #[test]
+    fn powershell_job_script_sets_secret_variables() {
+        let secrets = vec![("FILAR_SECRET_1".to_string(), "x'y".to_string())];
+        let script = powershell_job_script("Write-Output $FILAR_SECRET_1", &secrets);
+        assert_eq!(
+            script,
+            "$ProgressPreference = 'SilentlyContinue'\n$FILAR_SECRET_1 = $env:FILAR_SECRET_1\nWrite-Output $FILAR_SECRET_1"
+        );
+        assert!(!script.contains("x'y"), "value on the command line: {script}");
     }
 
     struct MockExecutor {
@@ -1284,5 +1441,283 @@ mod tests {
     fn unexpected_start_output_is_an_error() {
         assert!(parse_remote_start("sh: nohup: not found\n").is_err());
         assert_eq!(parse_remote_start("noise\n__FILAR_PID__=12\n").unwrap(), RemoteStart::Started(12));
+    }
+
+    // --- #749: secrets in local background jobs -----------------------------
+
+    /// Wait (bounded) for a local job to exit and its readers to finish.
+    async fn settled_snapshot(sid: &str) -> JobSnapshot {
+        let mut snap = snapshot(sid, 10).remove(0);
+        for _ in 0..200 {
+            if snap.output_settled && snap.state != JobState::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            snap = snapshot(sid, 10).remove(0);
+        }
+        snap
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_job_secret_reaches_child_env_and_output_is_masked() {
+        let sid = test_session();
+        let exec = mock(vec![]);
+        let provider = filar_core::StaticSecretProvider::new();
+        provider.insert("$FILAR_SECRET_1", "bg-secret-749");
+        start_job_with_secrets(
+            &sid,
+            "printf '%s' \"$FILAR_SECRET_1\"",
+            true,
+            &exec,
+            Some(&provider),
+        )
+        .await
+        .unwrap();
+
+        let snap = settled_snapshot(&sid).await;
+        assert_eq!(snap.state, JobState::Done { exit_code: 0 });
+        // The child expanded the variable from its environment; the value
+        // is masked back to the placeholder in the UI snapshot.
+        assert_eq!(snap.output_tail, "$FILAR_SECRET_1");
+
+        let status = job_status(&sid, "job-1", 20, true, &exec).await.unwrap();
+        assert!(status.contains("$FILAR_SECRET_1"), "{status}");
+        assert!(!status.contains("bg-secret-749"), "secret leaked: {status}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn local_job_secret_reaches_powershell_variable_and_output_is_masked() {
+        let sid = test_session();
+        let exec = mock(vec![]);
+        let provider = filar_core::StaticSecretProvider::new();
+        provider.insert("$FILAR_SECRET_1", "bg-secret-749");
+        start_job_with_secrets(
+            &sid,
+            "Write-Output $FILAR_SECRET_1",
+            true,
+            &exec,
+            Some(&provider),
+        )
+        .await
+        .unwrap();
+
+        let snap = settled_snapshot(&sid).await;
+        assert_eq!(snap.state, JobState::Done { exit_code: 0 });
+        assert_eq!(snap.output_tail.trim(), "$FILAR_SECRET_1");
+
+        let status = job_status(&sid, "job-1", 20, true, &exec).await.unwrap();
+        assert!(!status.contains("bg-secret-749"), "secret leaked: {status}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_job_unreferenced_secret_is_not_injected() {
+        let sid = test_session();
+        let exec = mock(vec![]);
+        let provider = filar_core::StaticSecretProvider::new();
+        provider.insert("$FILAR_SECRET_1", "unused-bg");
+        // The command probes the registered name itself, constructed at
+        // runtime so the text never contains the whole word (which would
+        // trigger detection). `unset` first isolates the check from any
+        // inherited value; a launcher that injects every registered secret
+        // would make printenv succeed and fail this test.
+        start_job_with_secrets(
+            &sid,
+            "n=\"FILAR_SECRET_\"\"1\"; unset \"$n\"; printenv \"$n\"",
+            true,
+            &exec,
+            Some(&provider),
+        )
+        .await
+        .unwrap();
+        let snap = settled_snapshot(&sid).await;
+        assert_eq!(snap.state, JobState::Failed { exit_code: 1 });
+        assert!(snap.output_tail.is_empty());
+    }
+
+    #[test]
+    fn mask_job_secrets_replaces_values_with_placeholders() {
+        let secrets = vec![
+            ("FILAR_SECRET_10".to_string(), "long-value".to_string()),
+            ("FILAR_SECRET_1".to_string(), "short".to_string()),
+        ];
+        let out = mask_job_secrets("long-value and short", &secrets);
+        assert_eq!(out, "$FILAR_SECRET_10 and $FILAR_SECRET_1");
+    }
+
+    #[test]
+    fn mask_job_secrets_resolves_overlapping_values() {
+        // The shorter value is a prefix of the longer one: matching on the
+        // original text must mask the full longer value, not leave its tail.
+        let secrets = vec![
+            ("FILAR_SECRET_10".to_string(), "prefix".to_string()),
+            ("FILAR_SECRET_1".to_string(), "prefix-credential".to_string()),
+        ];
+        let out = mask_job_secrets("prefix-credential and prefix", &secrets);
+        assert_eq!(out, "$FILAR_SECRET_1 and $FILAR_SECRET_10");
+        // A match starting inside an earlier one is merged, not skipped:
+        // no fragment of either value stays visible.
+        let overlap = vec![
+            ("FILAR_SECRET_1".to_string(), "abc".to_string()),
+            ("FILAR_SECRET_2".to_string(), "bcdef".to_string()),
+        ];
+        assert_eq!(mask_job_secrets("abcdef", &overlap), "$FILAR_SECRET_2");
+    }
+
+    #[test]
+    fn mask_job_secrets_never_rescans_placeholders() {
+        // A value equal to another secret's placeholder text: the inserted
+        // placeholder must not be masked a second time.
+        let secrets = vec![
+            ("FILAR_SECRET_1".to_string(), "abc".to_string()),
+            (
+                "FILAR_SECRET_2".to_string(),
+                "$FILAR_SECRET_1".to_string(),
+            ),
+        ];
+        assert_eq!(mask_job_secrets("abc", &secrets), "$FILAR_SECRET_1");
+    }
+
+    #[test]
+    fn powershell_job_script_keeps_values_out_of_the_command_line() {
+        // The value reaches the child via Command::env only: a process
+        // observer reading the -Command line must not see it, whatever
+        // characters it contains (#749 review).
+        let value = "x\u{2019}; Write-Output INJECTED; #";
+        let secrets = vec![("FILAR_SECRET_1".to_string(), value.to_string())];
+        let script = powershell_job_script("Write-Output $FILAR_SECRET_1", &secrets);
+        assert!(
+            script.contains("$FILAR_SECRET_1 = $env:FILAR_SECRET_1"),
+            "{script}"
+        );
+        assert!(!script.contains(value), "value on the command line: {script}");
+    }
+
+    #[test]
+    fn withheld_suffix_len_finds_incomplete_prefixes() {
+        let secrets = vec![("FILAR_SECRET_1".to_string(), "prefix-credential".to_string())];
+        assert_eq!(withheld_suffix_len("hello pre", &secrets), 3);
+        assert_eq!(withheld_suffix_len("hello prefix-credentia", &secrets), 16);
+        // A complete value is masked, not withheld; unrelated text holds nothing.
+        assert_eq!(withheld_suffix_len("hello prefix-credential", &secrets), 0);
+        assert_eq!(withheld_suffix_len("hello", &secrets), 0);
+        assert_eq!(withheld_suffix_len("", &secrets), 0);
+        assert_eq!(withheld_suffix_len("hello pre", &[]), 0);
+    }
+
+    #[test]
+    fn live_output_withholds_incomplete_secret_prefix_until_eof() {
+        let mut record = JobRecord {
+            command: "job".to_string(),
+            pid: None,
+            state: JobState::Running,
+            output: String::new(),
+            log_path: None,
+            local_child: None,
+            output_buf: Some(Arc::new(Mutex::new("hello pre".to_string()))),
+            readers_open: Some(Arc::new(AtomicUsize::new(1))),
+            secrets: vec![("FILAR_SECRET_1".to_string(), "prefix-credential".to_string())],
+        };
+        // Readers still open: the trailing fragment could grow into the
+        // secret — neither the snapshot nor the tail may show it.
+        assert_eq!(local_output_snapshot(&record), "hello ");
+        assert_eq!(local_output_tail(&record, 10, readers_still_open(&record)), "hello ");
+        // A complete value is masked even while output is growing.
+        *record.output_buf.as_ref().unwrap().lock().unwrap() =
+            "hello prefix-credential".to_string();
+        assert_eq!(
+            local_output_tail(&record, 10, readers_still_open(&record)),
+            "hello $FILAR_SECRET_1"
+        );
+        // EOF: the fragment can never complete — it is shown as-is.
+        *record.output_buf.as_ref().unwrap().lock().unwrap() = "hello pre".to_string();
+        record
+            .readers_open
+            .as_ref()
+            .unwrap()
+            .store(0, AtomicOrdering::Release);
+        assert_eq!(local_output_tail(&record, 10, readers_still_open(&record)), "hello pre");
+        assert_eq!(local_output_snapshot(&record), "hello pre");
+    }
+
+    #[test]
+    fn live_holdback_never_splits_a_complete_self_overlapping_match() {
+        // Regression: value `abab`, live output `abab` — the trailing `ab`
+        // is a proper prefix of the value, but the output is a COMPLETE
+        // match and must be masked whole, not cut down to a leaked `ab`.
+        let record = JobRecord {
+            command: "job".to_string(),
+            pid: None,
+            state: JobState::Running,
+            output: String::new(),
+            log_path: None,
+            local_child: None,
+            output_buf: Some(Arc::new(Mutex::new("abab".to_string()))),
+            readers_open: Some(Arc::new(AtomicUsize::new(1))),
+            secrets: vec![("FILAR_SECRET_1".to_string(), "abab".to_string())],
+        };
+        assert_eq!(local_output_snapshot(&record), "$FILAR_SECRET_1");
+        assert_eq!(local_output_tail(&record, 10, readers_still_open(&record)), "$FILAR_SECRET_1");
+        // Self-overlapping occurrences merge into one masked span.
+        *record.output_buf.as_ref().unwrap().lock().unwrap() = "ababab".to_string();
+        assert_eq!(local_output_tail(&record, 10, readers_still_open(&record)), "$FILAR_SECRET_1");
+        // An incomplete trailing fragment is still withheld while growing.
+        record
+            .readers_open
+            .as_ref()
+            .unwrap()
+            .store(1, AtomicOrdering::Release);
+        *record.output_buf.as_ref().unwrap().lock().unwrap() = "xab".to_string();
+        assert_eq!(local_output_tail(&record, 10, readers_still_open(&record)), "x");
+    }
+
+    #[test]
+    fn live_holdback_protects_prefix_starting_inside_a_complete_match() {
+        // Regression: value `ABCXYZABC`, live output `ABCXYZABCXYZ` — the
+        // incomplete second occurrence starts inside the complete match.
+        // The match is shown whole (masked); the trailing `XYZ` is withheld.
+        let mut record = JobRecord {
+            command: "job".to_string(),
+            pid: None,
+            state: JobState::Running,
+            output: String::new(),
+            log_path: None,
+            local_child: None,
+            output_buf: Some(Arc::new(Mutex::new("ABCXYZABCXYZ".to_string()))),
+            readers_open: Some(Arc::new(AtomicUsize::new(1))),
+            secrets: vec![("FILAR_SECRET_1".to_string(), "ABCXYZABC".to_string())],
+        };
+        assert_eq!(local_output_snapshot(&record), "$FILAR_SECRET_1");
+        assert_eq!(local_output_tail(&record, 10, readers_still_open(&record)), "$FILAR_SECRET_1");
+        // EOF releases the fragment (it can never complete) and masks.
+        record
+            .readers_open
+            .as_ref()
+            .unwrap()
+            .store(0, AtomicOrdering::Release);
+        assert_eq!(
+            local_output_tail(&record, 10, readers_still_open(&record)),
+            "$FILAR_SECRET_1XYZ"
+        );
+
+        // Two values, the second's incomplete prefix starts inside the
+        // first's complete match: `abc` + `bcdef`, live buffer `abcde`.
+        record.secrets = vec![
+            ("FILAR_SECRET_1".to_string(), "abc".to_string()),
+            ("FILAR_SECRET_2".to_string(), "bcdef".to_string()),
+        ];
+        *record.output_buf.as_ref().unwrap().lock().unwrap() = "abcde".to_string();
+        record
+            .readers_open
+            .as_ref()
+            .unwrap()
+            .store(1, AtomicOrdering::Release);
+        assert_eq!(local_output_snapshot(&record), "$FILAR_SECRET_1");
+        assert_eq!(local_output_tail(&record, 10, readers_still_open(&record)), "$FILAR_SECRET_1");
+        // The final `f` arrives: the merged complete match masks whole.
+        *record.output_buf.as_ref().unwrap().lock().unwrap() = "abcdef".to_string();
+        assert_eq!(local_output_tail(&record, 10, readers_still_open(&record)), "$FILAR_SECRET_2");
     }
 }

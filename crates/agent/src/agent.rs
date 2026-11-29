@@ -373,10 +373,10 @@ pub struct Agent {
     confirm_timeout: Option<Duration>,
     /// Optional timeout for command execution.
     command_timeout: Option<Duration>,
-    /// Optional secret provider (stored for potential future use).
-    /// The executor is already wrapped in `SecretSubstitutingExecutor`
-    /// during `build()` if this is set.
-    #[allow(dead_code)]
+    /// Secret provider for `$FILAR_SECRET_N` variable injection and output
+    /// sanitisation. The executor is wrapped in `SecretSubstitutingExecutor`
+    /// during `build()` if this is set; local background jobs receive the
+    /// same secrets through [`crate::background::start_job_with_secrets`].
     secret_provider: Option<Arc<dyn SecretProvider>>,
     /// Optional LLM client for the independent command arbiter.
     arbiter_llm: Option<Arc<dyn LlmClient>>,
@@ -561,11 +561,11 @@ impl AgentBuilder {
         self
     }
 
-    /// Set a secret provider for command substitution and output sanitisation.
+    /// Set a secret provider for secret variable injection and output sanitisation.
     ///
     /// When set, the executor is wrapped in [`SecretSubstitutingExecutor`] during
-    /// [`build`](Self::build). `$FILAR_SECRET_N` placeholders in commands are
-    /// replaced with actual values from the provider before execution, and
+    /// [`build`](Self::build). Referenced `$FILAR_SECRET_N` names become real
+    /// shell variables set for the duration of the command (#749), and
     /// secret values in command output are masked back to placeholders.
     pub fn secret_provider(mut self, provider: Arc<dyn SecretProvider>) -> Self {
         self.secret_provider = Some(provider);
@@ -711,7 +711,18 @@ impl AgentBuilder {
         // available; this is what makes that true.
         let secret_provider = if self.fleet { None } else { self.secret_provider };
         let executor: Arc<dyn CommandExecutor> = match &secret_provider {
-            Some(provider) => Arc::new(SecretSubstitutingExecutor::new(executor, provider.clone())),
+            Some(provider) => {
+                let wrapped = SecretSubstitutingExecutor::new(executor, provider.clone());
+                // The secret variable is set in the target shell's syntax:
+                // PowerShell for Windows local execution, POSIX everywhere
+                // else (SSH, pod exec, Unix local) (#749).
+                let wrapped = if self.is_local && cfg!(windows) {
+                    wrapped.with_syntax(filar_transport::ShellSyntax::PowerShell)
+                } else {
+                    wrapped
+                };
+                Arc::new(wrapped)
+            }
             None => executor,
         };
         let mut system_prompt = self.system_prompt.unwrap_or_else(||
@@ -1561,11 +1572,12 @@ impl Agent {
     async fn execute_parsed_tool(&self, parsed: &tools::ParsedToolCall) -> Result<ToolOutput> {
         let output = match parsed.kind {
             tools::ToolKind::StartBackgroundJob => {
-                crate::background::start_job(
+                crate::background::start_job_with_secrets(
                     &self.session_id,
                     &parsed.command,
                     self.is_local,
                     self.executor.as_ref(),
+                    self.secret_provider.as_deref(),
                 )
                 .await
             }
@@ -2000,8 +2012,9 @@ mod tests {
     #[tokio::test]
     async fn agent_substitutes_secret_inserted_after_build() {
         // #364 regression: a Ctrl+P secret registered AFTER the agent is
-        // built must be substituted into tool commands (heredoc included),
-        // and the real value must never reach the LLM-visible output.
+        // built must reach tool commands (heredoc included) as a real shell
+        // variable (#749), and the real value must never reach the
+        // LLM-visible output.
         let heredoc_cmd = "printf '%s\n' \"$FILAR_SECRET_1\" | sudo -S tee /tmp/f <<'EOF'\n<x/>\nEOF";
         let tool_call = ChatResponse::tool_calls("", vec![ToolCall {
             id: "call_1".into(),
@@ -2047,15 +2060,20 @@ mod tests {
         let result = agent.run("write the file", &[]).await.unwrap();
         assert!(result.contains("Done."));
 
-        // The inner executor received the substituted command.
+        // The inner executor received the variable prelude and the command
+        // verbatim — the shell expands the reference itself (#749).
         let executed = executor.last_command.lock().unwrap().clone();
         assert!(
-            executed.contains("\"hunter2\""),
-            "secret not substituted in executed command: {executed}"
+            executed.contains("FILAR_SECRET_1='hunter2'; export FILAR_SECRET_1"),
+            "secret variable not set in executed command: {executed}"
         );
         assert!(
-            !executed.contains("$FILAR_SECRET_1"),
-            "placeholder not substituted: {executed}"
+            executed.contains("\"$FILAR_SECRET_1\""),
+            "command reference must survive for the shell to expand: {executed}"
+        );
+        assert!(
+            executed.contains("unset FILAR_SECRET_1"),
+            "cleanup suffix missing: {executed}"
         );
 
         // The LLM-visible output is sanitised — no real secret.
