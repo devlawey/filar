@@ -14361,3 +14361,16 @@ python3-тест явно проверяет наличие python3 и скип�
 с пояснением (executor и фоновая задача). CHANGELOG — Changed (#750);
 ENGINE_API — строка миграции и абзац в background jobs.
 
+Ревью (раунд 1, PR #760): два замечания CodeRabbit приняты. (1) Отказ команды
+с маркером теперь покрывает и foreground-путь без secret-обёртки (нет
+провайдера или fleet): гейт `contains_secret_marker` добавлен в
+`tools::execute_tool_call_with_meta` — единая точка диспетчеризации
+run_command/read_file/list_dir; обёрнутый executor и фоновая задача уже
+проверяли. (2) `redact_secrets` сделана идемпотентной: существующие маркеры
+`‹secret …›` защищаются control-плейсхолдерами (`protect_existing_markers`)
+и восстанавливаются дословно, иначе второй проход (TUI `redact_and_bound` →
+`AuditWriter::append` с тем же снапшотом) переписывал бы слово `secret` или
+голое имя слота внутри маркера, когда значение секрета — их подстрока.
+Тесты: `foreground_command_with_a_marker_is_rejected_without_a_provider`,
+`redact_secrets_is_idempotent_when_a_value_is_a_substring_of_the_marker`.
+

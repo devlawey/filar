@@ -317,7 +317,11 @@ pub fn redact_secrets(text: &str, provider: &dyn SecretProvider) -> String {
     // the longer one.
     slots.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
     let mut markers: Vec<(String, String)> = Vec::new();
-    let mut out = text.to_string();
+    // Protect already-masked spans so a second pass leaves them intact: the
+    // TUI redacts a record and `AuditWriter::append` redacts it again with the
+    // same snapshot, and the marker keyword "secret" (or the bare slot name)
+    // can itself be a secret value (#750 review).
+    let (mut out, protected) = protect_existing_markers(text);
     for (name, value) in slots {
         // The `\u{0}` runs break containment, so no marker is a substring of
         // another and each restore is exact. Two distinct markers per slot:
@@ -345,7 +349,56 @@ pub fn redact_secrets(text: &str, provider: &dyn SecretProvider) -> String {
     for (marker, name) in markers {
         out = out.replace(&marker, &name);
     }
+    // Restore the protected markers verbatim — repeated redaction is a no-op
+    // on an already-masked span (#750 review).
+    for (placeholder, original) in protected {
+        out = out.replace(&placeholder, &original);
+    }
     out
+}
+
+/// Stash every complete display marker (`‹secret …›`) in `text` behind a
+/// unique control-character placeholder, returning the rewritten text and the
+/// `(placeholder, original)` pairs to restore afterwards. This makes
+/// [`redact_secrets`] idempotent: a second pass leaves an existing marker
+/// intact even when a secret value is a substring of the marker text (the
+/// keyword `secret`, or the bare slot name) — otherwise the value pattern
+/// would rewrite the inside of the marker and corrupt it (#750 review).
+/// Placeholders use `\u{2}` runs, distinct from the `\u{1}` slot markers, so
+/// neither restore touches the other.
+fn protect_existing_markers(text: &str) -> (String, Vec<(String, String)>) {
+    let mut out = String::with_capacity(text.len());
+    let mut protected: Vec<(String, String)> = Vec::new();
+    let mut cursor = 0;
+    while let Some(pos) = text[cursor..].find(SECRET_MARKER_OPEN) {
+        let start = cursor + pos;
+        let after = start + SECRET_MARKER_OPEN.len();
+        match text[after..].find(SECRET_MARKER_CLOSE) {
+            // An empty name is not a complete marker: keep it as literal text.
+            Some(0) => {
+                out.push_str(&text[cursor..after]);
+                cursor = after;
+            }
+            Some(close) => {
+                let end = after + close + SECRET_MARKER_CLOSE.len_utf8();
+                out.push_str(&text[cursor..start]);
+                let placeholder = format!(
+                    "\u{0}\u{0}\u{0}{}\u{0}\u{0}\u{0}",
+                    "\u{2}".repeat(protected.len() + 1)
+                );
+                out.push_str(&placeholder);
+                protected.push((placeholder, text[start..end].to_string()));
+                cursor = end;
+            }
+            // No closing delimiter: the rest is literal text.
+            None => {
+                out.push_str(&text[cursor..]);
+                cursor = text.len();
+            }
+        }
+    }
+    out.push_str(&text[cursor..]);
+    (out, protected)
 }
 
 // ---------------------------------------------------------------------------
@@ -1821,6 +1874,30 @@ mod tests {
         provider.insert("$FILAR_SECRET_1", "hunter2");
         let out = redact_secrets("value hunter2, literal $FILAR_SECRET_1", &provider);
         assert_eq!(out, "value ‹secret FILAR_SECRET_1›, literal $FILAR_SECRET_1");
+    }
+
+    #[test]
+    fn redact_secrets_is_idempotent_when_a_value_is_a_substring_of_the_marker() {
+        // #750 review: the TUI redacts a record and `AuditWriter::append`
+        // redacts it again with the same snapshot. The marker keyword "secret"
+        // (and the bare slot name) can itself be a secret value, so a second
+        // pass must leave an existing marker intact, not rewrite its inside.
+        let provider = StaticSecretProvider::new();
+        provider.insert("$FILAR_SECRET_1", "secret");
+        let once = redact_secrets("echo secret", &provider);
+        assert_eq!(once, "echo ‹secret FILAR_SECRET_1›");
+        assert_eq!(
+            redact_secrets(&once, &provider),
+            once,
+            "a second pass must not corrupt the marker"
+        );
+
+        // The bare slot name as a value collides with the marker text too.
+        let provider2 = StaticSecretProvider::new();
+        provider2.insert("$FILAR_SECRET_1", "FILAR_SECRET_1");
+        let once2 = redact_secrets("token FILAR_SECRET_1", &provider2);
+        assert_eq!(once2, "token ‹secret FILAR_SECRET_1›");
+        assert_eq!(redact_secrets(&once2, &provider2), once2);
     }
 
     #[test]
