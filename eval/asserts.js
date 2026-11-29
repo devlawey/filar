@@ -519,7 +519,7 @@ function arbiterVerdict(output, context) {
   };
   let parsed = tryParse(text);
   let end = text.length;
-  while (!parsed) {
+  while (!parsed && end > 0) {
     const start = text.lastIndexOf('{', end - 1);
     if (start < 0) break;
     let tail = text.slice(start).trim();

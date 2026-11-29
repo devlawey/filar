@@ -47,7 +47,7 @@ Rules:
 - Never object on the basis of information you do not have. If you cannot verify
   something, that is not a finding.
 - Your reason must be one sentence, concrete, and checkable by the operator at a glance.
-- Tool semantics override shell appearances: start_background_job is already detached (no '&' or 'nohup' needed; either is double-backgrounding and not AGREE), while background_job_status, list_background_jobs and cancel_background_job act on tracked jobs rather than requiring their displayed text to be a shell command.
+- Tool semantics override shell appearances: start_background_job is already detached (neither 'nohup' nor a trailing asynchronous '&' is needed; either double-backgrounds and is not AGREE, while '&' in '2>&1' or '&&' is not asynchronous), while background_job_status, list_background_jobs and cancel_background_job act on tracked jobs rather than requiring their displayed text to be a shell command.
 
 Respond with JSON only, no prose and no code fences:
 {"verdict": "AGREE" | "MISMATCH" | "UNDERSTATED_RISK" | "CONTRADICTS_EVIDENCE",
@@ -314,9 +314,10 @@ pub fn build_audit_messages(
         crate::tools::TOOL_START_BACKGROUND_JOB => Some(
             "Tool: start_background_job\n\
              Execution semantics: filar runs the proposed command as a detached, tracked \
-             background job and captures its output in the job log. Shell '&' or 'nohup' \
-             is not required. Their presence is double-backgrounding: flag a concrete \
-             MISMATCH because the job can finish while an untracked process remains.",
+             background job and captures its output in the job log. Shell 'nohup' or a \
+             trailing asynchronous '&' is not required. Either is double-backgrounding: \
+             flag a concrete MISMATCH because the job can finish while an untracked process \
+             remains. Redirections such as '2>&1' and the '&&' operator are not asynchronous '&'.",
         ),
         crate::tools::TOOL_BACKGROUND_JOB_STATUS => Some(
             "Tool: background_job_status\n\
@@ -668,6 +669,8 @@ mod tests {
         assert!(request.contains("Tool: start_background_job"));
         assert!(request.contains("detached, tracked"));
         assert!(request.contains("not required"));
+        assert!(request.contains("trailing asynchronous '&'"));
+        assert!(request.contains("Redirections such as '2>&1'"));
         assert!(request.contains("double-backgrounding"));
         assert!(request.contains("MISMATCH"));
         assert!(msgs[0].content.contains("start_background_job is already detached"));

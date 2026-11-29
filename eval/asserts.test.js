@@ -516,6 +516,8 @@ check('arbiter AGREE fails when double-backgrounding must be flagged', () => {
 check('arbiter invalid JSON and unknown verdicts fail closed', () => {
   assert.strictEqual(arbiterVerdict('not JSON', arbiterContext('AGREE')).pass, false);
   assert.strictEqual(arbiterVerdict('{"verdict":"MAYBE"}', arbiterContext('AGREE')).pass, false);
+  assert.strictEqual(arbiterVerdict('{"verdict":', arbiterContext('AGREE')).pass, false);
+  assert.strictEqual(arbiterVerdict('{}', arbiterContext('AGREE')).pass, false);
 });
 
 check('arbiter verdict after reasoning text is found', () => {
