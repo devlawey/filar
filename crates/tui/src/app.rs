@@ -7127,11 +7127,11 @@ impl App {
                 }
                 filar_agent::AgentEvent::LoopStopped(stop) => {
                     // The agent stopped on its own (#753): one line, then the
-                    // model's summary streams in as a new answer block.
-                    if self.streaming {
-                        self.streaming = false;
-                    }
-                    self.push_message(ChatBlock::System(stop.line()));
+                    // model's summary streams in as a new answer block. A
+                    // registered value (a chat password in the repeated
+                    // command, #752) is masked like in exports.
+                    let line = filar_core::redact_secrets(&stop.line(), self.secrets.as_ref());
+                    self.push_message(ChatBlock::System(line));
                     auto_scroll = self.scroll == 0;
                 }
                 filar_agent::AgentEvent::Cancelled { .. } => {
@@ -9323,6 +9323,26 @@ mod tests {
             app.messages
         );
         assert!(matches!(&app.messages[n - 1], ChatBlock::Agent(t) if t == "I kept restoring the backup."));
+    }
+
+    #[test]
+    fn the_loop_stop_line_masks_a_registered_value() {
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        app.secrets.insert("$FILAR_CHAT_PASSWORD_1", "Abc(**^");
+        let session_id = app.sessions[app.active].id;
+        app.handle_agent_event(TuiEvent::Agent {
+            session_id,
+            event: filar_agent::AgentEvent::LoopStopped(filar_agent::LoopStop::Repeating {
+                command: "echo Abc(**^ | sudo -S true".into(),
+                times: 3,
+            }),
+        });
+        let line = match app.messages.last() {
+            Some(ChatBlock::System(t)) => t.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(!line.contains("Abc(**^"), "{line}");
+        assert!(line.contains("‹secret FILAR_CHAT_PASSWORD_1›"), "{line}");
     }
 
     // --- #752: a password typed in the chat ---------------------------------

@@ -1123,9 +1123,21 @@ impl Agent {
                                 "Agent repeatedly proposed commands without the required explanation. Stopping.".into()
                             ));
                         }
-                        for (id, err) in errors {
-                            warn!(tool = %id, "missing explanation in safe mode");
-                            messages.push(ChatMessage::tool(id, err));
+                        // Every call in the batch gets a result, the valid
+                        // ones included (#753 review): a provider may reject
+                        // an assistant message whose tool calls go unanswered,
+                        // and the summary request carries this history.
+                        for tc in &tool_calls {
+                            let content = match errors.iter().find(|(id, _)| *id == tc.id) {
+                                Some((_, err)) => {
+                                    warn!(tool = %tc.id, "missing explanation in safe mode");
+                                    err.clone()
+                                }
+                                None => "Error: not executed because another call in this response \
+                                         lacked the required explanation. Repeat it with an explanation."
+                                    .to_string(),
+                            };
+                            messages.push(ChatMessage::tool(&tc.id, content));
                         }
                         // Skip execution for this entire batch — let the model retry.
                         continue;
@@ -3733,6 +3745,47 @@ mod tests {
             executor.last_command.lock().unwrap().is_empty(),
             "executor must not be called when explanation is missing"
         );
+    }
+
+    /// #753 review: a rejected Explain-mode batch answers every call, the
+    /// valid ones included, so the next request (or a summary) carries no
+    /// unanswered tool call.
+    #[tokio::test]
+    async fn explain_mode_answers_every_call_of_a_rejected_batch() {
+        let batch = ChatResponse::tool_calls("", vec![
+            ToolCall {
+                id: "valid".into(),
+                name: "run_command".into(),
+                arguments: serde_json::json!({"command": "ls", "explanation": "list"}),
+            },
+            ToolCall {
+                id: "invalid".into(),
+                name: "run_command".into(),
+                arguments: serde_json::json!({"command": "df"}),
+            },
+        ]);
+        let llm = Arc::new(RecordingLlm {
+            inner: MockLlm::new(vec![batch, ChatResponse::text("ok")]),
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let agent = Agent::builder()
+            .llm(llm.clone())
+            .executor(Arc::new(MockExecutor { last_command: std::sync::Mutex::new(String::new()) }))
+            .confirmer(Arc::new(MockConfirmer { approve: true }))
+            .confirm_mode(CommandConfirmMode::Explain)
+            .build()
+            .unwrap();
+        agent.run("look", &[]).await.unwrap();
+        let requests = llm.requests.lock().unwrap();
+        let second = &requests[1].messages;
+        for id in ["valid", "invalid"] {
+            assert!(
+                second.iter().any(|m| m.tool_call_id.as_deref() == Some(id)),
+                "no tool result for {id}"
+            );
+        }
+        let valid = second.iter().find(|m| m.tool_call_id.as_deref() == Some("valid")).unwrap();
+        assert!(valid.content.contains("not executed"), "{}", valid.content);
     }
 
     #[tokio::test]

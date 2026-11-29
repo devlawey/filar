@@ -576,8 +576,10 @@ impl KubeAgent {
                 let times = proposed.entry(key.clone()).or_insert(0);
                 *times += 1;
                 if *times >= crate::agent::LOOP_REPEAT_THRESHOLD {
+                    // The full key counts; the line shows the redacted
+                    // arguments, so a manifest never reaches the feed.
                     stop = Some(crate::LoopStop::Repeating {
-                        command: crate::agent::display_command(&key),
+                        command: crate::agent::display_command(&kube_repeat_display(call)),
                         times: *times,
                     });
                 }
@@ -1216,6 +1218,17 @@ fn explanation_error(call: &ToolCall) -> Option<String> {
 
 /// The key a Kubernetes tool call is counted under for repeat detection
 /// (#753): the tool name and its arguments without the explanation.
+/// What the stop line shows for a repeated Kubernetes call: the tool and its
+/// arguments with the explanation dropped and a manifest replaced by its
+/// size (`kube_write::redacted_arguments`), like the feed shows writes.
+fn kube_repeat_display(call: &ToolCall) -> String {
+    let mut args = crate::kube_write::redacted_arguments(&call.arguments);
+    if let Some(map) = args.as_object_mut() {
+        map.remove("explanation");
+    }
+    format!("{} {}", call.name, args)
+}
+
 fn kube_repeat_key(call: &ToolCall) -> String {
     let mut args = call.arguments.clone();
     if let Some(map) = args.as_object_mut() {
@@ -1417,6 +1430,21 @@ mod tests {
         );
         let requests = llm.requests.lock().unwrap();
         assert!(requests.last().unwrap().tools.is_empty(), "the summary has no tools");
+    }
+
+    #[test]
+    fn the_stop_line_never_shows_a_manifest() {
+        let apply = |manifest: &str| ToolCall {
+            id: "1".into(),
+            name: "k8s_apply".into(),
+            arguments: serde_json::json!({"manifest": manifest, "explanation": "apply"}),
+        };
+        let secret = apply("kind: Secret\nstringData: {password: TOPSECRET}");
+        let shown = kube_repeat_display(&secret);
+        assert!(!shown.contains("TOPSECRET"), "{shown}");
+        assert!(shown.contains("not shown"), "{shown}");
+        // Different manifests still count separately.
+        assert_ne!(kube_repeat_key(&secret), kube_repeat_key(&apply("kind: Secret\nstringData: {password: OTHER}")));
     }
 
     #[test]
