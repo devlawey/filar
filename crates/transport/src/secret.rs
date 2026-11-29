@@ -121,6 +121,42 @@ pub fn powershell_quote(value: &str) -> String {
 /// overlapping the first cannot leave a fragment of itself visible.
 /// Inserted replacements are never re-scanned. Empty patterns are skipped.
 pub fn mask_spans(text: &str, replacements: &[(String, String)]) -> String {
+    let merged = merged_spans(text, replacements);
+    if merged.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end, _, replacement) in merged {
+        out.push_str(&text[cursor..start]);
+        out.push_str(replacement);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Merged byte spans of all pattern occurrences in `text` — the same
+/// collection (including self-overlapping occurrences) and overlap merging
+/// as [`mask_spans`], without building the masked text. The replacement
+/// strings do not affect the spans; pass the same pairs as to `mask_spans`.
+/// Live-output masking uses this to keep a holdback boundary from splitting
+/// a complete match.
+pub fn match_spans(text: &str, replacements: &[(String, String)]) -> Vec<(usize, usize)> {
+    merged_spans(text, replacements)
+        .into_iter()
+        .map(|(start, end, _, _)| (start, end))
+        .collect()
+}
+
+/// Collect every pattern occurrence (including self-overlapping ones),
+/// sort by start and merge overlapping spans. A merged span keeps the
+/// placeholder of the longest contributing match (ties: earlier start,
+/// then placeholder text — deterministic).
+fn merged_spans<'a>(
+    text: &str,
+    replacements: &'a [(String, String)],
+) -> Vec<(usize, usize, usize, &'a str)> {
     // (start, end, pattern length, replacement)
     let mut spans: Vec<(usize, usize, usize, &str)> = Vec::new();
     for (pattern, replacement) in replacements {
@@ -142,9 +178,6 @@ pub fn mask_spans(text: &str, replacements: &[(String, String)]) -> String {
             }
         }
     }
-    if spans.is_empty() {
-        return text.to_string();
-    }
     spans.sort_unstable_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| b.1.cmp(&a.1))
@@ -164,15 +197,7 @@ pub fn mask_spans(text: &str, replacements: &[(String, String)]) -> String {
         }
         merged.push(span);
     }
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0;
-    for (start, end, _, replacement) in merged {
-        out.push_str(&text[cursor..start]);
-        out.push_str(replacement);
-        cursor = end;
-    }
-    out.push_str(&text[cursor..]);
-    out
+    merged
 }
 
 /// Secrets from `provider` whose names `command` mentions as whole words,

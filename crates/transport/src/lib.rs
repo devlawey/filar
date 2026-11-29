@@ -74,7 +74,8 @@ pub use key::{
 pub use local::LocalExecutor;
 pub use readonly::ReadOnlyExecutor;
 pub use secret::{
-    mask_spans, powershell_quote, referenced_secrets, SecretSubstitutingExecutor, ShellSyntax,
+    mask_spans, match_spans, powershell_quote, referenced_secrets, SecretSubstitutingExecutor,
+    ShellSyntax,
 };
 pub use sftp::SftpFileTransfer;
 pub use ssh::{SshExecutor, SshSession, SshTransportConfig};

@@ -371,22 +371,34 @@ fn readers_still_open(record: &JobRecord) -> bool {
         .is_some_and(|open| open.load(AtomicOrdering::Acquire) > 0)
 }
 
-/// Buffer content safe to show. Complete secret matches are masked first
-/// (on the original text, overlapping spans merged); then, while output may
-/// still grow, a trailing suffix that is a proper prefix of a secret value
-/// is withheld: the value can arrive split across reads, and a live
-/// snapshot must not expose it in part. Masking before the holdback keeps
-/// the holdback boundary out of complete matches — a self-overlapping value
-/// like `abab` in output `abab` is masked whole, not cut. Once the readers
-/// reach EOF a remaining fragment can never complete, so it is shown as-is
+/// Buffer content safe to show. While output may still grow, a trailing
+/// suffix of the ORIGINAL text that is a proper prefix of a secret value is
+/// withheld: the value can arrive split across reads, and a live snapshot
+/// must not expose it in part. The suffix may begin inside a complete
+/// match (self-overlapping values, or a second value overlapping the
+/// first): the match is never split — it is shown whole, masked, and
+/// everything after it stays withheld. Once the readers reach EOF a
+/// remaining fragment can never complete, so it is released and masked
 /// (#749).
 fn visible_local_output(raw: &str, secrets: &[(String, String)], growing: bool) -> String {
-    let masked = mask_job_secrets(raw, secrets);
-    if growing {
-        let hold = withheld_suffix_len(&masked, secrets);
-        return masked[..masked.len() - hold].to_string();
+    if !growing || secrets.is_empty() {
+        return mask_job_secrets(raw, secrets);
     }
-    masked
+    let hold = withheld_suffix_len(raw, secrets);
+    if hold == 0 {
+        return mask_job_secrets(raw, secrets);
+    }
+    let mut end = raw.len() - hold;
+    // Never split a complete match: if one straddles the holdback boundary,
+    // show it whole (masked) and withhold everything after it — the tail of
+    // the incomplete prefix is secret material and must not surface.
+    for (start, span_end) in filar_transport::match_spans(raw, &secret_replacements(secrets)) {
+        if start < end && span_end > end {
+            end = span_end;
+            break;
+        }
+    }
+    mask_job_secrets(&raw[..end], secrets)
 }
 
 /// Length of the longest trailing suffix of `text` that is a proper prefix
@@ -415,12 +427,17 @@ fn withheld_suffix_len(text: &str, secrets: &[(String, String)]) -> usize {
 /// placeholders are never re-scanned. In-memory only — nothing here is
 /// written to disk.
 fn mask_job_secrets(text: &str, secrets: &[(String, String)]) -> String {
-    let replacements: Vec<(String, String)> = secrets
+    filar_transport::mask_spans(text, &secret_replacements(secrets))
+}
+
+/// `(value, $name)` replacement pairs for the masking helpers; empty
+/// values are skipped.
+fn secret_replacements(secrets: &[(String, String)]) -> Vec<(String, String)> {
+    secrets
         .iter()
         .filter(|(_, v)| !v.is_empty())
         .map(|(n, v)| (v.clone(), format!("${n}")))
-        .collect();
-    filar_transport::mask_spans(text, &replacements)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1604,7 +1621,7 @@ mod tests {
         // Regression: value `abab`, live output `abab` — the trailing `ab`
         // is a proper prefix of the value, but the output is a COMPLETE
         // match and must be masked whole, not cut down to a leaked `ab`.
-        let mut record = JobRecord {
+        let record = JobRecord {
             command: "job".to_string(),
             pid: None,
             state: JobState::Running,
@@ -1628,5 +1645,50 @@ mod tests {
             .store(1, AtomicOrdering::Release);
         *record.output_buf.as_ref().unwrap().lock().unwrap() = "xab".to_string();
         assert_eq!(local_output_tail(&record, 10), "x");
+    }
+
+    #[test]
+    fn live_holdback_protects_prefix_starting_inside_a_complete_match() {
+        // Regression: value `ABCXYZABC`, live output `ABCXYZABCXYZ` — the
+        // incomplete second occurrence starts inside the complete match.
+        // The match is shown whole (masked); the trailing `XYZ` is withheld.
+        let mut record = JobRecord {
+            command: "job".to_string(),
+            pid: None,
+            state: JobState::Running,
+            output: String::new(),
+            log_path: None,
+            local_child: None,
+            output_buf: Some(Arc::new(Mutex::new("ABCXYZABCXYZ".to_string()))),
+            readers_open: Some(Arc::new(AtomicUsize::new(1))),
+            secrets: vec![("FILAR_SECRET_1".to_string(), "ABCXYZABC".to_string())],
+        };
+        assert_eq!(local_output_snapshot(&record), "$FILAR_SECRET_1");
+        assert_eq!(local_output_tail(&record, 10), "$FILAR_SECRET_1");
+        // EOF releases the fragment (it can never complete) and masks.
+        record
+            .readers_open
+            .as_ref()
+            .unwrap()
+            .store(0, AtomicOrdering::Release);
+        assert_eq!(local_output_tail(&record, 10), "$FILAR_SECRET_1XYZ");
+
+        // Two values, the second's incomplete prefix starts inside the
+        // first's complete match: `abc` + `bcdef`, live buffer `abcde`.
+        record.secrets = vec![
+            ("FILAR_SECRET_1".to_string(), "abc".to_string()),
+            ("FILAR_SECRET_2".to_string(), "bcdef".to_string()),
+        ];
+        *record.output_buf.as_ref().unwrap().lock().unwrap() = "abcde".to_string();
+        record
+            .readers_open
+            .as_ref()
+            .unwrap()
+            .store(1, AtomicOrdering::Release);
+        assert_eq!(local_output_snapshot(&record), "$FILAR_SECRET_1");
+        assert_eq!(local_output_tail(&record, 10), "$FILAR_SECRET_1");
+        // The final `f` arrives: the merged complete match masks whole.
+        *record.output_buf.as_ref().unwrap().lock().unwrap() = "abcdef".to_string();
+        assert_eq!(local_output_tail(&record, 10), "$FILAR_SECRET_2");
     }
 }

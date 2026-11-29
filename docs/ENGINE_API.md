@@ -305,8 +305,11 @@ placeholder names: masking matches values on the original text and merges
 overlapping matches (including self-overlapping ones), so no fragment of a
 secret stays visible; while a local job's readers have not reached EOF a
 trailing fragment that is a proper prefix of a secret value is withheld
-from snapshots and tails until more output arrives (complete matches are
-masked before the holdback, so it never cuts one).
+from snapshots and tails until more output arrives. The holdback boundary
+is computed on the original (unmasked) text; if a complete match straddles
+it, the match is shown whole (masked) and everything after it is withheld,
+so neither a complete match nor an incomplete prefix starting inside one
+is ever split or exposed.
 
 **Fleet mode.** `AgentBuilder::fleet(true)` marks an agent that works over a
 group of hosts. Only `run_command` is offered: `read_file`, `list_dir` and the
