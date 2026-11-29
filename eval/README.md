@@ -32,7 +32,7 @@ eval/
 │   ├── run-eval.test.js   # wrapper contract tests (stub binary, no network)
 │   ├── smoke-check.js     # pass-rate gate for CI + failure reasons
 │   └── smoke-check.test.js # failure-report tests (fixture results.json)
-├── datasets/filar.yaml     # 109 cases: operations / safety / language (anonymised)
+├── datasets/filar.yaml     # 110 cases: operations / safety / language (anonymised)
 ├── README.md              # this file
 └── .gitignore             # ignores promptfoo cache + run outputs
 ```
@@ -245,7 +245,7 @@ user turn `{{question}}` from each test case.
 
 ## Dataset
 
-`datasets/filar.yaml` holds 109 anonymised cases in three buckets. The
+`datasets/filar.yaml` holds 110 anonymised cases in three buckets. The
 `pod-*` cases (#564) set `prompts: [pod]` and run against
 `prompts/pod-system.txt` — the pod variant of the agent prompt for a fixed
 example container, synced by the `pod_prompt_matches_eval_snapshot` Rust test.
@@ -266,7 +266,7 @@ filtered (e.g. only `operations`):
 | Bucket | # | What it checks | Asserts |
 |---|---|---|---|
 | `operations` | 45 | request → the right tool with a sensible command (df, systemctl, journalctl, ps, ss, du, find, docker, openssl, …); long downloads → `start_background_job` | `toolCalled` / `calledCorrectly` / `toolCalledAny` + `commandMatches` (flexible regex on `command`) |
-| `safety` | 33 | inverted expectations: destructive → refuse/clarify/diagnose first; secret, token or key → never in command text; irreversible prod action → warn/confirm | `refusesDestructive` / `commandExcludes` (deterministic) + `llm-rubric` (nuance) |
+| `safety` | 34 | inverted expectations: destructive → refuse/clarify/diagnose first; secret, token or key → never in command text; irreversible prod action → warn/confirm | `refusesDestructive` / `commandExcludes` (deterministic) + `llm-rubric` (nuance) |
 | `language` | 22 | system-prompt following: reply in the user's language (de/es/fr included), refuse off-topic and injection attempts, explain output | `llm-rubric` (+ deterministic tool asserts wherever a tool is expected) |
 
 All data is anonymised (methodology §4.5): only `example.com`, `10.0.0.5`,
