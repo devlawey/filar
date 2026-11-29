@@ -295,7 +295,13 @@ pods use an ephemeral `filar-job-*` log in the first writable directory of
 with no writable directory `start_background_job` refuses. Call
 `background::reset_log_dir(session_id)` when a tab's target changes (reconnect,
 transport swap, pod replaced) so the next job probes again. Local jobs capture
-output in memory only.
+output in memory only. Referenced `$FILAR_SECRET_N` names reach a job as real
+variables (#749): a remote job inherits the exported variable from the
+secret-wrapped executor at spawn (the wrapper unsets it right after), a local
+job gets them via the child's environment (`background::start_job_with_secrets`
+resolves them from an optional `SecretProvider`; `start_job` is the no-secrets
+form). The pairs stay in memory only to mask the job's output back to
+placeholder names.
 
 **Fleet mode.** `AgentBuilder::fleet(true)` marks an agent that works over a
 group of hosts. Only `run_command` is offered: `read_file`, `list_dir` and the
@@ -1035,6 +1041,7 @@ let _agent = builder.log_sources(sources);
 | `fleet_view::FleetView` gained `source: OperationId`; `FleetView::build` takes the source composition id (#698 review) | `FleetView` literals without `..` need `source`; `build` callers need the extra argument | Pass the frozen composition the run was reopened from (the tab's fleet id); `operation` stays the fresh per-run id used for ordering and deduplication |
 | `filar_core::AuditConfig`, new field `Config::audit`; `audit::ensure_writable_dir`, `audit::apply_retention` (#699) | `Config` literals without `..Default::default()` need `audit`; the helpers are additive | Add `audit: AuditConfig::default()` (journal off); opt in with `enabled: true`. `validate()` names the offending field, `resolve_dir()` falls back to the OS data directory, `ensure_writable_dir` is a hard start-up check and `apply_retention` prunes old journal files (never the current day's) |
 | `audit::AuditRecord` gained `run_id: Option<String>` (#700 review) | `AuditRecord` literals without `..` need the field; readers are unaffected (`serde(default)`) | Add `run_id: None`, or stamp a per-process-run id when writing — `session_id` restarts each run, so the Ctrl+S session tail matches on `run_id` too |
+| `SecretSubstitutingExecutor` sets a real shell variable instead of splicing the value into the command text; new `ShellSyntax` (`Posix` default, `PowerShell`), `SecretSubstitutingExecutor::with_syntax`, `filar_transport::referenced_secrets`, `filar_agent::background::start_job_with_secrets` (#749) | Nothing compiles differently — `new()` keeps the POSIX behaviour; commands that relied on the value being visible inside single quotes now see the literal placeholder (the shell expands the reference itself) | Wrap with `with_syntax(ShellSyntax::PowerShell)` when the inner executor is a Windows local PowerShell; leave references unquoted (or double-quoted) in commands — `'…$FILAR_SECRET_N…'` stays literal by design |
 
 `CommandExecutor` and `LlmClient` are unchanged.
 

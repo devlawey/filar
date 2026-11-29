@@ -24,6 +24,14 @@ use filar_core::{CoreError, Result};
 /// in normal command output.
 pub(crate) const MARKER_PREFIX: &str = "__FILAR_";
 
+/// Helper variable in which the secret wrapper
+/// ([`crate::secret::SecretSubstitutingExecutor`]) keeps the command's exit
+/// code across the secret `unset` (#749). The wrapper restores `$?` from it
+/// with a final `(exit …)`; the payload below removes the variable right
+/// after the marker so nothing lingers in the persistent shell. Unsetting a
+/// variable that was never set is a no-op, so this is safe for every command.
+pub(crate) const SECRET_RC_VAR: &str = "__FILAR_rc";
+
 /// An event read from the shell's channel.
 #[derive(Debug)]
 pub(crate) enum ChannelEvent {
@@ -55,9 +63,13 @@ pub(crate) fn command_marker_tag(req_id: u64) -> String {
 }
 
 /// The bytes written for `command`: the command itself, then a `printf` of
-/// the marker line `<tag>__<exit>__<pwd>__`.
+/// the marker line `<tag>__<exit>__<pwd>__`, then removal of the secret
+/// wrapper's exit-code helper (#749). `$?` here is the command's own code:
+/// when secrets were set, the wrapper's trailing `(exit …)` restored it.
 pub(crate) fn command_payload(command: &str, marker_tag: &str) -> String {
-    format!("{command}\nprintf '\\n{marker_tag}__%d__%s__\\n' \"$?\" \"$PWD\"\n")
+    format!(
+        "{command}\nprintf '\\n{marker_tag}__%d__%s__\\n' \"$?\" \"$PWD\"\nunset {SECRET_RC_VAR}\n"
+    )
 }
 
 /// A fresh sync request: the bytes to write and the marker to wait for. Used
@@ -275,7 +287,7 @@ mod tests {
         let payload = command_payload("echo hello", "__FILAR_req_00000001");
         assert_eq!(
             payload,
-            "echo hello\nprintf '\\n__FILAR_req_00000001__%d__%s__\\n' \"$?\" \"$PWD\"\n"
+            "echo hello\nprintf '\\n__FILAR_req_00000001__%d__%s__\\n' \"$?\" \"$PWD\"\nunset __FILAR_rc\n"
         );
     }
 

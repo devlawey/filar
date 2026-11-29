@@ -73,7 +73,7 @@ pub use key::{
 #[cfg(feature = "local")]
 pub use local::LocalExecutor;
 pub use readonly::ReadOnlyExecutor;
-pub use secret::SecretSubstitutingExecutor;
+pub use secret::{referenced_secrets, SecretSubstitutingExecutor, ShellSyntax};
 pub use sftp::SftpFileTransfer;
 pub use ssh::{SshExecutor, SshSession, SshTransportConfig};
 

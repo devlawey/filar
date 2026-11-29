@@ -19,8 +19,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use filar_core::{CoreError, Result};
-use filar_transport::CommandExecutor;
+use filar_core::{CoreError, Result, SecretProvider};
+use filar_transport::{CommandExecutor, ShellSyntax};
 use tracing::{debug, info, warn};
 
 // ---------------------------------------------------------------------------
@@ -61,6 +61,11 @@ struct JobRecord {
     /// child can be reaped before its last output is read, so "exited" and
     /// "output complete" are separate facts (#431).
     readers_open: Option<Arc<AtomicUsize>>,
+    /// Local jobs: `(name without $, value)` pairs injected into the child's
+    /// environment (#749), kept in memory only to mask the job's output back
+    /// to placeholder names. Remote jobs are masked by the secret-wrapped
+    /// executor at poll time and store nothing here.
+    secrets: Vec<(String, String)>,
 }
 
 /// Per-session job table.
@@ -209,10 +214,17 @@ fn detach_from_parent_console(cmd: &mut tokio::process::Command) {
 
 /// The PowerShell script a local background job runs: progress records are
 /// silenced — they go to the console, never to the captured pipes (#523).
+/// Referenced secrets become PowerShell variables for `$NAME` references;
+/// their environment form is injected separately via `Command::env` (#749).
 /// Built on every platform so it is tested everywhere.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn powershell_job_script(command: &str) -> String {
-    format!("$ProgressPreference = 'SilentlyContinue'\n{command}")
+fn powershell_job_script(command: &str, secrets: &[(String, String)]) -> String {
+    let mut prelude = String::from("$ProgressPreference = 'SilentlyContinue'");
+    for (name, value) in secrets {
+        let quoted = format!("'{}'", value.replace('\'', "''"));
+        prelude.push_str(&format!("\n${name} = {quoted}"));
+    }
+    format!("{prelude}\n{command}")
 }
 
 /// Decrements the open-reader count when a reader task ends, however it ends.
@@ -226,13 +238,13 @@ impl Drop for ReaderGuard {
 
 type LocalJob = (tokio::process::Child, Arc<Mutex<String>>, Arc<AtomicUsize>);
 
-async fn spawn_local_job(command: &str) -> Result<LocalJob> {
+async fn spawn_local_job(command: &str, secrets: &[(String, String)]) -> Result<LocalJob> {
     let output_buf = Arc::new(Mutex::new(String::new()));
     let readers_open = Arc::new(AtomicUsize::new(0));
 
     #[cfg(windows)]
     let mut cmd = {
-        let script = powershell_job_script(command);
+        let script = powershell_job_script(command, secrets);
         let mut c = tokio::process::Command::new("powershell");
         c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
         detach_from_parent_console(&mut c);
@@ -244,6 +256,13 @@ async fn spawn_local_job(command: &str) -> Result<LocalJob> {
         c.args(["-c", command]);
         c
     };
+
+    // Referenced secrets reach the child as real environment variables:
+    // `$FILAR_SECRET_N` expands from the environment, nothing is spliced
+    // into the command text, and the variables die with the child (#749).
+    for (name, value) in secrets {
+        cmd.env(name, value);
+    }
 
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
@@ -334,12 +353,29 @@ fn refresh_local_job(record: &mut JobRecord) {
 }
 
 fn local_output_snapshot(record: &JobRecord) -> String {
-    if let Some(ref buf) = record.output_buf {
+    let raw = if let Some(ref buf) = record.output_buf {
         if let Ok(guard) = buf.lock() {
-            return guard.clone();
+            guard.clone()
+        } else {
+            record.output.clone()
+        }
+    } else {
+        record.output.clone()
+    };
+    mask_job_secrets(&raw, &record.secrets)
+}
+
+/// Mask a local job's secret values back to their placeholder names (#749).
+/// Pairs arrive longest-name-first so a shorter value cannot eat into a
+/// longer one. In-memory only — nothing here is written to disk.
+fn mask_job_secrets(text: &str, secrets: &[(String, String)]) -> String {
+    let mut t = text.to_string();
+    for (name, value) in secrets {
+        if !value.is_empty() {
+            t = t.replace(value, &format!("${name}"));
         }
     }
-    record.output.clone()
+    t
 }
 
 // ---------------------------------------------------------------------------
@@ -506,10 +542,38 @@ pub async fn start_job(
     is_local: bool,
     executor: &dyn CommandExecutor,
 ) -> Result<String> {
+    start_job_with_secrets(session_id, command, is_local, executor, None).await
+}
+
+/// Start a background job, injecting referenced Ctrl+P secrets (#749).
+///
+/// **Local:** the secrets the command references become the child's real
+/// environment variables (plus PowerShell variables on Windows); they die
+/// with the child and are masked out of its captured output.
+///
+/// **Remote:** the command goes through the secret-wrapped executor, which
+/// exports the variable in the persistent shell for the `nohup` spawn and
+/// unsets it right after — the job keeps its inherited copy, the shell does
+/// not keep the variable.
+pub async fn start_job_with_secrets(
+    session_id: &str,
+    command: &str,
+    is_local: bool,
+    executor: &dyn CommandExecutor,
+    secrets: Option<&dyn SecretProvider>,
+) -> Result<String> {
     let job_id = with_session(session_id, |session| Ok(job_id_for(session)))?;
 
     let pid = if is_local {
-        let (child, output_buf, readers_open) = spawn_local_job(command).await?;
+        let syntax = if cfg!(windows) {
+            ShellSyntax::PowerShell
+        } else {
+            ShellSyntax::Posix
+        };
+        let resolved = secrets
+            .map(|p| filar_transport::referenced_secrets(command, p, syntax))
+            .unwrap_or_default();
+        let (child, output_buf, readers_open) = spawn_local_job(command, &resolved).await?;
         let pid = child.id();
         with_session(session_id, |session| {
             session.jobs.insert(
@@ -523,6 +587,7 @@ pub async fn start_job(
                     local_child: Some(child),
                     output_buf: Some(output_buf),
                     readers_open: Some(readers_open),
+                    secrets: resolved,
                 },
             );
             Ok(())
@@ -543,6 +608,7 @@ pub async fn start_job(
                     local_child: None,
                     output_buf: None,
                     readers_open: None,
+                    secrets: Vec::new(),
                 },
             );
             Ok(())
@@ -821,15 +887,21 @@ pub fn snapshot(session_id: &str, tail_lines: usize) -> Vec<JobSnapshot> {
     jobs.into_iter().map(|(_, snap)| snap).collect()
 }
 
-/// Last `tail_lines` lines of a job's output, read under the buffer lock
-/// without copying the whole buffer.
+/// Last `tail_lines` lines of a job's output. Secret values are masked
+/// before the tail is cut (#749): cutting first could split a value at the
+/// boundary and leak a fragment that no longer matches for masking.
 fn local_output_tail(record: &JobRecord, tail_lines: usize) -> String {
-    if let Some(ref buf) = record.output_buf {
+    let raw = if let Some(ref buf) = record.output_buf {
         if let Ok(guard) = buf.lock() {
-            return last_lines(&guard, tail_lines);
+            guard.clone()
+        } else {
+            record.output.clone()
         }
-    }
-    last_lines(&record.output, tail_lines)
+    } else {
+        record.output.clone()
+    };
+    let masked = mask_job_secrets(&raw, &record.secrets);
+    last_lines(&masked, tail_lines)
 }
 
 /// Last `n` lines of `text` (without a trailing newline).
@@ -877,10 +949,21 @@ mod tests {
     /// Progress is silenced before the job's command runs (#523).
     #[test]
     fn powershell_job_script_silences_progress_first() {
-        let script = powershell_job_script("Test-NetConnection 10.0.0.1");
+        let script = powershell_job_script("Test-NetConnection 10.0.0.1", &[]);
         assert_eq!(
             script,
             "$ProgressPreference = 'SilentlyContinue'\nTest-NetConnection 10.0.0.1"
+        );
+    }
+
+    /// Referenced secrets become PowerShell variables before the command (#749).
+    #[test]
+    fn powershell_job_script_sets_secret_variables() {
+        let secrets = vec![("FILAR_SECRET_1".to_string(), "x'y".to_string())];
+        let script = powershell_job_script("Write-Output $FILAR_SECRET_1", &secrets);
+        assert_eq!(
+            script,
+            "$ProgressPreference = 'SilentlyContinue'\n$FILAR_SECRET_1 = 'x''y'\nWrite-Output $FILAR_SECRET_1"
         );
     }
 
@@ -1284,5 +1367,100 @@ mod tests {
     fn unexpected_start_output_is_an_error() {
         assert!(parse_remote_start("sh: nohup: not found\n").is_err());
         assert_eq!(parse_remote_start("noise\n__FILAR_PID__=12\n").unwrap(), RemoteStart::Started(12));
+    }
+
+    // --- #749: secrets in local background jobs -----------------------------
+
+    /// Wait (bounded) for a local job to exit and its readers to finish.
+    async fn settled_snapshot(sid: &str) -> JobSnapshot {
+        let mut snap = snapshot(sid, 10).remove(0);
+        for _ in 0..200 {
+            if snap.output_settled && snap.state != JobState::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            snap = snapshot(sid, 10).remove(0);
+        }
+        snap
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_job_secret_reaches_child_env_and_output_is_masked() {
+        let sid = test_session();
+        let exec = mock(vec![]);
+        let provider = filar_core::StaticSecretProvider::new();
+        provider.insert("$FILAR_SECRET_1", "bg-secret-749");
+        start_job_with_secrets(
+            &sid,
+            "printf '%s' \"$FILAR_SECRET_1\"",
+            true,
+            &exec,
+            Some(&provider),
+        )
+        .await
+        .unwrap();
+
+        let snap = settled_snapshot(&sid).await;
+        assert_eq!(snap.state, JobState::Done { exit_code: 0 });
+        // The child expanded the variable from its environment; the value
+        // is masked back to the placeholder in the UI snapshot.
+        assert_eq!(snap.output_tail, "$FILAR_SECRET_1");
+
+        let status = job_status(&sid, "job-1", 20, true, &exec).await.unwrap();
+        assert!(status.contains("$FILAR_SECRET_1"), "{status}");
+        assert!(!status.contains("bg-secret-749"), "secret leaked: {status}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn local_job_secret_reaches_powershell_variable_and_output_is_masked() {
+        let sid = test_session();
+        let exec = mock(vec![]);
+        let provider = filar_core::StaticSecretProvider::new();
+        provider.insert("$FILAR_SECRET_1", "bg-secret-749");
+        start_job_with_secrets(
+            &sid,
+            "Write-Output $FILAR_SECRET_1",
+            true,
+            &exec,
+            Some(&provider),
+        )
+        .await
+        .unwrap();
+
+        let snap = settled_snapshot(&sid).await;
+        assert_eq!(snap.state, JobState::Done { exit_code: 0 });
+        assert_eq!(snap.output_tail.trim(), "$FILAR_SECRET_1");
+
+        let status = job_status(&sid, "job-1", 20, true, &exec).await.unwrap();
+        assert!(!status.contains("bg-secret-749"), "secret leaked: {status}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_job_unreferenced_secret_is_not_injected() {
+        let sid = test_session();
+        let exec = mock(vec![]);
+        let provider = filar_core::StaticSecretProvider::new();
+        provider.insert("$FILAR_SECRET_1", "unused-bg");
+        // The command names the variable only as a printenv argument — no
+        // expandable reference, so nothing is injected.
+        start_job_with_secrets(&sid, "printenv FILAR_SECRET_1", true, &exec, Some(&provider))
+            .await
+            .unwrap();
+        let snap = settled_snapshot(&sid).await;
+        assert_eq!(snap.state, JobState::Failed { exit_code: 1 });
+        assert!(snap.output_tail.is_empty());
+    }
+
+    #[test]
+    fn mask_job_secrets_replaces_values_with_placeholders() {
+        let secrets = vec![
+            ("FILAR_SECRET_10".to_string(), "long-value".to_string()),
+            ("FILAR_SECRET_1".to_string(), "short".to_string()),
+        ];
+        let out = mask_job_secrets("long-value and short", &secrets);
+        assert_eq!(out, "$FILAR_SECRET_10 and $FILAR_SECRET_1");
     }
 }
