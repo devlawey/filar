@@ -33,6 +33,14 @@ const SSH_LIST_VERSION: u32 = 1;
 /// Service name used for the OS credential store.
 const CRED_SERVICE: &str = "filar";
 
+/// Caption of a "move up" order button (#754): U+2B06, present in egui's
+/// default proportional fonts, the same glyph the Hosts tab uses.
+const MOVE_UP_GLYPH: &str = "\u{2B06}";
+
+/// Caption of a "move down" order button (#754): U+2B07, see
+/// [`MOVE_UP_GLYPH`].
+const MOVE_DOWN_GLYPH: &str = "\u{2B07}";
+
 // ---------------------------------------------------------------------------
 // Credential store helpers (OS keyring / Credential Manager)
 // ---------------------------------------------------------------------------
@@ -4497,12 +4505,25 @@ impl LauncherApp {
             ui.horizontal(|ui| {
                 ui.label(format!("{}.", i + 1));
                 ui.label(kind.as_str());
-                // ASCII captions: egui's default fonts lack U+2191/U+2193,
-                // so arrows rendered as tofu boxes (#738).
-                if ui.add_enabled(i > 0, egui::Button::new("Up")).clicked() {
+                // ⬆/⬇ (U+2B06/U+2B07), like the Hosts tab: egui's default
+                // proportional fonts carry these glyphs (NotoEmoji,
+                // emoji-icon-font), unlike ↑/↓ (U+2191/U+2193), which drew
+                // tofu boxes in #738 (#754).
+                if ui
+                    .add_enabled(i > 0, egui::Button::new(MOVE_UP_GLYPH).small())
+                    .on_hover_text("Move up")
+                    .clicked()
+                {
                     move_up = Some(i);
                 }
-                if ui.add_enabled(i + 1 < d.order.len(), egui::Button::new("Down")).clicked() {
+                if ui
+                    .add_enabled(
+                        i + 1 < d.order.len(),
+                        egui::Button::new(MOVE_DOWN_GLYPH).small(),
+                    )
+                    .on_hover_text("Move down")
+                    .clicked()
+                {
                     move_down = Some(i);
                 }
                 if ui.button("Remove").clicked() {
@@ -9461,6 +9482,23 @@ host_key_policy = \"strict\"
                 .size()
                 .x
         })
+    }
+
+    /// #754 (after #738): the order buttons' glyphs exist in egui's default
+    /// proportional fonts — no tofu — while the ↑/↓ that #738 replaced do not.
+    #[test]
+    fn order_button_glyphs_render_with_the_default_fonts() {
+        in_panel(1.0, 460.0, |ui| {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            ui.fonts(|f| {
+                assert!(f.has_glyphs(&font, MOVE_UP_GLYPH), "⬆ missing");
+                assert!(f.has_glyphs(&font, MOVE_DOWN_GLYPH), "⬇ missing");
+                assert!(
+                    !f.has_glyphs(&font, "\u{2191}\u{2193}"),
+                    "↑/↓ are expected to be missing (that was #738)"
+                );
+            });
+        });
     }
 
     #[test]
