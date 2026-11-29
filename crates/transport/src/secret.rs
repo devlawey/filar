@@ -61,7 +61,11 @@ pub enum ShellSyntax {
 /// inside single quotes. The read-only gate stays fail-closed: the envelope
 /// it sees is not allowlisted, so a read-only target refuses any command
 /// that mentions a secret — the same stance the fleet gate takes by name.
-fn is_referenced(command: &str, bare: &str) -> bool {
+///
+/// `ignore_case` follows the target shell's case rules: PowerShell variable
+/// names are case-insensitive (`$filar_secret_1` is `$FILAR_SECRET_1`),
+/// POSIX names are exact.
+fn is_referenced(command: &str, bare: &str, ignore_case: bool) -> bool {
     let b = command.as_bytes();
     let name = bare.as_bytes();
     if name.is_empty() {
@@ -69,7 +73,15 @@ fn is_referenced(command: &str, bare: &str) -> bool {
     }
     let mut i = 0;
     while i + name.len() <= b.len() {
-        if b[i..].starts_with(name) {
+        let matches = if ignore_case {
+            b[i..i + name.len()]
+                .iter()
+                .zip(name)
+                .all(|(a, n)| a.eq_ignore_ascii_case(n))
+        } else {
+            b[i..].starts_with(name)
+        };
+        if matches {
             let before_ok = i == 0 || !is_ident_byte(b[i - 1]);
             let after_ok = match b.get(i + name.len()) {
                 None => true,
@@ -212,6 +224,18 @@ pub fn referenced_secrets(
     command: &str,
     provider: &dyn SecretProvider,
 ) -> Vec<(String, String)> {
+    referenced_secrets_for_syntax(command, provider, ShellSyntax::Posix)
+}
+
+/// Like [`referenced_secrets`], but detection follows the target shell's
+/// case rules: PowerShell matches secret names case-insensitively (its
+/// variables are case-insensitive), POSIX matches exactly.
+pub fn referenced_secrets_for_syntax(
+    command: &str,
+    provider: &dyn SecretProvider,
+    syntax: ShellSyntax,
+) -> Vec<(String, String)> {
+    let ignore_case = matches!(syntax, ShellSyntax::PowerShell);
     let mut names: Vec<String> = provider
         .secret_names()
         .into_iter()
@@ -224,7 +248,7 @@ pub fn referenced_secrets(
     let mut out = Vec::new();
     for name in names {
         let bare = &name[1..];
-        if !is_referenced(command, bare) {
+        if !is_referenced(command, bare, ignore_case) {
             continue;
         }
         if let Ok(value) = provider.get(&name) {
@@ -328,17 +352,19 @@ impl SecretSubstitutingExecutor {
     /// text in one pass ([`mask_spans`]): the quoted form of a value starts
     /// earlier and is longer than the raw value, so it wins where both
     /// match, and overlapping values cannot corrupt each other's matches.
+    /// Both the raw and the quoted form of every value captured **before**
+    /// execution are included: if the provider rotates a secret while the
+    /// command runs, the value actually sent to the shell stays masked.
     fn mask(&self, text: &str, used: &[(String, String)]) -> String {
-        let mut replacements: Vec<(String, String)> = used
-            .iter()
-            .map(|(n, v)| {
-                let quoted = match self.syntax {
-                    ShellSyntax::Posix => posix_quote(v),
-                    ShellSyntax::PowerShell => powershell_quote(v),
-                };
-                (quoted, format!("${n}"))
-            })
-            .collect();
+        let mut replacements: Vec<(String, String)> = Vec::new();
+        for (n, v) in used {
+            let quoted = match self.syntax {
+                ShellSyntax::Posix => posix_quote(v),
+                ShellSyntax::PowerShell => powershell_quote(v),
+            };
+            replacements.push((quoted, format!("${n}")));
+            replacements.push((v.clone(), format!("${n}")));
+        }
         for name in self.provider.secret_names() {
             if !name.starts_with('$') {
                 continue;
@@ -356,7 +382,7 @@ impl SecretSubstitutingExecutor {
 #[async_trait::async_trait]
 impl CommandExecutor for SecretSubstitutingExecutor {
     async fn run(&self, command: &str) -> Result<crate::CommandResult> {
-        let used = referenced_secrets(command, self.provider.as_ref());
+        let used = referenced_secrets_for_syntax(command, self.provider.as_ref(), self.syntax);
         let actual_command = self.wrap_command(command, &used);
 
         // Capture the result so we can sanitise the error path too —
@@ -555,6 +581,43 @@ mod tests {
         assert_eq!(result.stdout, "$FILAR_SECRET_1 and $FILAR_SECRET_2 are here");
     }
 
+    /// A provider that rotates its value after the first read: the first
+    /// `get` (reference resolution, before the command runs) returns the
+    /// old value, every later one (output masking) the new value.
+    struct RotatingProvider {
+        read: std::sync::atomic::AtomicBool,
+    }
+
+    impl SecretProvider for RotatingProvider {
+        fn get(&self, _name: &str) -> Result<String> {
+            if self.read.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                Ok("new-value".to_string())
+            } else {
+                Ok("old-value".to_string())
+            }
+        }
+        fn secret_names(&self) -> Vec<String> {
+            vec!["$FILAR_SECRET_1".to_string()]
+        }
+    }
+
+    #[tokio::test]
+    async fn value_captured_before_run_stays_masked_after_rotation() {
+        // The provider rotates while the command runs: masking must still
+        // cover the raw value actually sent to the shell, not only the
+        // provider's current one (#749 review).
+        let provider: Arc<dyn SecretProvider> = Arc::new(RotatingProvider {
+            read: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mock = Arc::new(MockExecutor::new("leak: old-value"));
+        let exec = SecretSubstitutingExecutor::new(mock, provider);
+        let result = exec
+            .run("printf '%s' \"$FILAR_SECRET_1\"")
+            .await
+            .unwrap();
+        assert_eq!(result.stdout, "leak: $FILAR_SECRET_1");
+    }
+
     /// A mock executor that always returns an error containing the
     /// command it received (simulating a shell error that embeds the
     /// command line).
@@ -680,38 +743,61 @@ mod tests {
 
     #[test]
     fn detection_forms_and_boundaries() {
-        assert!(is_referenced("echo $FILAR_SECRET_1", "FILAR_SECRET_1"));
-        assert!(is_referenced("echo ${FILAR_SECRET_1}", "FILAR_SECRET_1"));
-        assert!(is_referenced("echo ${#FILAR_SECRET_1}", "FILAR_SECRET_1"));
-        assert!(is_referenced("echo \"${FILAR_SECRET_1:-x}\"", "FILAR_SECRET_1"));
+        assert!(is_referenced("echo $FILAR_SECRET_1", "FILAR_SECRET_1", false));
+        assert!(is_referenced("echo ${FILAR_SECRET_1}", "FILAR_SECRET_1", false));
+        assert!(is_referenced("echo ${#FILAR_SECRET_1}", "FILAR_SECRET_1", false));
+        assert!(is_referenced("echo \"${FILAR_SECRET_1:-x}\"", "FILAR_SECRET_1", false));
         // A bare name inside a quoted program body counts too — the
         // `os.environ` acceptance criterion of #749.
         assert!(is_referenced(
             "python3 -c 'import os; print(os.environ[\"FILAR_SECRET_1\"])'",
-            "FILAR_SECRET_1"
+            "FILAR_SECRET_1",
+            false
         ));
         // A single-quoted reference sets the variable as well; the shell
         // keeps the quoted text literal, so nothing expands there.
-        assert!(is_referenced("echo '$FILAR_SECRET_1'", "FILAR_SECRET_1"));
-        assert!(is_referenced("echo '${#FILAR_SECRET_1}'", "FILAR_SECRET_1"));
+        assert!(is_referenced("echo '$FILAR_SECRET_1'", "FILAR_SECRET_1", false));
+        assert!(is_referenced("echo '${#FILAR_SECRET_1}'", "FILAR_SECRET_1", false));
         // A longer identifier is not a reference to the shorter name,
         // on either side.
-        assert!(!is_referenced("echo $FILAR_SECRET_10", "FILAR_SECRET_1"));
-        assert!(!is_referenced("echo $FILAR_SECRET_1X", "FILAR_SECRET_1"));
-        assert!(!is_referenced("echo XFILAR_SECRET_1", "FILAR_SECRET_1"));
-        assert!(!is_referenced("echo FILAR_SECRET_10", "FILAR_SECRET_1"));
+        assert!(!is_referenced("echo $FILAR_SECRET_10", "FILAR_SECRET_1", false));
+        assert!(!is_referenced("echo $FILAR_SECRET_1X", "FILAR_SECRET_1", false));
+        assert!(!is_referenced("echo XFILAR_SECRET_1", "FILAR_SECRET_1", false));
+        assert!(!is_referenced("echo FILAR_SECRET_10", "FILAR_SECRET_1", false));
         // Double quotes expand.
-        assert!(is_referenced("echo \"$FILAR_SECRET_1\"", "FILAR_SECRET_1"));
+        assert!(is_referenced("echo \"$FILAR_SECRET_1\"", "FILAR_SECRET_1", false));
+        // POSIX names are case-sensitive.
+        assert!(!is_referenced("echo $filar_secret_1", "FILAR_SECRET_1", false));
     }
 
     #[test]
     fn detection_powershell_forms() {
-        assert!(is_referenced("Write-Output $FILAR_SECRET_1", "FILAR_SECRET_1"));
-        assert!(is_referenced("Write-Output $env:FILAR_SECRET_1", "FILAR_SECRET_1"));
-        assert!(is_referenced("Write-Output ${env:FILAR_SECRET_1}", "FILAR_SECRET_1"));
-        assert!(is_referenced("Write-Output ${FILAR_SECRET_1}", "FILAR_SECRET_1"));
-        assert!(is_referenced("Write-Output '$FILAR_SECRET_1'", "FILAR_SECRET_1"));
-        assert!(!is_referenced("Write-Output $FILAR_SECRET_10", "FILAR_SECRET_1"));
+        assert!(is_referenced("Write-Output $FILAR_SECRET_1", "FILAR_SECRET_1", true));
+        assert!(is_referenced("Write-Output $env:FILAR_SECRET_1", "FILAR_SECRET_1", true));
+        assert!(is_referenced("Write-Output ${env:FILAR_SECRET_1}", "FILAR_SECRET_1", true));
+        assert!(is_referenced("Write-Output ${FILAR_SECRET_1}", "FILAR_SECRET_1", true));
+        assert!(is_referenced("Write-Output '$FILAR_SECRET_1'", "FILAR_SECRET_1", true));
+        assert!(!is_referenced("Write-Output $FILAR_SECRET_10", "FILAR_SECRET_1", true));
+        // PowerShell variables are case-insensitive: a lower-case spelling
+        // references the same secret, with the same word boundaries.
+        assert!(is_referenced("Write-Output $filar_secret_1", "FILAR_SECRET_1", true));
+        assert!(is_referenced("Write-Output $env:Filar_Secret_1", "FILAR_SECRET_1", true));
+        assert!(!is_referenced("Write-Output $filar_secret_10", "FILAR_SECRET_1", true));
+    }
+
+    #[test]
+    fn detection_follows_the_target_shell_case_rules() {
+        let provider = StaticSecretProvider::new();
+        provider.insert("$FILAR_SECRET_1", "v");
+        let ps = referenced_secrets_for_syntax(
+            "Write-Output $filar_secret_1",
+            &provider,
+            ShellSyntax::PowerShell,
+        );
+        assert_eq!(ps, vec![("FILAR_SECRET_1".to_string(), "v".to_string())]);
+        let posix =
+            referenced_secrets_for_syntax("echo $filar_secret_1", &provider, ShellSyntax::Posix);
+        assert!(posix.is_empty());
     }
 
     #[test]
@@ -961,6 +1047,14 @@ mod tests {
     #[tokio::test]
     async fn python_os_environ_sees_the_secret() {
         let exec = local_exec_with_secret("env-visible-42").await;
+        // This acceptance test requires a `python3` binary on PATH (present
+        // on the CI runner images); state the prerequisite explicitly and
+        // skip where it is absent instead of failing on a missing tool.
+        let probe = exec.run("command -v python3").await.unwrap();
+        if probe.exit_code != Some(0) {
+            eprintln!("skipping python_os_environ_sees_the_secret: python3 not on PATH");
+            return;
+        }
         let result = exec
             .run("python3 -c 'import os; print(os.environ[\"FILAR_SECRET_1\"])'")
             .await
@@ -1028,12 +1122,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(first.exit_code, Some(0));
-        // A later command that does not mention the secret name sees no
-        // variable: the probe greps the environment by prefix, so the name
-        // itself never occurs and no new envelope is added.
-        let second = exec.run("printenv | grep -c '^FILAR_SECRET'").await.unwrap();
+        // A later command probes exactly the injected name, constructed at
+        // runtime so the command text never contains the whole word (no new
+        // envelope is added). Unrelated FILAR_SECRET_* variables inherited
+        // from the environment cannot affect the check.
+        let second = exec
+            .run("n=\"FILAR_SECRET_\"\"1\"; printenv \"$n\"")
+            .await
+            .unwrap();
         assert_eq!(second.exit_code, Some(1));
-        assert_eq!(second.stdout.trim(), "0");
+        assert!(second.stdout.trim().is_empty());
     }
 
     #[cfg(all(unix, feature = "local"))]

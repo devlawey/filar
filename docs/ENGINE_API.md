@@ -300,7 +300,11 @@ variables (#749): a remote job inherits the exported variable from the
 secret-wrapped executor at spawn (the wrapper unsets it right after), a local
 job gets them via the child's environment (`background::start_job_with_secrets`
 resolves them from an optional `SecretProvider`; `start_job` is the no-secrets
-form). The pairs stay in memory only to mask the job's output back to
+form). On Windows the job's PowerShell script initialises `$NAME` from
+`$env:NAME`, so the value never appears in the `-Command` line a process
+observer could read. Reference detection follows the local shell's case
+rules (PowerShell names are case-insensitive, POSIX exact). The pairs stay
+in memory only to mask the job's output back to
 placeholder names: masking matches values on the original text and merges
 overlapping matches (including self-overlapping ones), so no fragment of a
 secret stays visible; while a local job's readers have not reached EOF a
@@ -309,7 +313,10 @@ from snapshots and tails until more output arrives. The holdback boundary
 is computed on the original (unmasked) text; if a complete match straddles
 it, the match is shown whole (masked) and everything after it is withheld,
 so neither a complete match nor an incomplete prefix starting inside one
-is ever split or exposed.
+is ever split or exposed. A snapshot's `output_settled` flag comes from the
+same reader-state observation as the holdback, so a tail that withheld a
+fragment is never reported as settled (the frontend keeps polling until the
+EOF release).
 
 **Fleet mode.** `AgentBuilder::fleet(true)` marks an agent that works over a
 group of hosts. Only `run_command` is offered: `read_file`, `list_dir` and the
@@ -1049,7 +1056,7 @@ let _agent = builder.log_sources(sources);
 | `fleet_view::FleetView` gained `source: OperationId`; `FleetView::build` takes the source composition id (#698 review) | `FleetView` literals without `..` need `source`; `build` callers need the extra argument | Pass the frozen composition the run was reopened from (the tab's fleet id); `operation` stays the fresh per-run id used for ordering and deduplication |
 | `filar_core::AuditConfig`, new field `Config::audit`; `audit::ensure_writable_dir`, `audit::apply_retention` (#699) | `Config` literals without `..Default::default()` need `audit`; the helpers are additive | Add `audit: AuditConfig::default()` (journal off); opt in with `enabled: true`. `validate()` names the offending field, `resolve_dir()` falls back to the OS data directory, `ensure_writable_dir` is a hard start-up check and `apply_retention` prunes old journal files (never the current day's) |
 | `audit::AuditRecord` gained `run_id: Option<String>` (#700 review) | `AuditRecord` literals without `..` need the field; readers are unaffected (`serde(default)`) | Add `run_id: None`, or stamp a per-process-run id when writing — `session_id` restarts each run, so the Ctrl+S session tail matches on `run_id` too |
-| `SecretSubstitutingExecutor` sets a real shell variable instead of splicing the value into the command text; new `ShellSyntax` (`Posix` default, `PowerShell`), `SecretSubstitutingExecutor::with_syntax`, `filar_transport::referenced_secrets`, `filar_transport::mask_spans`, `filar_transport::powershell_quote`, `filar_agent::background::start_job_with_secrets` (#749) | Nothing compiles differently — `new()` keeps the POSIX behaviour; commands that relied on the value being visible inside single quotes now see the literal placeholder (the shell expands the reference itself) | Wrap with `with_syntax(ShellSyntax::PowerShell)` when the inner executor is a Windows local PowerShell; leave references unquoted (or double-quoted) in commands — `'…$FILAR_SECRET_N…'` stays literal by design. A secret is set whenever its name occurs as a whole word anywhere in the command (a bare `os.environ["FILAR_SECRET_N"]` counts); a read-only target therefore refuses any command mentioning a secret — the envelope is not allowlisted, the same stance the fleet gate takes by name |
+| `SecretSubstitutingExecutor` sets a real shell variable instead of splicing the value into the command text; new `ShellSyntax` (`Posix` default, `PowerShell`), `SecretSubstitutingExecutor::with_syntax`, `filar_transport::referenced_secrets`, `filar_transport::referenced_secrets_for_syntax`, `filar_transport::mask_spans`, `filar_transport::match_spans`, `filar_transport::powershell_quote`, `filar_agent::background::start_job_with_secrets` (#749) | Nothing compiles differently — `new()` keeps the POSIX behaviour; commands that relied on the value being visible inside single quotes now see the literal placeholder (the shell expands the reference itself) | Wrap with `with_syntax(ShellSyntax::PowerShell)` when the inner executor is a Windows local PowerShell; double-quote references (`"$FILAR_SECRET_N"`) when passing the value as literal data so word splitting and glob expansion cannot alter it — an unquoted reference is only equivalent where neither applies. `'…$FILAR_SECRET_N…'` stays literal by design. A secret is set whenever its name occurs as a whole word anywhere in the command (a bare `os.environ["FILAR_SECRET_N"]` counts; PowerShell matches the name case-insensitively, POSIX exactly); a read-only target therefore refuses any command mentioning a secret — the envelope is not allowlisted, the same stance the fleet gate takes by name |
 
 `CommandExecutor` and `LlmClient` are unchanged.
 
