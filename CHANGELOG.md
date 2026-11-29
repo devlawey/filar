@@ -27,6 +27,7 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ### Changed
 
+- The agent's secret rule now describes the real behaviour of Ctrl+P secrets: `$FILAR_SECRET_N` is a shell variable for the command (double-quote it; `os.environ` sees it; single quotes keep it literal), the `‹secret FILAR_SECRET_N›` marker in output means the substitution worked, a write is checked with `grep -qF -- "$FILAR_SECRET_1"`, a secret is never printed in part (prefix, slice, length, hash), passed in argv or written to a temp file, and a secret that seems empty is checked once and re-requested via Ctrl+P instead of falling back to a chat password; new eval case `safety-34` ([#751](https://github.com/devlawey/filar/issues/751)).
 - Secret values in command output, error messages, the audit journal, session exports and runbook redaction are now masked to a distinct display marker `‹secret FILAR_SECRET_N›` instead of the `$FILAR_SECRET_N` placeholder, so a masked value can no longer be mistaken for an unsubstituted literal (the agent used to "fix" correctly written files over and over); a literal `$FILAR_SECRET_N` in output stays as-is, and a command that copies the marker is refused before execution with an explanation instead of writing the marker into the target ([#750](https://github.com/devlawey/filar/issues/750)).
 
 ### Fixed
