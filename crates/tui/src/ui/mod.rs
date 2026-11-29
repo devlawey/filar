@@ -37,6 +37,7 @@ mod help;
 mod host_select;
 mod input;
 mod namespace_select;
+mod chat_password;
 mod debug_confirm;
 mod pod_select;
 mod path_picker_overlay;
@@ -175,6 +176,10 @@ pub fn render(f: &mut Frame, app: &mut App) {
     // The debug-container confirmation (#576) — above everything.
     if app.debug_proposal.is_some() {
         debug_confirm::render_debug_confirm(f, app, f.area());
+    }
+    // The "password in the chat" window (#752) — above everything.
+    if app.pending_chat_password.is_some() {
+        chat_password::render_chat_password(f, app, f.area());
     }
 
     // Render session-selection overlay on top of everything if active.
@@ -330,6 +335,10 @@ fn render_interactive(f: &mut Frame, app: &mut App) {
     // The debug-container confirmation (#576) — above everything.
     if app.debug_proposal.is_some() {
         debug_confirm::render_debug_confirm(f, app, f.area());
+    }
+    // The "password in the chat" window (#752) — above everything.
+    if app.pending_chat_password.is_some() {
+        chat_password::render_chat_password(f, app, f.area());
     }
 
     // Render session-selection overlay on top of everything if active.

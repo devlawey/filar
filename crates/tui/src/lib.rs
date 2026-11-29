@@ -12,6 +12,7 @@ pub mod app;
 pub mod audit;
 /// Read-only audit-journal viewer and export helpers (#700).
 pub mod audit_view;
+pub mod chat_password;
 pub mod confirmer;
 pub mod event;
 /// File panels (Ctrl+G): two-pane browsing of local and SSH filesystems.

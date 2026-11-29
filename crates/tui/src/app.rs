@@ -188,6 +188,9 @@ pub struct PendingConfirm {
     /// and the rows one page moves.
     pub(crate) scroll_max: usize,
     pub(crate) scroll_page: usize,
+    /// The command contains a password the user typed in the chat (#752):
+    /// the dialog warns in red and shows the value masked.
+    pub chat_password: bool,
 }
 
 impl PendingConfirm {
@@ -374,6 +377,15 @@ impl SafetyScore {
     }
 }
 
+/// A chat message held back because it seems to carry a password (#752).
+#[derive(Debug, Clone)]
+pub struct PendingChatPassword {
+    /// The message as typed.
+    pub text: String,
+    /// The values found in it.
+    pub found: Vec<crate::chat_password::ChatPassword>,
+}
+
 /// Safety ratings of the blocks of an exported history (#663), for
 /// [`messages_to_markdown_rated`].
 ///
@@ -443,6 +455,7 @@ impl PendingConfirm {
             scroll: 0,
             scroll_max: 0,
             scroll_page: 0,
+            chat_password: false,
         }
     }
 }
@@ -682,6 +695,9 @@ pub struct App {
     pub should_quit: bool,
     /// Shared secret provider: $FILAR_SECRET_N → actual value.
     pub secrets: Arc<StaticSecretProvider>,
+    /// Counter for `$FILAR_CHAT_PASSWORD_N` masking slots (#752). App-wide,
+    /// like [`Self::secrets`], so two tabs never share a slot name.
+    pub chat_password_counter: usize,
     /// Audit journal collector (#698): `Some` in the runner, `None` in
     /// tests and the GUI. The user's confirm/deny answers are fed to it
     /// from [`Self::respond_to_confirmation`].
@@ -991,6 +1007,14 @@ pub struct Session {
     pub toggle_interactive: bool,
     /// Counter for the next secret variable name.
     pub secret_counter: usize,
+    /// A message that looked like it carries a password (#752), held back
+    /// until the user answers the "turn it into a secret?" window.
+    pub pending_chat_password: Option<PendingChatPassword>,
+    /// Passwords this tab's user sent in the chat after declining the
+    /// conversion (#752): `(slot name, value)`. Each is also a masking slot
+    /// in [`App::secrets`], and a command containing one is flagged in the
+    /// confirmation window.
+    pub chat_passwords: Vec<(String, String)>,
     /// History of all user inputs (for Up/Down navigation).
     input_history: Vec<String>,
     /// Current position in history browsing (None = not browsing).
@@ -1187,6 +1211,7 @@ impl App {
             tag_policies: Vec::new(),
             should_quit: false,
             secrets: Arc::new(StaticSecretProvider::new()),
+            chat_password_counter: 0,
             audit: None,
             credential_store: Arc::new(StaticSecretProvider::new()),
             pending_ssh: None,
@@ -1535,6 +1560,8 @@ impl Session {
             pending_term_input: None,
             toggle_interactive: false,
             secret_counter: 0,
+            pending_chat_password: None,
+            chat_passwords: Vec::new(),
             input_history: Vec::new(),
             history_pos: None,
             saved_input: String::new(),
@@ -2390,6 +2417,83 @@ impl App {
     /// LLM profile so that the response's token usage and served model are
     /// attributed to the correct profile, even if the user switches profiles
     /// before the response arrives.
+    /// Answer the "password in the chat" window (#752): `y` turns every
+    /// found value into a Ctrl+P secret and sends the message with the
+    /// variable names, `n` sends it as typed and remembers the values, `Esc`
+    /// returns to editing.
+    pub(crate) fn handle_chat_password_key(&mut self, key: crossterm::event::KeyEvent) {
+        match key.code {
+            crossterm::event::KeyCode::Char('y' | 'Y' | 'н' | 'Н') => self.resolve_chat_password(true),
+            crossterm::event::KeyCode::Char('n' | 'N' | 'т' | 'Т') => self.resolve_chat_password(false),
+            crossterm::event::KeyCode::Esc => self.pending_chat_password = None,
+            _ => {}
+        }
+    }
+
+    /// Send a held-back message after the user's answer (#752).
+    pub(crate) fn resolve_chat_password(&mut self, convert: bool) {
+        let Some(pending) = self.pending_chat_password.take() else {
+            return;
+        };
+        let text = if convert {
+            let mut names = Vec::with_capacity(pending.found.len());
+            for pw in &pending.found {
+                self.secret_counter += 1;
+                let name = format!("$FILAR_SECRET_{}", self.secret_counter);
+                self.secrets.insert(name.clone(), pw.value(&pending.text));
+                self.push_message(ChatBlock::System(format!(
+                    "Password from the message saved as {name} (hidden)"
+                )));
+                names.push(name);
+            }
+            crate::chat_password::replace_with(&pending.text, &pending.found, &names)
+        } else {
+            for pw in &pending.found {
+                let value = pw.value(&pending.text).to_string();
+                if self.chat_passwords.iter().any(|(_, v)| *v == value) {
+                    continue;
+                }
+                self.chat_password_counter += 1;
+                let name = format!("$FILAR_CHAT_PASSWORD_{}", self.chat_password_counter);
+                // A masking slot: exports, the audit journal and command
+                // output show a marker instead of the value.
+                self.secrets.insert(name.clone(), value.clone());
+                self.chat_passwords.push((name, value));
+            }
+            pending.text
+        };
+        if self.input_history.last() != Some(&text) {
+            self.input_history.push(text.clone());
+        }
+        self.history_pos = None;
+        self.push_message(ChatBlock::User(text.clone()));
+        self.scroll = 0;
+        self.input.clear();
+        self.cursor_pos = 0;
+        self.begin_agent_request(text);
+    }
+
+    /// Whether `command` contains a password the user sent in the chat
+    /// (#752).
+    pub(crate) fn contains_chat_password(&self, command: &str) -> bool {
+        self.chat_passwords
+            .iter()
+            .any(|(_, value)| command.contains(value.as_str()))
+    }
+
+    /// `command` with every chat password replaced by its marker, for the
+    /// confirmation window (#752).
+    pub(crate) fn mask_chat_passwords(&self, command: &str) -> String {
+        let mut out = command.to_string();
+        let mut sorted: Vec<&(String, String)> = self.chat_passwords.iter().collect();
+        // Longest value first, so a value that contains another is masked whole.
+        sorted.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
+        for (name, value) in sorted {
+            out = out.replace(value.as_str(), &filar_core::secret_marker(name));
+        }
+        out
+    }
+
     fn begin_agent_request(&mut self, input: String) {
         let profile = self
             .llm_profile
@@ -4778,6 +4882,12 @@ impl App {
             return;
         }
 
+        // The "password in the chat" window is modal (#752).
+        if self.pending_chat_password.is_some() {
+            self.handle_chat_password_key(key);
+            return;
+        }
+
         // The debug-container confirmation is modal (#576).
         if self.debug_proposal.is_some() {
             self.handle_debug_proposal_key(key);
@@ -5156,6 +5266,18 @@ impl App {
             AppMode::Normal => match key.code {
                 KeyCode::Enter => {
                     let text = self.input.trim().to_string();
+                    // A password typed into the chat (#752): hold the message
+                    // back and ask before anything is sent, stored or saved
+                    // to the input history. `!` commands go to the user's own
+                    // shell and are not intercepted.
+                    if !text.is_empty() && !text.starts_with('!') {
+                        let found = crate::chat_password::detect(&text);
+                        if !found.is_empty() {
+                            self.pending_chat_password =
+                                Some(PendingChatPassword { text, found });
+                            return;
+                        }
+                    }
                     if !text.is_empty() {
                         // Save to input history (skip duplicates).
                         if self.input_history.last() != Some(&text) {
@@ -7089,6 +7211,7 @@ impl App {
                     .filter(|(cmd, _, _)| *cmd == command)
                     .and(self.pending_proposal_id);
                 pending.explanation = self.with_fleet_radius(pending.explanation);
+                pending.chat_password = self.contains_chat_password(&pending.command);
                 self.pending_confirm = Some(pending);
                 self.mode = AppMode::Confirming;
                 // Reset selection to safe default (Deny).
@@ -9164,6 +9287,119 @@ mod tests {
             !app.session_select_visible,
             "no session restore into the fleet"
         );
+    }
+
+    // --- #752: a password typed in the chat ---------------------------------
+
+    fn type_and_enter(app: &mut App, text: &str) {
+        app.input = text.to_string();
+        app.cursor_pos = text.chars().count();
+        app.handle_key(key_event(KeyCode::Enter));
+    }
+
+    #[test]
+    fn a_password_in_the_chat_holds_the_message_back() {
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        type_and_enter(&mut app, "пароль Abc(**^ подставь в файл");
+        assert!(app.pending_chat_password.is_some(), "the window opens");
+        assert!(app.pending_input.is_none(), "nothing is sent yet");
+        assert!(!app.agent_running);
+        assert!(app.input_history.is_empty(), "the value is not in the history yet");
+        assert_eq!(app.input, "пароль Abc(**^ подставь в файл", "the input stays");
+    }
+
+    #[test]
+    fn y_turns_the_chat_password_into_a_secret_before_sending() {
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        type_and_enter(&mut app, "пароль Abc(**^ подставь в файл");
+        app.handle_key(key_event(KeyCode::Char('y')));
+        assert!(app.pending_chat_password.is_none());
+        let sent = app.pending_input.clone().expect("the message is sent");
+        assert_eq!(sent, "пароль $FILAR_SECRET_1 подставь в файл");
+        assert!(!sent.contains("Abc(**^"), "the model never sees the value");
+        assert_eq!(
+            filar_core::SecretProvider::get(app.secrets.as_ref(), "$FILAR_SECRET_1").expect("secret stored"),
+            "Abc(**^"
+        );
+        assert_eq!(app.input_history, vec![sent.clone()]);
+        let shown = app
+            .messages
+            .iter()
+            .any(|m| matches!(m, ChatBlock::User(t) | ChatBlock::System(t) if t.contains("Abc(**^")));
+        assert!(!shown, "the value is not in the feed");
+        assert!(app.chat_passwords.is_empty());
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn russian_layout_y_converts_too() {
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        type_and_enter(&mut app, "password: hunter2!");
+        app.handle_key(key_event(KeyCode::Char('н')));
+        assert_eq!(app.pending_input.as_deref(), Some("password: $FILAR_SECRET_1"));
+    }
+
+    #[test]
+    fn n_sends_as_typed_and_flags_the_value_in_the_confirmation() {
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        type_and_enter(&mut app, "пароль Abc(**^ подставь в файл");
+        app.handle_key(key_event(KeyCode::Char('n')));
+        assert_eq!(
+            app.pending_input.as_deref(),
+            Some("пароль Abc(**^ подставь в файл"),
+            "sent as typed"
+        );
+        assert_eq!(
+            app.chat_passwords,
+            vec![("$FILAR_CHAT_PASSWORD_1".to_string(), "Abc(**^".to_string())]
+        );
+        // A masking slot: exports, the audit and command output hide it.
+        assert_eq!(
+            filar_core::SecretProvider::get(app.secrets.as_ref(), "$FILAR_CHAT_PASSWORD_1").expect("slot"),
+            "Abc(**^"
+        );
+        assert!(
+            !filar_core::redact_secrets("cmd Abc(**^", app.secrets.as_ref()).contains("Abc(**^"),
+            "export/audit redaction masks the chat password"
+        );
+
+        app.mode = AppMode::Thinking;
+        let _rx = request_confirmation(&mut app, "sed -i 's/old/Abc(**^/' /opt/app.conf", "replace");
+        let pending = app.pending_confirm.as_ref().expect("dialog");
+        assert!(pending.chat_password, "the dialog is flagged");
+        let shown = app.mask_chat_passwords(&pending.command);
+        assert!(!shown.contains("Abc(**^"), "{shown}");
+        assert!(shown.contains("‹secret FILAR_CHAT_PASSWORD_1›"), "{shown}");
+    }
+
+    #[test]
+    fn a_command_without_the_chat_password_is_not_flagged() {
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        type_and_enter(&mut app, "пароль Abc(**^ подставь в файл");
+        app.handle_key(key_event(KeyCode::Char('n')));
+        app.mode = AppMode::Thinking;
+        let _rx = request_confirmation(&mut app, "ls /opt", "list");
+        assert!(!app.pending_confirm.as_ref().expect("dialog").chat_password);
+    }
+
+    #[test]
+    fn esc_returns_to_editing_without_sending() {
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        type_and_enter(&mut app, "пароль Abc(**^");
+        app.handle_key(key_event(KeyCode::Esc));
+        assert!(app.pending_chat_password.is_none());
+        assert!(app.pending_input.is_none());
+        assert_eq!(app.input, "пароль Abc(**^");
+        assert_eq!(app.mode, AppMode::Normal);
+        assert!(filar_core::SecretProvider::get(app.secrets.as_ref(), "$FILAR_SECRET_1").is_err());
+    }
+
+    #[test]
+    fn ordinary_messages_and_shell_escapes_are_not_intercepted() {
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        type_and_enter(&mut app, "поменял пароль вчера, проверь логи");
+        assert!(app.pending_chat_password.is_none());
+        assert!(app.pending_input.is_some(), "sent at once");
     }
 
     /// Deliver a confirmation request for `command` to the active session.
