@@ -221,7 +221,7 @@ fn detach_from_parent_console(cmd: &mut tokio::process::Command) {
 fn powershell_job_script(command: &str, secrets: &[(String, String)]) -> String {
     let mut prelude = String::from("$ProgressPreference = 'SilentlyContinue'");
     for (name, value) in secrets {
-        let quoted = format!("'{}'", value.replace('\'', "''"));
+        let quoted = filar_transport::powershell_quote(value);
         prelude.push_str(&format!("\n${name} = {quoted}"));
     }
     format!("{prelude}\n{command}")
@@ -353,29 +353,70 @@ fn refresh_local_job(record: &mut JobRecord) {
 }
 
 fn local_output_snapshot(record: &JobRecord) -> String {
-    let raw = if let Some(ref buf) = record.output_buf {
+    let growing = readers_still_open(record);
+    if let Some(ref buf) = record.output_buf {
         if let Ok(guard) = buf.lock() {
-            guard.clone()
-        } else {
-            record.output.clone()
+            return visible_local_output(&guard, &record.secrets, growing);
         }
+    }
+    visible_local_output(&record.output, &record.secrets, growing)
+}
+
+/// Whether a local job's output may still grow: its stdout/stderr readers
+/// have not reached EOF yet.
+fn readers_still_open(record: &JobRecord) -> bool {
+    record
+        .readers_open
+        .as_ref()
+        .is_some_and(|open| open.load(AtomicOrdering::Acquire) > 0)
+}
+
+/// Buffer content safe to show. While output may still grow, a trailing
+/// suffix that is a proper prefix of a secret value is withheld: the value
+/// can arrive split across reads, and a live snapshot must not expose it in
+/// part. Once the readers reach EOF the fragment can never complete, so it
+/// is shown as-is. Masking then runs on the original text (#749).
+fn visible_local_output(raw: &str, secrets: &[(String, String)], growing: bool) -> String {
+    let end = if growing {
+        raw.len() - withheld_suffix_len(raw, secrets)
     } else {
-        record.output.clone()
+        raw.len()
     };
-    mask_job_secrets(&raw, &record.secrets)
+    mask_job_secrets(&raw[..end], secrets)
+}
+
+/// Length of the longest trailing suffix of `text` that is a proper prefix
+/// of some secret value (0 when none). The result stays on a char boundary.
+fn withheld_suffix_len(text: &str, secrets: &[(String, String)]) -> usize {
+    let bytes = text.as_bytes();
+    let mut hold = 0;
+    for (_, value) in secrets {
+        let v = value.as_bytes();
+        let max = v.len().saturating_sub(1).min(bytes.len());
+        for len in (hold + 1)..=max {
+            if bytes.ends_with(&v[..len]) {
+                hold = len;
+            }
+        }
+    }
+    while hold > 0 && !text.is_char_boundary(text.len() - hold) {
+        hold -= 1;
+    }
+    hold
 }
 
 /// Mask a local job's secret values back to their placeholder names (#749).
-/// Pairs arrive longest-name-first so a shorter value cannot eat into a
-/// longer one. In-memory only — nothing here is written to disk.
+/// Spans are matched on the original text ([`filar_transport::mask_spans`]),
+/// so overlapping values cannot corrupt each other's matches and inserted
+/// placeholders are never re-scanned. In-memory only — nothing here is
+/// written to disk.
 fn mask_job_secrets(text: &str, secrets: &[(String, String)]) -> String {
-    let mut t = text.to_string();
-    for (name, value) in secrets {
-        if !value.is_empty() {
-            t = t.replace(value, &format!("${name}"));
-        }
-    }
-    t
+    let replacements: Vec<(String, String)> = secrets
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(n, v)| (v.clone(), format!("${n}")))
+        .collect();
+    filar_transport::mask_spans(text, &replacements)
 }
 
 // ---------------------------------------------------------------------------
@@ -884,19 +925,22 @@ pub fn snapshot(session_id: &str, tail_lines: usize) -> Vec<JobSnapshot> {
 
 /// Last `tail_lines` lines of a job's output. Secret values are masked
 /// before the tail is cut (#749): cutting first could split a value at the
-/// boundary and leak a fragment that no longer matches for masking.
+/// boundary and leak a fragment that no longer matches for masking. With
+/// no secrets there is nothing to mask or withhold — the tail is taken
+/// directly from the locked buffer, without copying it whole.
 fn local_output_tail(record: &JobRecord, tail_lines: usize) -> String {
-    let raw = if let Some(ref buf) = record.output_buf {
+    let growing = readers_still_open(record);
+    if let Some(ref buf) = record.output_buf {
         if let Ok(guard) = buf.lock() {
-            guard.clone()
-        } else {
-            record.output.clone()
+            if record.secrets.is_empty() {
+                return last_lines(&guard, tail_lines);
+            }
+            let visible = visible_local_output(&guard, &record.secrets, growing);
+            return last_lines(&visible, tail_lines);
         }
-    } else {
-        record.output.clone()
-    };
-    let masked = mask_job_secrets(&raw, &record.secrets);
-    last_lines(&masked, tail_lines)
+    }
+    let visible = visible_local_output(&record.output, &record.secrets, growing);
+    last_lines(&visible, tail_lines)
 }
 
 /// Last `n` lines of `text` (without a trailing newline).
@@ -1457,5 +1501,90 @@ mod tests {
         ];
         let out = mask_job_secrets("long-value and short", &secrets);
         assert_eq!(out, "$FILAR_SECRET_10 and $FILAR_SECRET_1");
+    }
+
+    #[test]
+    fn mask_job_secrets_resolves_overlapping_values() {
+        // The shorter value is a prefix of the longer one: matching on the
+        // original text must mask the full longer value, not leave its tail.
+        let secrets = vec![
+            ("FILAR_SECRET_10".to_string(), "prefix".to_string()),
+            ("FILAR_SECRET_1".to_string(), "prefix-credential".to_string()),
+        ];
+        let out = mask_job_secrets("prefix-credential and prefix", &secrets);
+        assert_eq!(out, "$FILAR_SECRET_1 and $FILAR_SECRET_10");
+    }
+
+    #[test]
+    fn mask_job_secrets_never_rescans_placeholders() {
+        // A value equal to another secret's placeholder text: the inserted
+        // placeholder must not be masked a second time.
+        let secrets = vec![
+            ("FILAR_SECRET_1".to_string(), "abc".to_string()),
+            (
+                "FILAR_SECRET_2".to_string(),
+                "$FILAR_SECRET_1".to_string(),
+            ),
+        ];
+        assert_eq!(mask_job_secrets("abc", &secrets), "$FILAR_SECRET_1");
+    }
+
+    #[test]
+    fn powershell_job_script_doubles_smart_apostrophes() {
+        // PS 5.1 treats ’ as a string delimiter — it must be doubled so the
+        // value cannot close the literal and inject code.
+        let secrets = vec![(
+            "FILAR_SECRET_1".to_string(),
+            "x\u{2019}; Write-Output INJECTED; #".to_string(),
+        )];
+        let script = powershell_job_script("Write-Output $FILAR_SECRET_1", &secrets);
+        assert!(
+            script.contains("$FILAR_SECRET_1 = 'x\u{2019}\u{2019}; Write-Output INJECTED; #'"),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn withheld_suffix_len_finds_incomplete_prefixes() {
+        let secrets = vec![("FILAR_SECRET_1".to_string(), "prefix-credential".to_string())];
+        assert_eq!(withheld_suffix_len("hello pre", &secrets), 3);
+        assert_eq!(withheld_suffix_len("hello prefix-credentia", &secrets), 16);
+        // A complete value is masked, not withheld; unrelated text holds nothing.
+        assert_eq!(withheld_suffix_len("hello prefix-credential", &secrets), 0);
+        assert_eq!(withheld_suffix_len("hello", &secrets), 0);
+        assert_eq!(withheld_suffix_len("", &secrets), 0);
+        assert_eq!(withheld_suffix_len("hello pre", &[]), 0);
+    }
+
+    #[test]
+    fn live_output_withholds_incomplete_secret_prefix_until_eof() {
+        let mut record = JobRecord {
+            command: "job".to_string(),
+            pid: None,
+            state: JobState::Running,
+            output: String::new(),
+            log_path: None,
+            local_child: None,
+            output_buf: Some(Arc::new(Mutex::new("hello pre".to_string()))),
+            readers_open: Some(Arc::new(AtomicUsize::new(1))),
+            secrets: vec![("FILAR_SECRET_1".to_string(), "prefix-credential".to_string())],
+        };
+        // Readers still open: the trailing fragment could grow into the
+        // secret — neither the snapshot nor the tail may show it.
+        assert_eq!(local_output_snapshot(&record), "hello ");
+        assert_eq!(local_output_tail(&record, 10), "hello ");
+        // A complete value is masked even while output is growing.
+        *record.output_buf.as_ref().unwrap().lock().unwrap() =
+            "hello prefix-credential".to_string();
+        assert_eq!(local_output_tail(&record, 10), "hello $FILAR_SECRET_1");
+        // EOF: the fragment can never complete — it is shown as-is.
+        *record.output_buf.as_ref().unwrap().lock().unwrap() = "hello pre".to_string();
+        record
+            .readers_open
+            .as_ref()
+            .unwrap()
+            .store(0, AtomicOrdering::Release);
+        assert_eq!(local_output_tail(&record, 10), "hello pre");
+        assert_eq!(local_output_snapshot(&record), "hello pre");
     }
 }

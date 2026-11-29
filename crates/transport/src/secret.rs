@@ -95,9 +95,56 @@ fn posix_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// PowerShell single-quoting: wrap in `'…'`, doubling every `'`.
-fn powershell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+/// PowerShell single-quoting: wrap in `'…'`, doubling every quote
+/// character. Windows PowerShell 5.1 also accepts the smart single quotes
+/// `‘` `’` `‚` `‛` as string delimiters, so each of them is doubled too —
+/// otherwise a value like `x’; …` could close the literal and inject code.
+/// Ordinary values pass through byte for byte.
+pub fn powershell_quote(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        escaped.push(c);
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            escaped.push(c);
+        }
+    }
+    format!("'{escaped}'")
+}
+
+/// Replace every occurrence of the given `(pattern, replacement)` pairs in
+/// `text`, matching **only on the original text**: all match spans are
+/// collected first, overlaps are resolved deterministically (earlier start
+/// wins; at the same start the longer match wins), and the result is built
+/// in one pass. Inserted replacements are never re-scanned, so a shorter
+/// value cannot eat into a longer one and a placeholder that happens to
+/// equal another secret's value is not masked again. Empty patterns are
+/// skipped.
+pub fn mask_spans(text: &str, replacements: &[(String, String)]) -> String {
+    let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+    for (pattern, replacement) in replacements {
+        if pattern.is_empty() {
+            continue;
+        }
+        for (start, m) in text.match_indices(pattern.as_str()) {
+            spans.push((start, start + m.len(), replacement.as_str()));
+        }
+    }
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    spans.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end, replacement) in spans {
+        if start < cursor {
+            continue; // overlaps an already-masked span
+        }
+        out.push_str(&text[cursor..start]);
+        out.push_str(replacement);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
 /// Secrets from `provider` whose names `command` mentions as whole words,
@@ -117,9 +164,9 @@ pub fn referenced_secrets(
         .into_iter()
         .filter(|n| n.starts_with('$'))
         .collect();
-    // Longest first so `$FILAR_SECRET_10` is not shadowed by `$FILAR_SECRET_1`
-    // during output masking; equal lengths break ties by name so the
-    // prelude and the `unset` list are deterministic across providers.
+    // Deterministic order across providers (longest name first, ties by
+    // name) so the prelude and the `unset` list are stable. Output masking
+    // resolves overlaps on the original text and does not rely on order.
     names.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     let mut out = Vec::new();
     for name in names {
@@ -224,33 +271,32 @@ impl SecretSubstitutingExecutor {
     }
 
     /// Mask every secret value (and the quoted form the prelude used) back
-    /// to its placeholder name. The quoted form is masked first: it contains
-    /// the raw value plus quoting, and a value with `'` in it differs from
-    /// its escaped spelling in the command text.
+    /// to its placeholder name. All patterns are matched on the original
+    /// text in one pass ([`mask_spans`]): the quoted form of a value starts
+    /// earlier and is longer than the raw value, so it wins where both
+    /// match, and overlapping values cannot corrupt each other's matches.
     fn mask(&self, text: &str, used: &[(String, String)]) -> String {
-        let mut t = text.to_string();
-        for (n, v) in used {
-            let quoted = match self.syntax {
-                ShellSyntax::Posix => posix_quote(v),
-                ShellSyntax::PowerShell => powershell_quote(v),
-            };
-            t = t.replace(&quoted, &format!("${n}"));
-        }
-        let mut names: Vec<String> = self
-            .provider
-            .secret_names()
-            .into_iter()
-            .filter(|n| n.starts_with('$'))
+        let mut replacements: Vec<(String, String)> = used
+            .iter()
+            .map(|(n, v)| {
+                let quoted = match self.syntax {
+                    ShellSyntax::Posix => posix_quote(v),
+                    ShellSyntax::PowerShell => powershell_quote(v),
+                };
+                (quoted, format!("${n}"))
+            })
             .collect();
-        names.sort_unstable_by_key(|n| std::cmp::Reverse(n.len()));
-        for name in &names {
-            if let Ok(value) = self.provider.get(name) {
+        for name in self.provider.secret_names() {
+            if !name.starts_with('$') {
+                continue;
+            }
+            if let Ok(value) = self.provider.get(&name) {
                 if !value.is_empty() {
-                    t = t.replace(&value, name);
+                    replacements.push((value, name));
                 }
             }
         }
-        t
+        mask_spans(text, &replacements)
     }
 }
 
@@ -621,6 +667,58 @@ mod tests {
         assert_eq!(posix_quote("x'y"), "'x'\\''y'");
         assert_eq!(powershell_quote("x'y"), "'x''y'");
         assert_eq!(powershell_quote("a\"b"), "'a\"b'");
+    }
+
+    #[test]
+    fn powershell_quote_doubles_smart_apostrophes() {
+        // Windows PowerShell 5.1 treats ‘ ’ ‚ ‛ as single-quote delimiters:
+        // each must be doubled so the value cannot close the literal.
+        assert_eq!(powershell_quote("x\u{2019}y"), "'x\u{2019}\u{2019}y'");
+        assert_eq!(powershell_quote("x\u{2018}y"), "'x\u{2018}\u{2018}y'");
+        assert_eq!(powershell_quote("x\u{201A}y"), "'x\u{201A}\u{201A}y'");
+        assert_eq!(powershell_quote("x\u{201B}y"), "'x\u{201B}\u{201B}y'");
+        // An injection attempt through a smart apostrophe stays inside the
+        // literal; ordinary values are untouched byte for byte.
+        assert_eq!(
+            powershell_quote("x\u{2019}; Write-Output INJECTED; #"),
+            "'x\u{2019}\u{2019}; Write-Output INJECTED; #'"
+        );
+        assert_eq!(powershell_quote("plain-value"), "'plain-value'");
+    }
+
+    #[tokio::test]
+    async fn overlapping_values_are_masked_on_the_original_text() {
+        // FILAR_SECRET_10's value is a prefix of FILAR_SECRET_1's value:
+        // masking the shorter one first must not corrupt the longer match.
+        let provider = Arc::new(StaticSecretProvider::new());
+        provider.insert("$FILAR_SECRET_10", "prefix");
+        provider.insert("$FILAR_SECRET_1", "prefix-credential");
+        let provider_trait: Arc<dyn SecretProvider> = provider;
+        let mock = Arc::new(MockExecutor::new("prefix-credential and prefix"));
+        let exec = SecretSubstitutingExecutor::new(mock, provider_trait);
+
+        let result = exec
+            .run("echo $FILAR_SECRET_1 $FILAR_SECRET_10")
+            .await
+            .unwrap();
+        assert_eq!(result.stdout, "$FILAR_SECRET_1 and $FILAR_SECRET_10");
+    }
+
+    #[test]
+    fn mask_spans_never_rescans_inserted_placeholders() {
+        // One secret's value equals another secret's placeholder text: the
+        // inserted placeholder must not be masked a second time.
+        let replacements = vec![
+            ("abc".to_string(), "$FILAR_SECRET_1".to_string()),
+            ("$FILAR_SECRET_1".to_string(), "$FILAR_SECRET_2".to_string()),
+        ];
+        assert_eq!(mask_spans("abc", &replacements), "$FILAR_SECRET_1");
+        assert_eq!(
+            mask_spans("$FILAR_SECRET_1", &replacements),
+            "$FILAR_SECRET_2"
+        );
+        assert_eq!(mask_spans("nothing here", &replacements), "nothing here");
+        assert_eq!(mask_spans("abc", &[]), "abc");
     }
 
     // ── PowerShell syntax ────────────────────────────────────────────────
