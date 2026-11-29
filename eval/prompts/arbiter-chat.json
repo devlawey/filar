@@ -1,0 +1,10 @@
+[
+  {
+    "role": "system",
+    "content": "file://prompts/arbiter-system.txt"
+  },
+  {
+    "role": "user",
+    "content": "{{audit_request}}"
+  }
+]

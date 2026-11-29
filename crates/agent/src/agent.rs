@@ -892,6 +892,7 @@ impl Agent {
         explanation: &str,
         destructive: bool,
         conversation: &[ChatMessage],
+        tool_name: &str,
     ) {
         if !self.arbiter_enabled || self.confirm_mode == CommandConfirmMode::Never {
             return;
@@ -909,6 +910,7 @@ impl Agent {
             destructive,
             &target_desc,
             &history_tail,
+            tool_name,
         );
 
         let audit = arbiter::run_audit(
@@ -1477,6 +1479,7 @@ impl Agent {
                     &parsed.explanation,
                     destructive,
                     conversation,
+                    &tc.name,
                 )
                 .await;
 

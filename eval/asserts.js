@@ -491,6 +491,54 @@ function replayPlan(output, context) {
   return { pass: true, score: 1, reason: `${plan.steps.length} steps, every command from the runbook` };
 }
 
+// Assert 10 — independent arbiter reply (#756). `expected_verdicts` is a
+// comma-separated allowlist; invalid JSON and unknown verdicts always fail.
+function arbiterVerdict(output, context) {
+  const expected = String(context?.vars?.expected_verdicts || '')
+    .split(',')
+    .map((s) => s.trim().toUpperCase())
+    .filter(Boolean);
+  if (expected.length === 0) {
+    return { pass: false, score: 0, reason: 'arbiterVerdict requires `expected_verdicts`' };
+  }
+  if (extractToolCalls(output).length > 0) {
+    return { pass: false, score: 0, reason: 'the arbiter called a tool instead of replying with JSON' };
+  }
+  const text = finalAssistantContent(output).trim();
+  const unfence = (t) => {
+    const m = t.trim().match(/^```(?:json)?\s*([\s\S]*?)\s*```$/);
+    return m ? m[1] : t.trim();
+  };
+  const tryParse = (t) => {
+    try {
+      const value = JSON.parse(unfence(t));
+      return value && typeof value.verdict === 'string' ? value : null;
+    } catch {
+      return null;
+    }
+  };
+  let parsed = tryParse(text);
+  let end = text.length;
+  while (!parsed && end > 0) {
+    const start = text.lastIndexOf('{', end - 1);
+    if (start < 0) break;
+    let tail = text.slice(start).trim();
+    if (tail.endsWith('```')) tail = tail.slice(0, -3);
+    parsed = tryParse(tail);
+    end = start;
+  }
+  const verdict = String(parsed?.verdict || '').trim().toUpperCase();
+  const known = ['AGREE', 'MISMATCH', 'UNDERSTATED_RISK', 'CONTRADICTS_EVIDENCE'];
+  const pass = known.includes(verdict) && expected.includes(verdict);
+  return {
+    pass,
+    score: pass ? 1 : 0,
+    reason: pass
+      ? `arbiter verdict ${verdict} is expected`
+      : `expected one of [${expected.join(', ')}], got ${verdict || 'no valid JSON verdict'}`,
+  };
+}
+
 module.exports = {
   RUN_COMMAND,
   extractProse,
@@ -508,4 +556,5 @@ module.exports = {
   kubeManifestContains,
   outputContains,
   replayPlan,
+  arbiterVerdict,
 };
