@@ -301,10 +301,12 @@ secret-wrapped executor at spawn (the wrapper unsets it right after), a local
 job gets them via the child's environment (`background::start_job_with_secrets`
 resolves them from an optional `SecretProvider`; `start_job` is the no-secrets
 form). The pairs stay in memory only to mask the job's output back to
-placeholder names: masking matches values on the original text (overlapping
-values cannot corrupt each other's matches), and while a local job's readers
-have not reached EOF a trailing fragment that is a proper prefix of a secret
-value is withheld from snapshots and tails until more output arrives.
+placeholder names: masking matches values on the original text and merges
+overlapping matches (including self-overlapping ones), so no fragment of a
+secret stays visible; while a local job's readers have not reached EOF a
+trailing fragment that is a proper prefix of a secret value is withheld
+from snapshots and tails until more output arrives (complete matches are
+masked before the holdback, so it never cuts one).
 
 **Fleet mode.** `AgentBuilder::fleet(true)` marks an agent that works over a
 group of hosts. Only `run_command` is offered: `read_file`, `list_dir` and the

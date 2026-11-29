@@ -113,32 +113,60 @@ pub fn powershell_quote(value: &str) -> String {
 
 /// Replace every occurrence of the given `(pattern, replacement)` pairs in
 /// `text`, matching **only on the original text**: all match spans are
-/// collected first, overlaps are resolved deterministically (earlier start
-/// wins; at the same start the longer match wins), and the result is built
-/// in one pass. Inserted replacements are never re-scanned, so a shorter
-/// value cannot eat into a longer one and a placeholder that happens to
-/// equal another secret's value is not masked again. Empty patterns are
-/// skipped.
+/// collected first (including self-overlapping occurrences), overlapping
+/// spans are merged into one, and the result is built in one pass. A merged
+/// span takes the placeholder of the longest contributing match (ties by
+/// earlier start, then by placeholder text — deterministic). Any text
+/// touched by a secret match is masked as a whole, so a second value
+/// overlapping the first cannot leave a fragment of itself visible.
+/// Inserted replacements are never re-scanned. Empty patterns are skipped.
 pub fn mask_spans(text: &str, replacements: &[(String, String)]) -> String {
-    let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+    // (start, end, pattern length, replacement)
+    let mut spans: Vec<(usize, usize, usize, &str)> = Vec::new();
     for (pattern, replacement) in replacements {
         if pattern.is_empty() {
             continue;
         }
-        for (start, m) in text.match_indices(pattern.as_str()) {
-            spans.push((start, start + m.len(), replacement.as_str()));
+        let mut from = 0;
+        while from < text.len() {
+            let Some(pos) = text[from..].find(pattern.as_str()) else {
+                break;
+            };
+            let start = from + pos;
+            spans.push((start, start + pattern.len(), pattern.len(), replacement.as_str()));
+            // Advance by one character, not by the match length, so
+            // self-overlapping occurrences (`abab` in `ababab`) are found.
+            from = start + 1;
+            while from < text.len() && !text.is_char_boundary(from) {
+                from += 1;
+            }
         }
     }
     if spans.is_empty() {
         return text.to_string();
     }
-    spans.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    spans.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.3.cmp(b.3))
+    });
+    let mut merged: Vec<(usize, usize, usize, &str)> = Vec::new();
+    for span in spans {
+        if let Some(last) = merged.last_mut() {
+            if span.0 < last.1 {
+                last.1 = last.1.max(span.1);
+                if span.2 > last.2 {
+                    last.2 = span.2;
+                    last.3 = span.3;
+                }
+                continue;
+            }
+        }
+        merged.push(span);
+    }
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    for (start, end, replacement) in spans {
-        if start < cursor {
-            continue; // overlaps an already-masked span
-        }
+    for (start, end, _, replacement) in merged {
         out.push_str(&text[cursor..start]);
         out.push_str(replacement);
         cursor = end;
@@ -719,6 +747,31 @@ mod tests {
         );
         assert_eq!(mask_spans("nothing here", &replacements), "nothing here");
         assert_eq!(mask_spans("abc", &[]), "abc");
+    }
+
+    #[test]
+    fn mask_spans_merges_overlapping_matches() {
+        // A match starting inside an earlier one must not leave its tail
+        // visible: the merged span is masked whole with the longer match's
+        // placeholder.
+        let replacements = vec![
+            ("abc".to_string(), "$A".to_string()),
+            ("bcdef".to_string(), "$B".to_string()),
+        ];
+        assert_eq!(mask_spans("abcdef", &replacements), "$B");
+        // Self-overlapping occurrences are found and merged too.
+        let self_overlap = vec![("abab".to_string(), "$A".to_string())];
+        assert_eq!(mask_spans("ababab", &self_overlap), "$A");
+        assert_eq!(mask_spans("abab", &self_overlap), "$A");
+        // A chain of equal-length overlaps resolves deterministically.
+        let chain = vec![
+            ("abc".to_string(), "$A".to_string()),
+            ("bcd".to_string(), "$B".to_string()),
+            ("cde".to_string(), "$C".to_string()),
+        ];
+        assert_eq!(mask_spans("abcde", &chain), "$A");
+        // Adjacent (non-overlapping) matches stay separate.
+        assert_eq!(mask_spans("abcabc", &[("abc".to_string(), "$A".to_string())]), "$A$A");
     }
 
     // ── PowerShell syntax ────────────────────────────────────────────────
