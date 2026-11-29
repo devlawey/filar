@@ -48,10 +48,8 @@ impl ChatPassword {
 /// Find passwords typed into `text`, in order, non-overlapping.
 pub fn detect(text: &str) -> Vec<ChatPassword> {
     let mut found = Vec::new();
-    let lower = text.to_lowercase();
-    // `to_lowercase` may change byte lengths for some scripts; fall back to
-    // the original text when it does, so ranges stay valid.
-    let haystack = if lower.len() == text.len() { lower.as_str() } else { text };
+    let lower = lowercase_same_offsets(text);
+    let haystack = lower.as_str();
     let mut from = 0;
     while from < haystack.len() {
         let Some((kw_end, _)) = next_keyword(haystack, from) else {
@@ -64,6 +62,23 @@ pub fn detect(text: &str) -> Vec<ChatPassword> {
         }
     }
     found
+}
+
+/// Lowercase `text` character by character, keeping every byte offset:
+/// a character whose lowercase form has a different UTF-8 length (`İ`, some
+/// ligatures) stays as is. Keywords are ASCII or Cyrillic, whose case pairs
+/// have the same length, so matching stays case-insensitive for them and the
+/// ranges found in the lowered text are valid in the original.
+fn lowercase_same_offsets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let mut lower = c.to_lowercase();
+        match (lower.next(), lower.next()) {
+            (Some(l), None) if l.len_utf8() == c.len_utf8() => out.push(l),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// The next keyword at or after `from` that stands as a whole word: its end
@@ -252,6 +267,15 @@ mod tests {
     fn sentence_punctuation_is_not_part_of_the_value() {
         assert_eq!(values("пароль Zx9!qq."), ["Zx9!qq"]);
         assert_eq!(values("пароль Zx9qq, а логин root"), ["Zx9qq"]);
+    }
+
+    #[test]
+    fn a_length_changing_character_does_not_make_matching_case_sensitive() {
+        // `İ` lowercases to two chars; the rest of the text must still match
+        // case-insensitively and the range must point at the value.
+        let text = "İstanbul: PASSWORD Xy7#qwe";
+        assert_eq!(values(text), ["Xy7#qwe"]);
+        assert_eq!(values("İ ПАРОЛЬ Ab9!zz"), ["Ab9!zz"]);
     }
 
     #[test]
