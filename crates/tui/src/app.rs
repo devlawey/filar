@@ -7125,6 +7125,15 @@ impl App {
                     self.active_session_mut().background_activity = false;
                     self.replay_turn_ended(None);
                 }
+                filar_agent::AgentEvent::LoopStopped(stop) => {
+                    // The agent stopped on its own (#753): one line, then the
+                    // model's summary streams in as a new answer block. A
+                    // registered value (a chat password in the repeated
+                    // command, #752) is masked like in exports.
+                    let line = filar_core::redact_secrets(&stop.line(), self.secrets.as_ref());
+                    self.push_message(ChatBlock::System(line));
+                    auto_scroll = self.scroll == 0;
+                }
                 filar_agent::AgentEvent::Cancelled { .. } => {
                     // Ctrl+Z on a replay step (#669 review): the step pauses
                     // without a verdict; a later Finished/Error is a no-op.
@@ -9287,6 +9296,53 @@ mod tests {
             !app.session_select_visible,
             "no session restore into the fleet"
         );
+    }
+
+    /// #753: the agent's "stopped" line lands in the feed as a system line,
+    /// and the summary that follows starts a new answer block.
+    #[test]
+    fn a_loop_stop_is_one_system_line_before_the_summary() {
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        let session_id = app.sessions[app.active].id;
+        app.mode = AppMode::Thinking;
+        app.handle_agent_event(TuiEvent::Agent {
+            session_id,
+            event: filar_agent::AgentEvent::LoopStopped(filar_agent::LoopStop::Repeating {
+                command: "cp a.bak a".into(),
+                times: 3,
+            }),
+        });
+        app.handle_agent_event(TuiEvent::Agent {
+            session_id,
+            event: filar_agent::AgentEvent::TextDelta("I kept restoring the backup.".into()),
+        });
+        let n = app.messages.len();
+        assert!(
+            matches!(&app.messages[n - 2], ChatBlock::System(t) if t.contains("proposed 3 times (cp a.bak a)")),
+            "{:?}",
+            app.messages
+        );
+        assert!(matches!(&app.messages[n - 1], ChatBlock::Agent(t) if t == "I kept restoring the backup."));
+    }
+
+    #[test]
+    fn the_loop_stop_line_masks_a_registered_value() {
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        app.secrets.insert("$FILAR_CHAT_PASSWORD_1", "Abc(**^");
+        let session_id = app.sessions[app.active].id;
+        app.handle_agent_event(TuiEvent::Agent {
+            session_id,
+            event: filar_agent::AgentEvent::LoopStopped(filar_agent::LoopStop::Repeating {
+                command: "echo Abc(**^ | sudo -S true".into(),
+                times: 3,
+            }),
+        });
+        let line = match app.messages.last() {
+            Some(ChatBlock::System(t)) => t.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(!line.contains("Abc(**^"), "{line}");
+        assert!(line.contains("‹secret FILAR_CHAT_PASSWORD_1›"), "{line}");
     }
 
     // --- #752: a password typed in the chat ---------------------------------

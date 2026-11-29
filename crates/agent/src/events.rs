@@ -193,6 +193,13 @@ pub enum AgentEvent {
     /// The agent encountered an error (network, LLM, transport).
     Error(String),
 
+    /// The agent stopped working on its own (#753): it kept repeating the
+    /// same command, or it ran out of loop iterations. The frontend shows
+    /// [`LoopStop::line`] as one line; the turn then ends with a final,
+    /// tool-less answer from the model (what was done, what failed, what
+    /// next), or with no answer if that call failed.
+    LoopStopped(LoopStop),
+
     /// The agent was cancelled by the user via a `CancellationToken`.
     ///
     /// This is a terminal event — no further events will be emitted after it.
@@ -205,6 +212,39 @@ pub enum AgentEvent {
         /// proposal instead of guessing by session.
         proposal_id: Option<u64>,
     },
+}
+
+/// Why the agent loop stopped on its own (#753).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LoopStop {
+    /// The same command was proposed `times` times in one turn.
+    Repeating {
+        /// The repeated command (as the model wrote it, whitespace
+        /// normalised, cut to a display length).
+        command: String,
+        /// How many times it was proposed.
+        times: usize,
+    },
+    /// The turn used all `max` loop iterations.
+    IterationLimit {
+        /// The iteration limit.
+        max: usize,
+    },
+}
+
+impl LoopStop {
+    /// One line for the feed and the session export.
+    pub fn line(&self) -> String {
+        match self {
+            Self::Repeating { command, times } => format!(
+                "Agent stopped: the same command was proposed {times} times ({command}). Asking the model to summarise instead of repeating."
+            ),
+            Self::IterationLimit { max } => format!(
+                "agent loop exceeded maximum iterations ({max}). Asking the model for a summary."
+            ),
+        }
+    }
 }
 
 /// A callback for delivering [`AgentEvent`]s to a frontend.

@@ -66,7 +66,7 @@ pub mod tools;
 pub use agent::{Agent, AgentBuilder};
 pub use arbiter::{ArbiterContext, ArbiterVerdict, KubePodTarget, ARBITER_TIMEOUT_SECS};
 pub use compaction::{summarise_history, SummaryOutcome, COMPACTION_SYSTEM_PROMPT};
-pub use events::{AgentEvent, EventSink};
+pub use events::{AgentEvent, EventSink, LoopStop};
 pub use kube_agent::{KubeAgent, KubeFleetObserver};
 pub use kube_fleet::{KubeFleet, KubeFleetApproval, KubeFleetCluster, KubeFleetReport};
 pub use kube_redact::{
