@@ -319,25 +319,42 @@ pub(crate) fn replace_emoji_line(mut line: Line<'static>) -> Line<'static> {
     line
 }
 
+/// Map a terminal-cell boundary to a character offset in displayed text.
+/// Selection highlighting and clipboard extraction use character offsets;
+/// extended graphemes keep combining marks and wide emoji indivisible (#758).
+pub(crate) fn cell_to_char_col(text: &str, cell_col: usize) -> usize {
+    let mut char_col = 0;
+    let mut current_cell = 0;
+    for grapheme in UnicodeSegmentation::graphemes(text, true) {
+        let width = UnicodeWidthStr::width(grapheme);
+        if cell_col < current_cell + width {
+            return char_col;
+        }
+        char_col += grapheme.chars().count();
+        current_cell += width;
+    }
+    char_col
+}
+
 /// Map a character offset in legacy display text back to the original output.
 /// Unsupported graphemes occupy one displayed character regardless of how many
 /// codepoints the original sequence contained (#758).
-pub(crate) fn legacy_source_col(text: &str, display_col: usize) -> usize {
+pub(crate) fn legacy_source_col(text: &str, display_char_col: usize) -> usize {
     let mut source_col = 0;
-    let mut current_display_col = 0;
+    let mut current_display_char = 0;
     for grapheme in UnicodeSegmentation::graphemes(text, true) {
         let source_len = grapheme.chars().count();
         let supported = grapheme.chars().all(is_renderable);
-        let display_len = if supported { source_len } else { 1 };
-        if display_col < current_display_col + display_len {
+        let display_char_len = if supported { source_len } else { 1 };
+        if display_char_col < current_display_char + display_char_len {
             return if supported {
-                source_col + display_col.saturating_sub(current_display_col)
+                source_col + display_char_col.saturating_sub(current_display_char)
             } else {
                 source_col
             };
         }
         source_col += source_len;
-        current_display_col += display_len;
+        current_display_char += display_char_len;
     }
     source_col
 }
@@ -682,7 +699,24 @@ mod tests {
     }
 
     #[test]
-    fn legacy_display_columns_map_back_to_original_grapheme_boundaries() {
+    fn terminal_cells_map_to_displayed_character_offsets() {
+        let combining = "e\u{301}✅a";
+        assert_eq!(cell_to_char_col(combining, 0), 0);
+        assert_eq!(cell_to_char_col(combining, 1), 2);
+        assert_eq!(cell_to_char_col(combining, 2), 2);
+        assert_eq!(cell_to_char_col(combining, 3), 3);
+        assert_eq!(cell_to_char_col(combining, 4), 4);
+        assert_eq!(cell_to_char_col(combining, 30), 4);
+
+        let wide = "👨\u{200d}💻a";
+        assert_eq!(cell_to_char_col(wide, 0), 0);
+        assert_eq!(cell_to_char_col(wide, 1), 0);
+        assert_eq!(cell_to_char_col(wide, 2), 3);
+        assert_eq!(cell_to_char_col(wide, 3), 4);
+    }
+
+    #[test]
+    fn legacy_display_character_offsets_map_back_to_original_grapheme_boundaries() {
         let original = "👨\u{200d}💻 a";
         assert_eq!(legacy_source_col(original, 0), 0);
         assert_eq!(legacy_source_col(original, 1), 3);

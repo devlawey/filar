@@ -14667,9 +14667,19 @@ Windows DoD (запуск exe двойным кликом в conhost и Windows 
 
 Ревью (PR #768, раунд 1): приняты все три находки. `Glyphs::is_ascii` сравнивает
 набор по значению поля, а не по адресу временного размещения `const`; та же проверка
-используется рендером и выделением. Координаты Selection остаются экранными, а при
-копировании legacy output `legacy_source_col` переводит их в исходные grapheme-
-границы: выбор `a` в отображённом `· a` возвращает `a` из `👨‍💻 a`, выбор `·` —
-исходную последовательность. Двойной и тройной клик используют тот же display-text.
+используется рендером и выделением. При копировании legacy output
+`legacy_source_col` переводит отображаемые char offsets в исходные grapheme-границы:
+выбор `a` в отображённом `· a` возвращает `a` из `👨‍💻 a`, выбор `·` — исходную
+последовательность. Двойной и тройной клик используют тот же display-text.
 Windows smoke заменяет несуществующий в PowerShell `printf` на `Write-Output` с
 массивом тех же пяти строк.
+
+Ревью (PR #768, раунд 2): предложение ai-review измерять supported-графемы в
+`legacy_source_col` через terminal-cell width отклонено — Selection и подсветка
+используют char offsets, такая замена сама сместила бы combining-границы. Сообщения
+об отсутствующих CHANGELOG и PLATFORM_NOTES также ложны: обе записи есть в diff.
+Принята более точная находка CodeRabbit о входных mouse-координатах: новый
+`cell_to_char_col` переводит terminal cells в char offsets по отображаемым extended
+graphemes на mouse-down и drag. Поэтому `é✅a` в legacy-виде `é·a` копирует `a`
+по выделению cell 2, а не соседний исходный emoji; modern wide graphemes не делятся.
+Регрессии покрывают оба преобразования и screen-to-char mapping; TUI — 1026 passed.

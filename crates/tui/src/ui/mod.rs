@@ -51,7 +51,7 @@ mod side_panel;
 pub(crate) use chat::scrollbar_content_len;
 pub mod layout_cache;
 mod text;
-pub(crate) use text::{legacy_source_col, replace_emoji_line};
+pub(crate) use text::{cell_to_char_col, legacy_source_col, replace_emoji_line};
 pub mod theme;
 
 pub use theme::Theme;

@@ -5879,7 +5879,11 @@ impl App {
                         }
                     }
                     // --- Text selection ---
-                    let char_col = (m.column.saturating_sub(self.chat_area.x)) as usize;
+                    let cell_col = (m.column.saturating_sub(self.chat_area.x)) as usize;
+                    let char_col = crate::ui::cell_to_char_col(
+                        &self.displayed_line_text(line_idx),
+                        cell_col,
+                    );
                     // Detect double/triple click (< 400 ms, same position).
                     let now = Instant::now();
                     let is_repeat = self
@@ -6427,7 +6431,9 @@ impl App {
         if line_idx >= total_lines {
             return None;
         }
-        let char_col = (col - self.chat_area.x) as usize;
+        let cell_col = (col - self.chat_area.x) as usize;
+        let char_col =
+            crate::ui::cell_to_char_col(&self.displayed_line_text(line_idx), cell_col);
         Some((line_idx, char_col))
     }
 
@@ -12016,6 +12022,27 @@ mod tests {
     }
 
     #[test]
+    fn legacy_selection_after_combining_mark_copies_the_clicked_ascii() {
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        let text = "e\u{301}✅a";
+        app.layout_cache.lines = vec![crate::ui::layout_cache::RenderedLine {
+            line: ratatui::text::Line::from(text),
+            block_index: Some(0),
+            region: crate::ui::layout_cache::LineRegion::Output,
+        }];
+        // Legacy display is `é·a`: `a` occupies terminal cell 2, while its
+        // displayed character offset is 3 because `é` contains two chars.
+        let displayed = "e\u{301}·a";
+        app.selection = Some(Selection {
+            anchor_line: 0,
+            anchor_col: crate::ui::cell_to_char_col(displayed, 2),
+            head_line: 0,
+            head_col: crate::ui::cell_to_char_col(displayed, 3),
+        });
+        assert_eq!(app.selected_chat_text(true).as_deref(), Some("a"));
+    }
+
+    #[test]
     fn selected_text_multi_line() {
         let mut app = make_hit_test_app();
         // Lines 26-28: "line 26", "line 27", "line 28"
@@ -12096,6 +12123,19 @@ mod tests {
         let (line_idx, char_col) = app.screen_to_line_col(5, 1).unwrap();
         assert_eq!(line_idx, 26);
         assert_eq!(char_col, 5);
+    }
+
+    #[test]
+    fn screen_to_line_col_converts_combining_cells_to_character_offsets() {
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        app.chat_area = ratatui::layout::Rect::new(0, 0, 20, 5);
+        app.layout_cache.lines = vec![crate::ui::layout_cache::RenderedLine {
+            line: ratatui::text::Line::from("e\u{301}a"),
+            block_index: Some(0),
+            region: crate::ui::layout_cache::LineRegion::Output,
+        }];
+        assert_eq!(app.screen_to_line_col(1, 0), Some((0, 2)));
+        assert_eq!(app.screen_to_line_col(2, 0), Some((0, 3)));
     }
 
     #[test]
