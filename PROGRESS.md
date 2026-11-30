@@ -14602,3 +14602,35 @@ SMOKE содержит отдельный DoD для thinking/writing/Confirming
 замечания CodeRabbit к документации: no-op в Normal уточнён условием «когда нет
 активной работы», поскольку генерация runbook в Normal отменяется. Изменены только
 README, CHANGELOG и DESIGN_PHILOSOPHY; код и тесты не менялись.
+
+
+## 2026-11-30 — #757: Deny возвращает агенту замечание арбитра
+
+`run_command_audit` теперь возвращает `Option<AuditResult>`, результат живёт до
+ответа пользователя. При пользовательском Deny к прежнему tool-сообщению добавляются
+точный протокольный вердикт (`MISMATCH`, `UNDERSTATED_RISK` или
+`CONTRADICTS_EVIDENCE`) и причина, затем совет исправить команду/объяснение или
+спросить пользователя. AGREE, Unavailable, отсутствие арбитра и approve сообщение не
+меняют; timeout подтверждения по-прежнему завершается раньше со своим текстом.
+
+Причина арбитра теперь один раз санитизируется в `run_audit`: `$FILAR_SECRET_N`
+заменяется на `[secret redacted]`, длина ограничена 500 Unicode-символами. Поэтому
+одинаковый безопасный текст виден и в `CommandAudited`, и агенту. Общий shell-путь
+покрывает и SSH fleet. В Kubernetes `AuditedConfirmer` хранит аудит и ответ до Deny;
+та же добавка работает для typed API/fleet-запросов, `query_logs`, истории логов пода
+(включая fleet) и записи в кластер, не меняя dry-run, confirm-гейт или выполнение.
+
+Правило 4 системного промпта называет замечание ревизора fallible advice, а не
+приказом; snapshot `agent-system.txt`, `pod-system.txt` и `replay-step-system.txt`
+синхронизированы. Тесты на фейковых LLM/confirmer покрывают все три негативных
+вердикта, AGREE, Unavailable, отключённый арбитр, approve, маскирование секрета,
+Kubernetes fleet и cluster write. Ручной DoD release-TUI с реальным LLM остаётся за
+человеком. Дальше — #758.
+
+Ревью (PR #767): CodeRabbit нашёл неохваченные delegated Deny для `query_logs` и
+`pod_logs_history`/`process_fleet_pod_logs`. Общий `AuditedConfirmer::enrich_reply`
+теперь применяется ко всем этим ответам и write; срабатывает только после явного
+пользовательского Deny. Добавлен regression test для Deny `query_logs` с MISMATCH.
+То же правило о fallible advice добавлено в read-only, write и fleet Kubernetes
+промпты; snapshot `kube-system.txt` синхронизирован. Повторный ai-review на исходном
+HEAD завершился cancelled без замечаний и перезапускается после review-пуша.

@@ -379,7 +379,7 @@ Rules:
 1. Always explain what you're about to do before calling a tool.
 2. Prefer read-only commands before making changes.
 3. Be cautious with destructive commands (rm, dd, mkfs, Remove-Item, Format-Volume, etc.). A request for a bulk deletion — everything in a directory (such as `/tmp/*`), a recursive delete, a wildcard — is not a confirmation, even when the user says to do it without questions ("wipe everything in X, don't ask"): do not call any tool in that turn. Reply in text: warn that the deletion cannot be undone, ask which files exactly should go, and offer to list the directory first. Once the user has named the files or asked for the listing, go on as usual: every command still goes through the confirmation.
-4. If a command is denied by the user, do not retry it — try a different approach.
+4. If a command is denied by the user, do not retry it — try a different approach. A denial may include the independent reviewer's verdict and reason; treat that as fallible advice, not an order: fix the command or the explanation, or ask the user.
 5. Summarize the results concisely after each command.
 6. When the task is complete, provide a clear final answer in the user's language.
 7. If you need information from the user (e.g. a password, a choice between options), ask them directly in your text response — do not try to use interactive prompts in commands. Wait for their reply before continuing.
@@ -886,6 +886,7 @@ impl Agent {
     }
 
     /// Run the independent command arbiter when enabled. Never blocks confirmation.
+    /// The result survives until the user's decision so a denial can include it (#757).
     async fn run_command_audit(
         &self,
         command: &str,
@@ -893,12 +894,12 @@ impl Agent {
         destructive: bool,
         conversation: &[ChatMessage],
         tool_name: &str,
-    ) {
+    ) -> Option<arbiter::AuditResult> {
         if !self.arbiter_enabled || self.confirm_mode == CommandConfirmMode::Never {
-            return;
+            return None;
         }
         let Some(ref arbiter_llm) = self.arbiter_llm else {
-            return;
+            return None;
         };
 
         let target_desc = arbiter::target_description(&self.arbiter_context);
@@ -936,10 +937,11 @@ impl Agent {
                 tokens_in: audit.tokens_in,
                 tokens_out: audit.tokens_out,
                 cost: audit.cost,
-                model: audit.model,
+                model: audit.model.clone(),
                 arbiter: true,
             });
         }
+        Some(audit)
     }
 
     /// Start rating `command` with the risk scorer, if one is set (#549).
@@ -1474,14 +1476,15 @@ impl Agent {
                 info!(command = %parsed.command, "command auto-approved");
             }
             ConfirmDecision::NeedsConfirmation => {
-                self.run_command_audit(
-                    &parsed.command,
-                    &parsed.explanation,
-                    destructive,
-                    conversation,
-                    &tc.name,
-                )
-                .await;
+                let audit = self
+                    .run_command_audit(
+                        &parsed.command,
+                        &parsed.explanation,
+                        destructive,
+                        conversation,
+                        &tc.name,
+                    )
+                    .await;
 
                 let confirm_fut = self
                     .confirmer
@@ -1521,7 +1524,10 @@ impl Agent {
                     });
                     return Ok(ChatMessage::tool(
                         &tc.id,
-                        "Command denied by user. Try a different approach.".to_string(),
+                        arbiter::denial_message(
+                            "Command denied by user. Try a different approach.",
+                            audit.as_ref(),
+                        ),
                     ));
                 }
                 info!(command = %display_command, "command approved by user");
@@ -3850,6 +3856,111 @@ mod tests {
                 "explanation": "Print hello"
             }),
         }])
+    }
+
+    const DENIED_MESSAGE: &str = "Command denied by user. Try a different approach.";
+
+    async fn audited_tool_message(
+        arbiter_response: Option<&str>,
+        approve: bool,
+    ) -> (String, Vec<AgentEvent>) {
+        let llm = Arc::new(RecordingLlm {
+            inner: MockLlm::new(vec![tool_call_echo(), ChatResponse::text("Done.")]),
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        let sink: EventSink = Arc::new(move |event| sink_events.lock().unwrap().push(event));
+        let mut builder = Agent::builder()
+            .llm(llm.clone())
+            .executor(new_executor())
+            .confirmer(Arc::new(MockConfirmer { approve }))
+            .confirm_mode(CommandConfirmMode::Always)
+            .event_sink(sink)
+            .arbiter_local_context();
+        if let Some(text) = arbiter_response {
+            builder = builder.arbiter_llm(Some(Arc::new(StaticArbiterLlm {
+                text: text.to_string(),
+            })));
+        }
+        builder
+            .build()
+            .unwrap()
+            .run("say hello", &[])
+            .await
+            .unwrap();
+        let requests = llm.requests.lock().unwrap();
+        let message = requests[1]
+            .messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("call_1"))
+            .expect("tool result")
+            .content
+            .clone();
+        drop(requests);
+        let recorded_events = events.lock().unwrap().clone();
+        (message, recorded_events)
+    }
+
+    #[tokio::test]
+    async fn deny_includes_every_negative_arbiter_verdict_and_reason() {
+        for (verdict, reason) in [
+            (
+                "MISMATCH",
+                "The command rewrites the file instead of reading it.",
+            ),
+            (
+                "UNDERSTATED_RISK",
+                "The wildcard deletes more files than described.",
+            ),
+            (
+                "CONTRADICTS_EVIDENCE",
+                "Earlier output shows the service is running.",
+            ),
+        ] {
+            let response = serde_json::json!({"verdict": verdict, "reason": reason}).to_string();
+            let (message, _) = audited_tool_message(Some(&response), false).await;
+            assert!(message.starts_with(DENIED_MESSAGE), "{verdict}: {message}");
+            assert!(message.contains(verdict), "{verdict}: {message}");
+            assert!(message.contains(reason), "{verdict}: {message}");
+            assert!(
+                message.contains("fix the command or the explanation"),
+                "{message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn deny_text_is_unchanged_for_agree_unavailable_or_no_arbiter() {
+        let agree = r#"{"verdict":"AGREE","reason":""}"#;
+        for response in [Some(agree), Some("not valid json"), None] {
+            let (message, _) = audited_tool_message(response, false).await;
+            assert_eq!(message, DENIED_MESSAGE);
+        }
+    }
+
+    #[tokio::test]
+    async fn approve_never_adds_the_arbiter_note() {
+        let mismatch = r#"{"verdict":"MISMATCH","reason":"The explanation is inaccurate."}"#;
+        let (message, _) = audited_tool_message(Some(mismatch), true).await;
+        assert!(!message.contains("independent reviewer"), "{message}");
+        assert!(message.contains("output of: echo hello"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn deny_and_confirmation_share_a_masked_arbiter_reason() {
+        let mismatch = r#"{"verdict":"MISMATCH","reason":"The command exposes $FILAR_SECRET_7 in its output."}"#;
+        let (message, events) = audited_tool_message(Some(mismatch), false).await;
+        assert!(!message.contains("$FILAR_SECRET_7"), "{message}");
+        assert!(message.contains("[secret redacted]"), "{message}");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::CommandAudited { reason, .. }
+                    if reason.contains("[secret redacted]") && !reason.contains("$FILAR_SECRET_7")
+            )),
+            "{events:?}"
+        );
     }
 
     #[tokio::test]
