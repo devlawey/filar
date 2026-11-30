@@ -20,5 +20,6 @@ arboard = { workspace = true }
 chrono = { workspace = true }
 tokio-util = { workspace = true }
 serde_json = { workspace = true }
-# Match ratatui 0.28 (display columns for wrap/pad; #333).
+# Match ratatui 0.28 (display columns and extended graphemes for wrap/pad; #333, #758).
 unicode-width = "0.1"
+unicode-segmentation = "1"

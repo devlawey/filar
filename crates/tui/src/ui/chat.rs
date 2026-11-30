@@ -8,6 +8,10 @@ use ratatui::Frame;
 
 use crate::app::App;
 
+use super::layout_cache::{LineRegion, RenderedLine};
+use super::text::replace_emoji;
+use super::theme::Glyphs;
+
 /// Render the chat history (scrollable).
 ///
 /// Uses [`ChatLayoutCache`](super::layout_cache::ChatLayoutCache) to avoid
@@ -65,6 +69,10 @@ pub(crate) fn render_chat_history(f: &mut Frame, app: &mut App, area: Rect) {
     // Build visible lines, applying selection highlighting if active.
     let sel = app.selection;
     let selection_style = Style::default().bg(app.theme.selection_bg);
+    // Exactly the same terminal decision as the theme glyphs. Only the
+    // rendered copy is changed: layout_cache keeps the original output for
+    // selection/clipboard, and session messages remain untouched (#758).
+    let legacy_output = std::ptr::eq(app.theme.glyphs(), &Glyphs::ASCII);
     let visible_lines: Vec<Line> = app
         .layout_cache
         .lines
@@ -73,7 +81,7 @@ pub(crate) fn render_chat_history(f: &mut Frame, app: &mut App, area: Rect) {
         .skip(skip)
         .take(visible_height)
         .map(|(line_idx, rl)| {
-            let line = rl.line.clone();
+            let line = line_for_terminal(rl, legacy_output);
             apply_selection(line, line_idx, sel, selection_style)
         })
         .collect();
@@ -146,6 +154,19 @@ fn reset_area_cells(f: &mut Frame, area: Rect) {
     }
 }
 
+/// Make the display-only copy of one cached line. Legacy conhost gets one
+/// single-cell placeholder per unsupported output grapheme; modern terminals
+/// and every non-output region retain the cached text (#758).
+fn line_for_terminal(rendered: &RenderedLine, legacy: bool) -> Line<'static> {
+    let mut line = rendered.line.clone();
+    if legacy && rendered.region == LineRegion::Output {
+        for span in &mut line.spans {
+            span.content = replace_emoji(span.content.as_ref()).into();
+        }
+    }
+    line
+}
+
 /// Pad `line` with trailing spaces up to `width` **display columns**
 /// (ratatui / unicode-width). Truncate if the line is already wider so the
 /// Paragraph never spills past the viewport (#333).
@@ -163,7 +184,8 @@ fn pad_line_to_width(mut line: Line<'static>, width: usize) -> Line<'static> {
 
 /// Truncate a styled line to at most `width` display columns.
 fn truncate_line_to_width(line: Line<'static>, width: usize) -> Line<'static> {
-    use unicode_width::UnicodeWidthChar;
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
 
     let style = line.style;
     let alignment = line.alignment;
@@ -174,13 +196,13 @@ fn truncate_line_to_width(line: Line<'static>, width: usize) -> Line<'static> {
             break;
         }
         let mut kept = String::new();
-        for c in span.content.chars() {
-            let cw = UnicodeWidthChar::width(c).unwrap_or(0);
-            // Keep combining marks with the preceding base even at the edge.
+        for grapheme in UnicodeSegmentation::graphemes(span.content.as_ref(), true) {
+            let cw = UnicodeWidthStr::width(grapheme);
+            // Keep the whole grapheme, including VS16/ZWJ emoji, at the edge.
             if cw > 0 && used + cw > width {
                 break;
             }
-            kept.push(c);
+            kept.push_str(grapheme);
             used += cw;
         }
         if !kept.is_empty() {
@@ -330,6 +352,47 @@ mod tests {
                     "stale glyphs on row {y}: {row:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn legacy_output_is_replaced_only_in_the_display_copy() {
+        let original = "  | ✅ ok 📄 b ✔️ c 👍🏽 d 👨\u{200d}💻 e Кириллица ┌─┐ → ✓ ✗";
+        let rendered = RenderedLine {
+            line: Line::from(original),
+            block_index: Some(0),
+            region: LineRegion::Output,
+        };
+        let legacy = line_for_terminal(&rendered, true);
+        let text: String = legacy.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "  | · ok · b · c · d · e Кириллица ┌─┐ → ✓ ✗");
+        assert_eq!(unicode_width::UnicodeWidthStr::width(text.as_str()), text.chars().count());
+        let cached: String = rendered.line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(cached, original, "selection still reads the original cache");
+        let modern = line_for_terminal(&rendered, false);
+        let modern: String = modern.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(modern, original);
+    }
+
+    #[test]
+    fn legacy_replacement_does_not_touch_non_output_regions() {
+        let rendered = RenderedLine {
+            line: Line::from("agent ✅"),
+            block_index: Some(0),
+            region: LineRegion::Body,
+        };
+        let line = line_for_terminal(&rendered, true);
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "agent ✅");
+    }
+
+    #[test]
+    fn truncate_line_keeps_modern_emoji_graphemes_whole() {
+        for text in ["✔️a", "👍🏽a", "👨\u{200d}💻a"] {
+            let truncated = truncate_line_to_width(Line::from(text), 2);
+            let actual: String = truncated.spans.iter().map(|s| s.content.as_ref()).collect();
+            assert_eq!(actual, &text[..text.len() - 1], "{text:?}");
+            assert_eq!(unicode_width::UnicodeWidthStr::width(actual.as_str()), 2);
         }
     }
 

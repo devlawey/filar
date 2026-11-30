@@ -1,6 +1,7 @@
 //! Text utility helpers — emoji stripping, line wrapping, and markdown-lite rendering.
 
 use ratatui::text::Span;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::theme::Theme;
@@ -271,37 +272,53 @@ pub(crate) fn sanitize_output(s: &str) -> String {
     out
 }
 
+/// Conservative whitelist of renderable characters: ASCII, Cyrillic, Latin,
+/// punctuation, arrows, math and box drawing. Everything else is treated as
+/// unsupported by a legacy Windows console.
+fn is_renderable(c: char) -> bool {
+    let cp = c as u32;
+    c == '\n' || c == '\t'
+        || ((0x20..=0x024F).contains(&cp)   // ASCII + Latin + Latin Extended
+            && cp != 0x7F                   // minus DEL
+            && !(0x80..=0x9F).contains(&cp))// minus C1 controls
+        || (0x0300..=0x036F).contains(&cp)  // Combining diacritics
+        || (0x0400..=0x04FF).contains(&cp)  // Cyrillic
+        || (0x2000..=0x206F).contains(&cp)  // General punctuation (— " " ' ')
+        || (0x2070..=0x209F).contains(&cp)  // Super/subscripts
+        || (0x20A0..=0x20CF).contains(&cp)  // Currency symbols
+        || (0x2190..=0x21FF).contains(&cp)  // Arrows (→ ← ↑ ↓)
+        || (0x2200..=0x22FF).contains(&cp)  // Math operators (≠ ≤ ≥ ±)
+        || (0x2500..=0x257F).contains(&cp)  // Box drawing (┃ │ ┌ └)
+        || (0x2580..=0x259F).contains(&cp)  // Block elements
+        || (0x25A0..=0x25FF).contains(&cp)  // Geometric shapes (▶ ◆ ● ■ ▸ ▾)
+        || (0x2713..=0x2717).contains(&cp)  // Dingbats: ✓ ✗ (command status)
+        || (0x2800..=0x28FF).contains(&cp)  // Braille patterns (spinner: ⠋⠙⠹…)
+        // Everything else (Misc symbols, Dingbats, Emojis, Flags) is stripped
+}
+
+/// Replace every unsupported grapheme with one unambiguous single-cell marker.
+/// Grapheme segmentation keeps VS15/VS16, skin tones and ZWJ sequences together,
+/// so `✔️`, `👍🏽` and `👨‍💻` each produce exactly one `·` (#758).
+pub(crate) fn replace_emoji(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for grapheme in UnicodeSegmentation::graphemes(s, true) {
+        if grapheme.chars().all(is_renderable) {
+            out.push_str(grapheme);
+        } else {
+            out.push('·');
+        }
+    }
+    out
+}
+
 /// Strip emoji and other non-renderable Unicode characters from a string.
 /// Windows terminal (conhost) can't display most emojis, so they show as '?'.
-/// Conservative whitelist: ASCII, Cyrillic, Latin, punctuation, arrows, math, box drawing.
 ///
 /// Escape sequences are removed **whole**, not character by character:
 /// dropping only the control introducer (`ESC` / C1) would leave the
 /// sequence body (`[31m`, `]8;;https://…`) visible as stray text (#682).
 /// `\t` and `\n` are kept — wrapping and [`expand_tabs`] depend on them.
 pub(crate) fn strip_emoji(s: &str) -> String {
-    /// Whitelist of renderable characters (see the doc above).
-    fn is_renderable(c: char) -> bool {
-        let cp = c as u32;
-        c == '\n' || c == '\t'
-            || ((0x20..=0x024F).contains(&cp)   // ASCII + Latin + Latin Extended
-                && cp != 0x7F                   // minus DEL
-                && !(0x80..=0x9F).contains(&cp))// minus C1 controls
-            || (0x0300..=0x036F).contains(&cp)  // Combining diacritics
-            || (0x0400..=0x04FF).contains(&cp)  // Cyrillic
-            || (0x2000..=0x206F).contains(&cp)  // General punctuation (— " " ' ')
-            || (0x2070..=0x209F).contains(&cp)  // Super/subscripts
-            || (0x20A0..=0x20CF).contains(&cp)  // Currency symbols
-            || (0x2190..=0x21FF).contains(&cp)  // Arrows (→ ← ↑ ↓)
-            || (0x2200..=0x22FF).contains(&cp)  // Math operators (≠ ≤ ≥ ±)
-            || (0x2500..=0x257F).contains(&cp)  // Box drawing (┃ │ ┌ └)
-            || (0x2580..=0x259F).contains(&cp)  // Block elements
-            || (0x25A0..=0x25FF).contains(&cp)  // Geometric shapes (▶ ◆ ● ■ ▸ ▾)
-            || (0x2713..=0x2717).contains(&cp)  // Dingbats: ✓ ✗ (command status)
-            || (0x2800..=0x28FF).contains(&cp)  // Braille patterns (spinner: ⠋⠙⠹…)
-            // Everything else (Misc symbols, Dingbats, Emojis, Flags) is stripped
-    }
-
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
@@ -397,7 +414,7 @@ fn string_body_len(body: &[char]) -> usize {
 /// (unicode-width, matching ratatui). Tabs are expanded first (#333).
 ///
 /// Returns one or more strings, each at most `width` columns wide. A single
-/// character wider than `width` is placed alone on its own line. Zero-width
+/// grapheme wider than `width` is placed alone on its own line. Zero-width
 /// combining marks stay with their preceding base character.
 pub(crate) fn wrap_text(text: &str, width: usize) -> Vec<String> {
     if width == 0 {
@@ -413,15 +430,18 @@ pub(crate) fn wrap_text(text: &str, width: usize) -> Vec<String> {
         }
         let mut current = String::new();
         let mut col = 0usize;
-        for c in line.chars() {
-            let cw = UnicodeWidthChar::width(c).unwrap_or(0);
-            // Only break before a positive-width char; combining marks (cw=0)
-            // stay attached to the previous base.
+        // Measure the same extended graphemes that ratatui writes to its
+        // buffer. Counting their codepoints separately misjudges VS16, skin
+        // tones and ZWJ emoji and can leave stale cells at a wrap (#758).
+        for grapheme in UnicodeSegmentation::graphemes(line.as_str(), true) {
+            let cw = UnicodeWidthStr::width(grapheme);
+            // Only break before a positive-width grapheme; combining marks
+            // stay attached to their preceding base.
             if cw > 0 && col > 0 && col + cw > width {
                 result.push(std::mem::take(&mut current));
                 col = 0;
             }
-            current.push(c);
+            current.push_str(grapheme);
             col += cw;
         }
         if !current.is_empty() {
@@ -599,6 +619,36 @@ mod tests {
     fn strip_emoji_keeps_cyrillic_and_arrows() {
         assert_eq!(strip_emoji("Привет → мир"), "Привет → мир");
         assert_eq!(strip_emoji("┌─┐"), "┌─┐");
+    }
+
+    #[test]
+    fn legacy_replacement_uses_one_single_cell_placeholder_per_emoji_grapheme() {
+        assert_eq!(replace_emoji("✅ ok"), "· ok");
+        assert_eq!(replace_emoji("✔️"), "·");
+        assert_eq!(replace_emoji("👍🏽"), "·");
+        assert_eq!(replace_emoji("👨\u{200d}💻"), "·");
+        assert_eq!(replace_emoji("📄 b"), "· b");
+        let output = replace_emoji("✅ ok\n✔️\n👍🏽\n👨\u{200d}💻");
+        assert_eq!(output, "· ok\n·\n·\n·");
+        for line in output.lines() {
+            assert_eq!(UnicodeWidthStr::width(line), line.chars().count(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_replacement_keeps_supported_text_unchanged() {
+        let supported = "Кириллица ┌─┐ → ≠ ▶ ✓ ✗ ·";
+        assert_eq!(replace_emoji(supported), supported);
+        assert_eq!(replace_emoji("✔\u{fe0e}"), "·", "the variation selector belongs to the replaced grapheme");
+    }
+
+    #[test]
+    fn wrap_text_measures_emoji_graphemes_like_ratatui() {
+        for text in ["✔️a", "👍🏽a", "👨\u{200d}💻a"] {
+            let wrapped = wrap_text(text, 2);
+            assert_eq!(wrapped, vec![&text[..text.len() - 1], "a"], "{text:?}");
+            assert_eq!(UnicodeWidthStr::width(wrapped[0].as_str()), 2, "{text:?}");
+        }
     }
 
     #[test]

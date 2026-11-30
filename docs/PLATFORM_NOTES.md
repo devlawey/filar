@@ -14,6 +14,7 @@ Add findings here whenever a platform difference is discovered.
 | Interactive PTY shell | [Local interactive shell](#local-interactive-shell-ctrlt) | #293, #313, #338 |
 | Release assets / packaging | [Release binaries (CI)](#release-binaries-ci) | #289, #297, #80 |
 | Chat wrap display columns | [Chat display width vs char count](#chat-display-width-vs-char-count-333) | #333 |
+| Command output emoji | [Command output emoji](#command-output-emoji-758) | #758 |
 | Child processes drawing on filar's console | [Child console isolation](#child-console-isolation-523) | #329, #523 |
 | Ctrl+letter on a Cyrillic layout | [Ctrl keys and keyboard layout](#ctrl-keys-and-keyboard-layout-528) | #528 |
 | File panels: path styles, Windows drive list | [Пути и диски в `FileTransfer`](#пути-и-диски-в-filetransfer-532) | #532 |
@@ -159,6 +160,20 @@ use `⌘` because they are not rendered in the Windows console.
 > **Note:** this covers PowerShell's *own* output. Native programs writing raw
 > bytes to the pipe in the OEM code page may still be mis-decoded; that is a
 > separate, harder problem and is not handled here.
+
+## Command output emoji (#758)
+
+| Terminal | Command output behaviour |
+|----------|--------------------------|
+| Legacy Windows conhost (no modern-terminal markers) | Each unsupported extended grapheme is replaced by one single-cell `·`; VS15/VS16, ZWJ and skin-tone modifiers stay inside that grapheme |
+| Windows Terminal and other recognised modern Windows terminals | Original emoji are retained; wrapping and truncation measure the same extended graphemes as ratatui |
+| Linux / macOS | Original emoji are retained; these platforms use the Unicode glyph path rather than the legacy Windows fallback |
+
+The branch uses the same `Glyphs::detect()` decision as the theme (`WT_SESSION`,
+`TERM_PROGRAM`, `COLORTERM` and platform). Replacement happens only in the final
+render copy of command-output rows. The cached source, selection/clipboard,
+session export, audit journal and model input retain the original text. Cyrillic,
+box drawing, arrows and the supported `✓`/`✗` status glyphs are not replaced.
 
 ## Child console isolation (#523)
 

@@ -11920,6 +11920,24 @@ mod tests {
     }
 
     #[test]
+    fn selected_output_keeps_original_emoji_instead_of_display_placeholders() {
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        let text = "  | ✅ ok 👨\u{200d}💻";
+        app.layout_cache.lines = vec![crate::ui::layout_cache::RenderedLine {
+            line: ratatui::text::Line::from(text),
+            block_index: Some(0),
+            region: crate::ui::layout_cache::LineRegion::Output,
+        }];
+        app.selection = Some(Selection {
+            anchor_line: 0,
+            anchor_col: 0,
+            head_line: 0,
+            head_col: text.chars().count(),
+        });
+        assert_eq!(app.selected_text().as_deref(), Some(text));
+    }
+
+    #[test]
     fn selected_text_multi_line() {
         let mut app = make_hit_test_app();
         // Lines 26-28: "line 26", "line 27", "line 28"
@@ -18218,6 +18236,21 @@ mod tests {
         assert!(md.contains("f.txt"), "must render command output");
         assert!(md.contains("**Error:** fail"), "must render Error block");
         assert!(md.contains("*started*"), "must render System block");
+    }
+
+    #[test]
+    fn export_preserves_original_emoji_in_command_output() {
+        let output = "✅ a\n📄 b\n✔️ c\n👍🏽 d\n👨\u{200d}💻 e";
+        let blocks = vec![ChatBlock::Command {
+            command: "printf emoji".into(),
+            explanation: String::new(),
+            output: Some(output.into()),
+            approved: true,
+            tool: None,
+        }];
+        let md = messages_to_markdown(&blocks, "test", &None);
+        assert!(md.contains(output), "export must not contain display placeholders: {md}");
+        assert!(!md.contains("· a"));
     }
 
     #[test]
