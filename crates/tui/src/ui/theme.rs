@@ -72,6 +72,12 @@ pub struct Glyphs {
 }
 
 impl Glyphs {
+    /// Whether this is the legacy ASCII set, compared by value rather than by
+    /// the address of a `const` item (#758).
+    pub fn is_ascii(&self) -> bool {
+        self.gutter == Self::ASCII.gutter
+    }
+
     /// Unicode glyphs for modern terminals.
     pub(crate) const UNICODE: Self = Self {
         prompt: "❯",
@@ -378,6 +384,8 @@ mod tests {
     #[test]
     fn ascii_glyph_set_is_pure_ascii() {
         let g = Glyphs::ASCII;
+        assert!(g.is_ascii());
+        assert!(!Glyphs::UNICODE.is_ascii());
         let fields = [
             g.prompt,
             g.gutter,

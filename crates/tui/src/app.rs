@@ -81,15 +81,16 @@ pub enum DragKind {
 
 /// A text selection in the chat area.
 ///
-/// Coordinates are in `layout_cache.lines` index space (not screen space),
-/// so the selection survives scrolling.  `anchor` is where the mouse went
+/// Line coordinates are in `layout_cache.lines` index space (not screen rows),
+/// so the selection survives scrolling; columns belong to the displayed text.
+/// `anchor` is where the mouse went
 /// down; `head` tracks the current drag position.  Normalised order is
 /// computed at render/copy time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
     /// Line index where the selection started.
     pub anchor_line: usize,
-    /// Column (char offset within the rendered line) where the selection started.
+    /// Column (char offset within the displayed line) where the selection started.
     pub anchor_col: usize,
     /// Line index of the current selection head (follows the mouse).
     pub head_line: usize,
@@ -6448,6 +6449,25 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Text as displayed for selection, with the same legacy output copy as
+    /// the renderer. The cached source remains untouched (#758).
+    fn displayed_line_text(&self, line_idx: usize) -> String {
+        let Some(rendered) = self.layout_cache.lines.get(line_idx) else {
+            return String::new();
+        };
+        let legacy = self.theme.glyphs().is_ascii()
+            && rendered.region == crate::ui::layout_cache::LineRegion::Output;
+        let line = if legacy {
+            crate::ui::replace_emoji_line(rendered.line.clone())
+        } else {
+            rendered.line.clone()
+        };
+        line.spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>()
+    }
+
     /// Extract the selected text from the chat layout or the interactive grid.
     ///
     /// For the start and end lines, only the portion within the selection
@@ -6456,6 +6476,12 @@ impl App {
         if self.mode == AppMode::Interactive {
             return self.term_selected_text();
         }
+        self.selected_chat_text(self.theme.glyphs().is_ascii())
+    }
+
+    /// Extract chat selection using source text, mapping displayed legacy
+    /// output columns back to their original grapheme boundaries (#758).
+    fn selected_chat_text(&self, legacy_output: bool) -> Option<String> {
         let sel = self.selection.as_ref()?;
         if sel.is_empty() {
             return None;
@@ -6464,10 +6490,25 @@ impl App {
         let mut result = String::new();
         for line_idx in start_line..=end_line {
             let text = self.line_text(line_idx);
+            let legacy = legacy_output
+                && self
+                    .layout_cache
+                    .lines
+                    .get(line_idx)
+                    .is_some_and(|rendered| {
+                        rendered.region == crate::ui::layout_cache::LineRegion::Output
+                    });
+            let source_col = |col| {
+                if legacy {
+                    crate::ui::legacy_source_col(&text, col)
+                } else {
+                    col
+                }
+            };
             if line_idx == start_line && line_idx == end_line {
                 // Single-line selection
-                let s = start_col.min(text.chars().count());
-                let e = end_col.min(text.chars().count());
+                let s = source_col(start_col).min(text.chars().count());
+                let e = source_col(end_col).min(text.chars().count());
                 result.push_str(
                     &text
                         .chars()
@@ -6476,10 +6517,10 @@ impl App {
                         .collect::<String>(),
                 );
             } else if line_idx == start_line {
-                let s = start_col.min(text.chars().count());
+                let s = source_col(start_col).min(text.chars().count());
                 result.push_str(&text.chars().skip(s).collect::<String>());
             } else if line_idx == end_line {
-                let e = end_col.min(text.chars().count());
+                let e = source_col(end_col).min(text.chars().count());
                 result.push_str(&text.chars().take(e).collect::<String>());
             } else {
                 result.push_str(&text);
@@ -6551,7 +6592,7 @@ impl App {
     ///
     /// A "word" is a maximal run of non-whitespace characters.
     fn select_word(&mut self, line_idx: usize, col: usize) {
-        let text = self.line_text(line_idx);
+        let text = self.displayed_line_text(line_idx);
         let char_count = text.chars().count();
         if char_count == 0 {
             self.selection = Some(Selection {
@@ -6586,7 +6627,7 @@ impl App {
 
     /// Select an entire line.
     fn select_line(&mut self, line_idx: usize) {
-        let char_count = self.line_text(line_idx).chars().count();
+        let char_count = self.displayed_line_text(line_idx).chars().count();
         self.selection = Some(Selection {
             anchor_line: line_idx,
             anchor_col: 0,
@@ -11932,9 +11973,46 @@ mod tests {
             anchor_line: 0,
             anchor_col: 0,
             head_line: 0,
-            head_col: text.chars().count(),
+            head_col: "  | · ok ·".chars().count(),
         });
-        assert_eq!(app.selected_text().as_deref(), Some(text));
+        assert_eq!(app.selected_chat_text(true).as_deref(), Some(text));
+    }
+
+    #[test]
+    fn legacy_output_selection_maps_displayed_columns_to_the_original_text() {
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        let text = "👨\u{200d}💻 a";
+        app.layout_cache.lines = vec![crate::ui::layout_cache::RenderedLine {
+            line: ratatui::text::Line::from(text),
+            block_index: Some(0),
+            region: crate::ui::layout_cache::LineRegion::Output,
+        }];
+        app.selection = Some(Selection {
+            anchor_line: 0,
+            anchor_col: 2,
+            head_line: 0,
+            head_col: 3,
+        });
+        assert_eq!(app.selected_chat_text(true).as_deref(), Some("a"));
+
+        app.selection = Some(Selection {
+            anchor_line: 0,
+            anchor_col: 0,
+            head_line: 0,
+            head_col: 1,
+        });
+        assert_eq!(
+            app.selected_chat_text(true).as_deref(),
+            Some("👨\u{200d}💻")
+        );
+
+        app.selection = Some(Selection {
+            anchor_line: 0,
+            anchor_col: 4,
+            head_line: 0,
+            head_col: 5,
+        });
+        assert_eq!(app.selected_chat_text(false).as_deref(), Some("a"));
     }
 
     #[test]

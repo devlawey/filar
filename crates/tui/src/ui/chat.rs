@@ -9,8 +9,7 @@ use ratatui::Frame;
 use crate::app::App;
 
 use super::layout_cache::{LineRegion, RenderedLine};
-use super::text::replace_emoji;
-use super::theme::Glyphs;
+use super::text::replace_emoji_line;
 
 /// Render the chat history (scrollable).
 ///
@@ -72,7 +71,7 @@ pub(crate) fn render_chat_history(f: &mut Frame, app: &mut App, area: Rect) {
     // Exactly the same terminal decision as the theme glyphs. Only the
     // rendered copy is changed: layout_cache keeps the original output for
     // selection/clipboard, and session messages remain untouched (#758).
-    let legacy_output = std::ptr::eq(app.theme.glyphs(), &Glyphs::ASCII);
+    let legacy_output = app.theme.glyphs().is_ascii();
     let visible_lines: Vec<Line> = app
         .layout_cache
         .lines
@@ -158,13 +157,12 @@ fn reset_area_cells(f: &mut Frame, area: Rect) {
 /// single-cell placeholder per unsupported output grapheme; modern terminals
 /// and every non-output region retain the cached text (#758).
 fn line_for_terminal(rendered: &RenderedLine, legacy: bool) -> Line<'static> {
-    let mut line = rendered.line.clone();
+    let line = rendered.line.clone();
     if legacy && rendered.region == LineRegion::Output {
-        for span in &mut line.spans {
-            span.content = replace_emoji(span.content.as_ref()).into();
-        }
+        replace_emoji_line(line)
+    } else {
+        line
     }
-    line
 }
 
 /// Pad `line` with trailing spaces up to `width` **display columns**
@@ -366,8 +364,16 @@ mod tests {
         let legacy = line_for_terminal(&rendered, true);
         let text: String = legacy.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, "  | · ok · b · c · d · e Кириллица ┌─┐ → ✓ ✗");
-        assert_eq!(unicode_width::UnicodeWidthStr::width(text.as_str()), text.chars().count());
-        let cached: String = rendered.line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(
+            unicode_width::UnicodeWidthStr::width(text.as_str()),
+            text.chars().count()
+        );
+        let cached: String = rendered
+            .line
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
         assert_eq!(cached, original, "selection still reads the original cache");
         let modern = line_for_terminal(&rendered, false);
         let modern: String = modern.spans.iter().map(|s| s.content.as_ref()).collect();

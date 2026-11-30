@@ -1,6 +1,6 @@
 //! Text utility helpers — emoji stripping, line wrapping, and markdown-lite rendering.
 
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -309,6 +309,37 @@ pub(crate) fn replace_emoji(s: &str) -> String {
         }
     }
     out
+}
+
+/// Apply the legacy output replacement to a cloned render line, retaining styles.
+pub(crate) fn replace_emoji_line(mut line: Line<'static>) -> Line<'static> {
+    for span in &mut line.spans {
+        span.content = replace_emoji(span.content.as_ref()).into();
+    }
+    line
+}
+
+/// Map a character offset in legacy display text back to the original output.
+/// Unsupported graphemes occupy one displayed character regardless of how many
+/// codepoints the original sequence contained (#758).
+pub(crate) fn legacy_source_col(text: &str, display_col: usize) -> usize {
+    let mut source_col = 0;
+    let mut current_display_col = 0;
+    for grapheme in UnicodeSegmentation::graphemes(text, true) {
+        let source_len = grapheme.chars().count();
+        let supported = grapheme.chars().all(is_renderable);
+        let display_len = if supported { source_len } else { 1 };
+        if display_col < current_display_col + display_len {
+            return if supported {
+                source_col + display_col.saturating_sub(current_display_col)
+            } else {
+                source_col
+            };
+        }
+        source_col += source_len;
+        current_display_col += display_len;
+    }
+    source_col
 }
 
 /// Strip emoji and other non-renderable Unicode characters from a string.
@@ -631,7 +662,11 @@ mod tests {
         let output = replace_emoji("✅ ok\n✔️\n👍🏽\n👨\u{200d}💻");
         assert_eq!(output, "· ok\n·\n·\n·");
         for line in output.lines() {
-            assert_eq!(UnicodeWidthStr::width(line), line.chars().count(), "{line:?}");
+            assert_eq!(
+                UnicodeWidthStr::width(line),
+                line.chars().count(),
+                "{line:?}"
+            );
         }
     }
 
@@ -639,7 +674,22 @@ mod tests {
     fn legacy_replacement_keeps_supported_text_unchanged() {
         let supported = "Кириллица ┌─┐ → ≠ ▶ ✓ ✗ ·";
         assert_eq!(replace_emoji(supported), supported);
-        assert_eq!(replace_emoji("✔\u{fe0e}"), "·", "the variation selector belongs to the replaced grapheme");
+        assert_eq!(
+            replace_emoji("✔\u{fe0e}"),
+            "·",
+            "the variation selector belongs to the replaced grapheme"
+        );
+    }
+
+    #[test]
+    fn legacy_display_columns_map_back_to_original_grapheme_boundaries() {
+        let original = "👨\u{200d}💻 a";
+        assert_eq!(legacy_source_col(original, 0), 0);
+        assert_eq!(legacy_source_col(original, 1), 3);
+        assert_eq!(legacy_source_col(original, 2), 4);
+        assert_eq!(legacy_source_col(original, 3), 5);
+        assert_eq!(legacy_source_col(original, 30), 5);
+        assert_eq!(legacy_source_col("plain", 3), 3);
     }
 
     #[test]
