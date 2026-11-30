@@ -440,7 +440,7 @@ Type `!` followed by a command to run it directly (bypassing the agent):
 | `F2` | Toggle safe mode (Explain): agent must justify each command; session auto-saved to Markdown |
 | `Enter` | Send message / Confirm selected button |
 | `Ctrl+Q` | Quit the app (denies a pending command first in Confirming) |
-| `Ctrl+Z / Ctrl+C` | Cancel: stop the agent (Thinking) / deny the command (Confirming); no-op in Normal |
+| `Ctrl+Z / Ctrl+C` | Cancel: stop the agent (Thinking) / deny the command (Confirming); no-op in Normal when no work is active |
 | `Ctrl+T` | Toggle interactive terminal (opens on the current tab's host — local or SSH) |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Switch session tab (works in interactive too) |
 | `Ctrl+N` | New local session tab (always local, never inherits another tab's SSH) |
