@@ -134,8 +134,8 @@ pub enum HelpAction {
     /// Quit the application (Ctrl+Q). In Confirming denies first; in Thinking
     /// cancels the running agent; then shuts down gracefully.
     Quit,
-    /// Cancel the current work (Ctrl+Z): stop the agent in Thinking or deny in
-    /// Confirming, without quitting.
+    /// Cancel the current work (Ctrl+Z / Ctrl+C): stop the agent in Thinking or
+    /// deny in Confirming, without quitting.
     CancelWork,
     /// Switch confirm selection (Tab).
     Switch,
@@ -3559,8 +3559,10 @@ impl App {
     fn start_copy(&mut self, plan: crate::file_panels::CopyPlan) {
         if self.running_copy().is_some() {
             if let Some(fp) = self.file_panels.as_mut() {
-                fp.notice =
-                    Some("A copy is already running — wait for it or cancel it (Ctrl+Z)".into());
+                fp.notice = Some(
+                    "A copy is already running — wait for it or cancel it (Ctrl+Z / Ctrl+C)"
+                        .into(),
+                );
             }
             return;
         }
@@ -4026,7 +4028,7 @@ impl App {
         self.should_quit = true;
     }
 
-    /// Cancel the current work (Ctrl+Z) without quitting.
+    /// Cancel the current work (Ctrl+Z / Ctrl+C) without quitting.
     ///
     /// - Thinking: cancel the running agent (token → `Cancelled` event, partial
     ///   answer stays) and return to Normal.
@@ -5209,15 +5211,14 @@ impl App {
         // Global control hotkeys — active in every mode EXCEPT Interactive, where
         // all keys (including ^Q/^Z/^C) are forwarded to the remote PTY.
         //
-        // Ctrl+C is intentionally NOT bound anywhere: users strongly associate it
-        // with "copy", so an accidental press must do nothing. Quit is ^Q, cancel
-        // is ^Z (both with Russian-layout equivalents Й/Я).
+        // Quit is ^Q. Cancel is ^Z or ^C (with Russian-layout equivalents), so
+        // the key promised by the Thinking hint performs the same CancelWork.
         if self.mode != AppMode::Interactive {
             if ctrl_key('q', 'й') {
                 self.quit();
                 return;
             }
-            if ctrl_key('z', 'я') {
+            if ctrl_key('z', 'я') || ctrl_key('c', 'с') {
                 self.cancel_work();
                 return;
             }
@@ -6705,7 +6706,8 @@ impl App {
                 .map(|(_, _, tool)| tool.clone());
             let command = confirm.command.clone();
             // The user's answer is an audit decision (#698) — including the
-            // auto-deny on Ctrl+Z/quit, which funnels through here too. F2 is
+            // deny on Ctrl+Z/Ctrl+C and auto-deny on quit, which funnels through
+            // here too. F2 is
             // a mode switch, not an answer, and journals separately.
             if let Some(audit) = &self.audit {
                 audit.send(crate::audit::AuditInput::Decision {
@@ -10182,7 +10184,7 @@ mod tests {
         app.handle_key(ctrl_key('c'));
         assert!(
             !app.should_quit,
-            "Ctrl+C must do nothing (users use it to copy)"
+            "Ctrl+C must do nothing in Normal when no work is active"
         );
         // Russian layout equivalent (с) is likewise a no-op.
         app.handle_key(ctrl_key('с'));
@@ -10236,13 +10238,26 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_is_noop_in_thinking() {
+    fn ctrl_c_cancels_in_thinking() {
         let mut app = App::new("test".into(), CommandConfirmMode::Always);
         app.mode = AppMode::Thinking;
         app.agent_running = true;
         app.handle_key(ctrl_key('c'));
-        assert_eq!(app.mode, AppMode::Thinking);
-        assert!(app.agent_running);
+        assert_eq!(app.mode, AppMode::Normal);
+        assert!(!app.agent_running);
+        assert!(!app.should_quit, "Ctrl+C cancels, it must not quit");
+        assert!(matches!(app.messages.last(), Some(ChatBlock::System(s)) if s == "Cancelled."));
+    }
+
+    #[test]
+    fn ctrl_c_russian_layout_cancels_in_thinking() {
+        // с = c in ЙЦУКЕН layout.
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        app.mode = AppMode::Thinking;
+        app.agent_running = true;
+        app.handle_key(ctrl_key('с'));
+        assert_eq!(app.mode, AppMode::Normal);
+        assert!(!app.agent_running);
         assert!(!app.should_quit);
     }
 
@@ -11070,15 +11085,29 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_is_noop_in_confirming() {
+    fn ctrl_c_denies_without_quit_in_confirming() {
         let mut app = make_confirm_app(false);
         app.handle_key(ctrl_key('c'));
-        assert!(!app.should_quit, "Ctrl+C must do nothing in Confirming");
-        assert_eq!(
-            app.mode,
-            AppMode::Confirming,
-            "should stay awaiting a choice"
-        );
+        assert!(!app.should_quit, "Ctrl+C denies but must not quit");
+        assert_eq!(app.mode, AppMode::Thinking);
+        if let Some(ChatBlock::Command { approved, .. }) = app.messages.last() {
+            assert!(!*approved, "Ctrl+C should deny the pending command");
+        } else {
+            panic!("expected Command block");
+        }
+    }
+
+    #[test]
+    fn ctrl_c_russian_layout_denies_without_quit_in_confirming() {
+        let mut app = make_confirm_app(false);
+        app.handle_key(ctrl_key('с'));
+        assert!(!app.should_quit);
+        assert_eq!(app.mode, AppMode::Thinking);
+        if let Some(ChatBlock::Command { approved, .. }) = app.messages.last() {
+            assert!(!*approved, "Ctrl+С should deny the pending command");
+        } else {
+            panic!("expected Command block");
+        }
     }
 
     #[test]

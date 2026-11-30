@@ -154,7 +154,7 @@ pub(crate) fn help_registry() -> Vec<HelpEntry> {
             available: |m| m == AppMode::Normal,
         },
         HelpEntry {
-            key: "^G: ^Z",
+            key: "^G: ^Z / ^C",
             desc: "File panels: cancel the running copy",
             section: "Files",
             available: |m| m == AppMode::Normal,
@@ -216,7 +216,7 @@ pub(crate) fn help_registry() -> Vec<HelpEntry> {
             available: |m| m == AppMode::Normal,
         },
         HelpEntry {
-            key: "^Z",
+            key: "^Z / ^C",
             desc: "Cancel agent / deny command",
             section: "Agent",
             available: |m| matches!(m, AppMode::Thinking | AppMode::Confirming),
@@ -902,7 +902,7 @@ mod tests {
             .map(|e| e.key)
             .collect();
         // Most entries should be available; a few mode-specific ones
-        // (^Z, Tab approve/deny) are correctly restricted.
+        // (^Z / ^C, Tab approve/deny) are correctly restricted.
         assert!(available.contains(&"F1"));
         assert!(available.contains(&"^T"));
         assert!(available.contains(&"Enter"));
@@ -915,7 +915,7 @@ mod tests {
         assert!(available.contains(&"PgUp"));
         assert!(available.contains(&"Up / Down"));
         // These are NOT in Normal:
-        assert!(!available.contains(&"^Z")); // only Thinking/Confirming
+        assert!(!available.contains(&"^Z / ^C")); // only Thinking/Confirming
         assert!(!available.contains(&"Tab"), "Tab switch is only for Confirming");
     }
 

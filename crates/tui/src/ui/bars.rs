@@ -143,7 +143,7 @@ fn help_items(mode: AppMode) -> Vec<HelpItem> {
                 action: None,
             },
             HelpItem {
-                key: "^Z",
+                key: "^Z/^C",
                 desc: "cancel",
                 action: Some(HelpAction::CancelWork),
             },
@@ -180,7 +180,7 @@ fn help_items(mode: AppMode) -> Vec<HelpItem> {
                 action: Some(HelpAction::Deny),
             },
             HelpItem {
-                key: "^Z",
+                key: "^Z/^C",
                 desc: "deny",
                 action: Some(HelpAction::CancelWork),
             },

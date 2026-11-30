@@ -235,7 +235,7 @@ useful before moving to a new phase of work. It ignores `compact_at_tokens`
 entirely, so it still works when automatic compaction is off.
 
 If the summary request fails, the history is left alone and your turn still goes
-out on the full history; the feed says so. `Ctrl+Z` while a fold is in progress
+out on the full history; the feed says so. `Ctrl+Z / Ctrl+C` while a fold is in progress
 cancels the summarising request itself rather than waiting for it to finish and
 then discarding the result: filar stops there and counts nothing for it. Whether
 the provider had already begun the request, and billed for it, is past filar's
@@ -440,8 +440,7 @@ Type `!` followed by a command to run it directly (bypassing the agent):
 | `F2` | Toggle safe mode (Explain): agent must justify each command; session auto-saved to Markdown |
 | `Enter` | Send message / Confirm selected button |
 | `Ctrl+Q` | Quit the app (denies a pending command first in Confirming) |
-| `Ctrl+Z` | Cancel: stop the agent (Thinking) / deny the command (Confirming) |
-| `Ctrl+C` | Nothing — left free so it can be used to copy the selection |
+| `Ctrl+Z / Ctrl+C` | Cancel: stop the agent (Thinking) / deny the command (Confirming); no-op in Normal when no work is active |
 | `Ctrl+T` | Toggle interactive terminal (opens on the current tab's host — local or SSH) |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Switch session tab (works in interactive too) |
 | `Ctrl+N` | New local session tab (always local, never inherits another tab's SSH) |
@@ -457,7 +456,7 @@ Type `!` followed by a command to run it directly (bypassing the agent):
 | `Click` | Expand/collapse command output blocks |
 | `Drag` | Select text and copy to clipboard |
 
-Shortcuts also work on the Russian ЙЦУКЕН layout (`Ctrl+Й`/`Ctrl+Я`/`Ctrl+Е`/`Ctrl+З`).
+Shortcuts also work on the Russian ЙЦУКЕН layout (`Ctrl+Й`/`Ctrl+Я`/`Ctrl+С`/`Ctrl+Е`/`Ctrl+З`).
 
 **Interactive terminal:** since v0.6.0, each tab has its own persistent terminal.
 `Ctrl+T` toggles the view without killing the PTY — background processes keep running.
