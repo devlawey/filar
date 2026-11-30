@@ -104,7 +104,7 @@ fn render_thinking(f: &mut Frame, app: &App, area: Rect) {
         Span::styled(format!("{spinner} "), app.theme.warning_fg()),
         Span::styled(label, app.theme.muted()),
         Span::raw("  "),
-        Span::styled("(ctrl+c to cancel)", app.theme.muted()),
+        Span::styled("(ctrl+z / ctrl+c to cancel)", app.theme.muted()),
     ]);
     f.render_widget(Clear, area);
     f.render_widget(Paragraph::new(line), area);

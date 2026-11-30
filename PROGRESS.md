@@ -14570,3 +14570,30 @@ Eval: системный промпт вынесен в общий snapshot
 JSON и `{}`; из eval-фикстур убрано перенаправление вывода, чтобы оно не смешивалось
 с проверкой двойного фона. На вопрос pre-merge check даны оба call-site diff и
 подтверждение неизменности Kubernetes-аудита.
+
+
+## 2026-11-30 — #755: Ctrl+C выполняет обещанную отмену
+
+Подсказка Thinking обещала `ctrl+c to cancel`, но глобальный обработчик намеренно
+игнорировал Ctrl+C, а работал только Ctrl+Z. Копирование выделения при этом всегда
+происходит по отпусканию кнопки мыши и Ctrl+C не требует.
+
+Сделано: глобальный gate до mode-specific обработки принимает `Ctrl+Z`/`Ctrl+Я` и
+`Ctrl+C`/`Ctrl+С` в один `cancel_work()` (`HelpAction::CancelWork`). Поэтому Thinking
+и streaming завершаются через существующий cancellation token, Confirming идёт через
+`respond_to_confirmation(false)` и журналирует пользовательский Deny тем же путем,
+а compaction, fleet и runbook generation сохраняют прежнюю семантику отмены. В Normal
+без активной работы `cancel_work()` остаётся no-op; выход — только Ctrl+Q. Interactive
+по-прежнему обходит глобальный gate, поэтому Ctrl+C уходит в PTY байтом `0x03`.
+
+В файловых панелях `Ctrl+C`/`Ctrl+С` добавлены к существующему `CancelCopy`. Подсказка
+Thinking теперь `(ctrl+z / ctrl+c to cancel)`, нижняя панель и F1 показывают оба
+сочетания, включая отмену копирования. README, USER_GUIDE (таблица, отмена во всех
+режимах, §1785, чек-лист), DESIGN_PHILOSOPHY и SMOKE приведены к одному правилу;
+SMOKE содержит отдельный DoD для thinking/writing/Confirming/Normal и PTY.
+
+Тесты: прежние no-op в Thinking/Confirming заменены проверками отмены и Deny без
+выхода; отдельно покрыта русская `с`, сохранён `ctrl_c_is_noop_in_normal`, добавлены
+обе клавиши в тест CancelCopy. Существующий тест interactive `0x03` не менялся.
+Ручной DoD release-TUI недоступен в песочнице без десктопа и реального LLM. Дальше —
+#757.

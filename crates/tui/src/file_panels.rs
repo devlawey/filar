@@ -281,7 +281,7 @@ pub enum PanelsAction {
     ChooseSource(Side),
     /// The user confirmed this copy: start it.
     StartCopy(CopyPlan),
-    /// Cancel the running copy (Ctrl+Z).
+    /// Cancel the running copy (Ctrl+Z / Ctrl+C).
     CancelCopy,
 }
 
@@ -644,7 +644,9 @@ impl FilePanels {
             return match key.code {
                 KeyCode::Char('g' | 'G' | 'п' | 'П') => PanelsAction::Close,
                 KeyCode::Char('o' | 'O' | 'щ' | 'Щ') => PanelsAction::ChooseSource(self.active),
-                KeyCode::Char('z' | 'Z' | 'я' | 'Я') => PanelsAction::CancelCopy,
+                KeyCode::Char('z' | 'Z' | 'я' | 'Я' | 'c' | 'C' | 'с' | 'С') => {
+                    PanelsAction::CancelCopy
+                }
                 _ => PanelsAction::None,
             };
         }
@@ -1737,10 +1739,12 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_z_asks_to_cancel_the_copy() {
+    fn ctrl_z_and_ctrl_c_ask_to_cancel_the_copy() {
         let mut fp = two_panels();
         assert_eq!(fp.handle_key(ctrl('z')), PanelsAction::CancelCopy);
         assert_eq!(fp.handle_key(ctrl('я')), PanelsAction::CancelCopy);
+        assert_eq!(fp.handle_key(ctrl('c')), PanelsAction::CancelCopy);
+        assert_eq!(fp.handle_key(ctrl('с')), PanelsAction::CancelCopy);
     }
 
     fn a_plan() -> CopyPlan {

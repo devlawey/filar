@@ -46,7 +46,7 @@ pub(crate) fn render_file_panels(f: &mut Frame, app: &mut App, area: Rect) {
     let running = copies.iter().find(|c| c.running());
     let (status, style) = match (running, fp.notice.as_deref()) {
         (Some(c), _) => (
-            format!(" {}   Ctrl+Z cancel", c.status_line()),
+            format!(" {}   Ctrl+Z / Ctrl+C cancel", c.status_line()),
             Style::default().fg(theme.accent),
         ),
         (None, Some(n)) => (format!(" {n}"), theme.warning_fg()),
