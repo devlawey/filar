@@ -5,14 +5,14 @@
 //! own gate: dry run, diff, confirmation in every mode. It never adapts
 //! Kubernetes operations to shell commands or `CommandExecutor`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use filar_core::{CommandConfirmMode, CoreError, KubeCluster, Result, TagPolicy};
 use filar_transport::ClusterWriteApi;
 use tokio_util::sync::CancellationToken;
 
-use crate::arbiter::{self, ArbiterContext, KubernetesArbiterTarget, ARBITER_TIMEOUT_SECS, HISTORY_TAIL_EXCHANGES};
+use crate::arbiter::{self, ArbiterContext, AuditResult, KubernetesArbiterTarget, ARBITER_TIMEOUT_SECS, HISTORY_TAIL_EXCHANGES};
 use crate::fleet_gate::{ApprovalScope, FleetGate};
 use crate::fleet_view::{FleetStatus, FleetView};
 use crate::risk::{PendingScores, RiskInput, RiskScorer};
@@ -39,22 +39,46 @@ struct AuditedConfirmer<'a> {
     /// Passed down rather than kept on the agent, whose `run` takes `&self`
     /// and may serve two turns at once.
     conversation: &'a [ChatMessage],
+    /// The audit arrives before the user's answer and survives until it (#757).
+    state: Mutex<ConfirmationAudit>,
+}
+
+#[derive(Default)]
+struct ConfirmationAudit {
+    result: Option<AuditResult>,
+    approved: Option<bool>,
+}
+
+impl AuditedConfirmer<'_> {
+    fn denial_message(&self, base: &str) -> String {
+        let state = self.state.lock().unwrap();
+        if state.approved == Some(false) {
+            arbiter::denial_message(base, state.result.as_ref())
+        } else {
+            base.to_string()
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl CommandConfirmer for AuditedConfirmer<'_> {
     async fn confirm(&self, command: &str, explanation: &str, destructive: bool) -> Result<bool> {
-        self.agent
+        let audit = self
+            .agent
             .audit(command, explanation, destructive, self.conversation)
             .await;
+        self.state.lock().unwrap().result = audit;
         // A turn cancelled while the arbiter was busy asks nobody.
         if self.agent.cancelled() {
             return Err(CoreError::Other("cancelled".into()));
         }
-        self.agent
+        let approved = self
+            .agent
             .confirmer
             .confirm(command, explanation, destructive)
-            .await
+            .await?;
+        self.state.lock().unwrap().approved = Some(approved);
+        Ok(approved)
     }
 }
 
@@ -333,11 +357,11 @@ impl KubeAgent {
         explanation: &str,
         destructive: bool,
         conversation: &[ChatMessage],
-    ) {
+    ) -> Option<AuditResult> {
         // Called only when a window opens — a write, or a request a tag
         // policy tightened — so `never` mode is no reason to skip it.
         let Some(audit_by) = &self.arbiter else {
-            return;
+            return None;
         };
         let history_tail =
             arbiter::history_tail_from_messages(conversation, HISTORY_TAIL_EXCHANGES);
@@ -367,10 +391,11 @@ impl KubeAgent {
                 tokens_in: audit.tokens_in,
                 tokens_out: audit.tokens_out,
                 cost: audit.cost,
-                model: audit.model,
+                model: audit.model.clone(),
                 arbiter: true,
             });
         }
+        Some(audit)
     }
 
     /// Deliver progress and tool events to a frontend.
@@ -662,6 +687,7 @@ impl KubeAgent {
         let confirmer = AuditedConfirmer {
             agent: self,
             conversation,
+            state: Mutex::new(ConfirmationAudit::default()),
         };
         if call.name == crate::logs::k8s::TOOL_POD_LOGS_HISTORY {
             let Some(sources) = &self.log_sources else {
@@ -844,7 +870,9 @@ impl KubeAgent {
                     });
                     return Ok(ChatMessage::tool(
                         &call.id,
-                        "User denied this Kubernetes API request. Do not retry the same request; choose another approach or answer with what is known.",
+                        confirmer.denial_message(
+                            "User denied this Kubernetes API request. Do not retry the same request; choose another approach or answer with what is known.",
+                        ),
                     ));
                 }
             }
@@ -956,8 +984,11 @@ impl KubeAgent {
             name: call.name.clone(),
             arguments: crate::kube_write::redacted_arguments(&call.arguments),
         };
-        self.process_write(&call.id, &parsed, &explanation, tool, confirmer, scores)
-            .await
+        let mut reply = self
+            .process_write(&call.id, &parsed, &explanation, tool, confirmer, scores)
+            .await?;
+        reply.content = confirmer.denial_message(&reply.content);
+        Ok(reply)
     }
 
     /// The gate of one write (#639): dry run on the server first — a refusal
@@ -1530,6 +1561,56 @@ mod tests {
         assert_eq!(requests.len(), 1, "one audit for the one fleet-wide approval");
         let audit = &requests[0].messages[1].content;
         assert!(audit.contains("Kubernetes fleet web-prod"), "{audit}");
+    }
+
+    #[tokio::test]
+    async fn a_denied_fleet_request_returns_the_arbiter_reason_to_the_agent() {
+        use crate::kube_fleet::tests as fleet;
+        let (eu, _) = fleet::cluster("prod-eu", vec![fleet::pod("web-1")]);
+        let kube_fleet = KubeFleet::open(&fleet::group(&["prod-eu"], None), vec![eu])
+            .await
+            .unwrap();
+        let llm = ScriptedLlm::new(vec![
+            ChatResponse::tool_calls(
+                "",
+                vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "k8s_describe".into(),
+                    arguments: serde_json::json!({"kind": "Pod", "name": "x", "explanation": "Describe every pod"}),
+                }],
+            ),
+            ChatResponse::text("Done."),
+        ]);
+        let confirmer = Arc::new(AnsweringConfirmer {
+            approve: false,
+            asked: Mutex::new(Vec::new()),
+        });
+        let arbiter = ScriptedLlm::new(vec![ChatResponse::text(
+            r#"{"verdict":"UNDERSTATED_RISK","reason":"The fleet-wide blast radius is not explained."}"#,
+        )]);
+        KubeAgent::new_fleet(
+            llm.clone(),
+            Arc::new(kube_fleet),
+            confirmer as Arc<dyn CommandConfirmer>,
+            CommandConfirmMode::Always,
+            Vec::new(),
+        )
+        .arbiter(
+            Some(arbiter as Arc<dyn LlmClient>),
+            true,
+            "judge",
+        )
+        .run("describe pods", &[])
+        .await
+        .unwrap();
+        let requests = llm.requests.lock().unwrap();
+        let reply = &requests[1].messages.last().unwrap().content;
+        assert!(reply.contains("UNDERSTATED_RISK"), "{reply}");
+        assert!(reply.contains("fleet-wide blast radius"), "{reply}");
+        assert!(
+            reply.contains("User denied this Kubernetes API request"),
+            "{reply}"
+        );
     }
 
     /// An arbiter during whose audit the user cancels the turn.
@@ -2396,6 +2477,7 @@ mod tests {
         let confirmer = AuditedConfirmer {
             agent: &agent,
             conversation: &[],
+            state: Mutex::new(ConfirmationAudit::default()),
         };
         let reply = agent
             .process_write_tool_call(&call, &confirmer, &PendingScores::default())
@@ -2431,22 +2513,23 @@ mod tests {
         let audited = AuditedConfirmer {
             agent: &agent,
             conversation: &[],
+            state: Mutex::new(ConfirmationAudit::default()),
         };
-        let tool = filar_core::ToolInvocation {
+        let call = ToolCall {
+            id: "call_1".into(),
             name: "k8s_scale".into(),
-            arguments: serde_json::json!({}),
+            arguments: serde_json::json!({
+                "kind": "Deployment", "name": "web", "replicas": 0,
+                "explanation": "Stop web"
+            }),
         };
-        agent
-            .process_write(
-                "call_1",
-                &scale_to_zero(),
-                "Stop web",
-                tool,
-                &audited,
-                &PendingScores::default(),
-            )
+        let reply = agent
+            .process_write_tool_call(&call, &audited, &PendingScores::default())
             .await
             .unwrap();
+        assert!(reply.content.contains("MISMATCH"), "{}", reply.content);
+        assert!(reply.content.contains("scales prod to zero"), "{}", reply.content);
+        assert!(reply.content.contains("nothing was changed"), "{}", reply.content);
         let events = events.lock().unwrap().clone();
         assert!(
             events.iter().any(|e| matches!(

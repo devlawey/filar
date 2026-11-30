@@ -90,6 +90,17 @@ impl ArbiterVerdict {
             Self::Unavailable => "UNAVAILABLE",
         }
     }
+
+    /// Stable protocol name used in tool messages to the agent.
+    fn code(self) -> &'static str {
+        match self {
+            Self::Agree => "AGREE",
+            Self::Mismatch => "MISMATCH",
+            Self::UnderstatedRisk => "UNDERSTATED_RISK",
+            Self::ContradictsEvidence => "CONTRADICTS_EVIDENCE",
+            Self::Unavailable => "UNAVAILABLE",
+        }
+    }
 }
 
 /// Parsed arbiter JSON payload.
@@ -438,6 +449,16 @@ fn redact_secrets(content: &str) -> String {
     out
 }
 
+const MAX_AUDIT_REASON_CHARS: usize = 500;
+
+/// Keep the reason shown to the user and returned to the agent bounded and masked.
+fn sanitize_reason(reason: &str) -> String {
+    redact_secrets(reason.trim())
+        .chars()
+        .take(MAX_AUDIT_REASON_CHARS)
+        .collect()
+}
+
 /// Result of an arbiter audit call.
 #[derive(Debug, Clone)]
 pub struct AuditResult {
@@ -462,6 +483,24 @@ impl AuditResult {
             cost: None,
         }
     }
+}
+
+/// Add an actionable, fallible reviewer note only to a user denial with a negative verdict.
+pub(crate) fn denial_message(base: &str, audit: Option<&AuditResult>) -> String {
+    let Some(audit) = audit.filter(|audit| {
+        !audit.unavailable
+            && !matches!(
+                audit.verdict,
+                ArbiterVerdict::Agree | ArbiterVerdict::Unavailable
+            )
+    }) else {
+        return base.to_string();
+    };
+    format!(
+        "{base} An independent reviewer flagged it as {}: {} Take this into account: fix the command or the explanation, or ask the user.",
+        audit.verdict.code(),
+        audit.reason
+    )
 }
 
 /// Run the arbiter audit. Never propagates errors — returns `Unavailable` instead.
@@ -506,7 +545,7 @@ pub async fn run_audit(
 
     AuditResult {
         verdict: parsed.verdict,
-        reason: parsed.reason,
+        reason: sanitize_reason(&parsed.reason),
         model: response.model,
         unavailable,
         tokens_in: response.usage.as_ref().and_then(|u| u.prompt_tokens).unwrap_or(0),
@@ -565,6 +604,15 @@ mod tests {
         let tail = history_tail_from_messages(&msgs, 4);
         assert!(tail.contains("[secret redacted]"));
         assert!(!tail.contains("$FILAR_SECRET_1"));
+    }
+
+    #[test]
+    fn audit_reason_is_masked_and_bounded() {
+        let reason = format!("Do not expose $FILAR_SECRET_7. {}", "x".repeat(600));
+        let sanitized = sanitize_reason(&reason);
+        assert!(!sanitized.contains("$FILAR_SECRET_7"));
+        assert!(sanitized.contains("[secret redacted]"));
+        assert_eq!(sanitized.chars().count(), MAX_AUDIT_REASON_CHARS);
     }
 
     #[test]
