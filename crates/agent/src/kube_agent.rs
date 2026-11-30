@@ -58,6 +58,11 @@ impl AuditedConfirmer<'_> {
             base.to_string()
         }
     }
+
+    fn enrich_reply(&self, mut reply: ChatMessage) -> ChatMessage {
+        reply.content = self.denial_message(&reply.content);
+        reply
+    }
 }
 
 #[async_trait::async_trait]
@@ -695,7 +700,7 @@ impl KubeAgent {
             };
             let emit = |event: AgentEvent| self.emit_and_rate(scores, event, None);
             let proposal_id = crate::agent::next_proposal_id();
-            return match &self.execution {
+            let reply = match &self.execution {
                 KubeExecution::Cluster { target, namespace, .. } => {
                     // The cluster's own tag policies tighten the gate as for
                     // every other request of this tab.
@@ -728,7 +733,8 @@ impl KubeAgent {
                         )
                         .await
                 }
-            };
+            }?;
+            return Ok(confirmer.enrich_reply(reply));
         }
         if call.name == crate::logs::TOOL_QUERY_LOGS {
             let Some(sources) = self.cluster_log_sources() else {
@@ -747,7 +753,8 @@ impl KubeAgent {
                     self.cancellation.as_ref(),
                     crate::agent::next_proposal_id(),
                 )
-                .await;
+                .await
+                .map(|reply| confirmer.enrich_reply(reply));
         }
         if crate::kube_write::is_kube_write_tool(&call.name) {
             return self.process_write_tool_call(call, &confirmer, scores).await;
@@ -984,11 +991,10 @@ impl KubeAgent {
             name: call.name.clone(),
             arguments: crate::kube_write::redacted_arguments(&call.arguments),
         };
-        let mut reply = self
+        let reply = self
             .process_write(&call.id, &parsed, &explanation, tool, confirmer, scores)
             .await?;
-        reply.content = confirmer.denial_message(&reply.content);
-        Ok(reply)
+        Ok(confirmer.enrich_reply(reply))
     }
 
     /// The gate of one write (#639): dry run on the server first — a refusal
@@ -1961,6 +1967,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_denied_log_query_returns_the_arbiter_reason_to_the_agent() {
+        let llm = ScriptedLlm::new(vec![
+            ChatResponse::tool_calls(
+                "",
+                vec![ToolCall {
+                    id: "q".into(),
+                    name: crate::logs::TOOL_QUERY_LOGS.into(),
+                    arguments: serde_json::json!({"source": "vlogs-prod", "query": "error", "since": "1h", "explanation": "Recent errors"}),
+                }],
+            ),
+            ChatResponse::text("Done."),
+        ]);
+        let confirmer = Arc::new(AnsweringConfirmer {
+            approve: false,
+            asked: Mutex::new(Vec::new()),
+        });
+        let arbiter = ScriptedLlm::new(vec![ChatResponse::text(
+            r#"{"verdict":"MISMATCH","reason":"The explanation omits the production log source."}"#,
+        )]);
+        KubeAgent::new(
+            llm.clone(),
+            executor(MockCluster::default()),
+            target(),
+            Some("shop".into()),
+            confirmer as Arc<dyn CommandConfirmer>,
+            CommandConfirmMode::Always,
+            Vec::new(),
+        )
+        .log_sources(Some(crate::logs::tests::stub_log_sources(Vec::new())))
+        .arbiter(Some(arbiter as Arc<dyn LlmClient>), true, "judge")
+        .run("why errors", &[])
+        .await
+        .unwrap();
+        let requests = llm.requests.lock().unwrap();
+        let reply = &requests[1].messages.last().unwrap().content;
+        assert!(reply.contains("User denied this log query"), "{reply}");
+        assert!(reply.contains("MISMATCH"), "{reply}");
+        assert!(reply.contains("omits the production log source"), "{reply}");
+    }
+
+    #[tokio::test]
     async fn a_kubernetes_fleet_is_not_rated() {
         use crate::kube_fleet::tests as fleet;
         let (eu, _) = fleet::cluster("prod-eu", vec![fleet::pod("web-1"), fleet::pod("web-2")]);
@@ -2553,8 +2600,10 @@ mod tests {
         assert!(prompt.contains("only through the write tools (k8s_apply)"));
         assert!(prompt.contains("dry run"));
         assert!(prompt.contains("their values are never shown to you"));
+        assert!(prompt.contains("treat that as fallible advice, not an order"));
         let read_only = build_kube_system_prompt(&target(), Some("shop"));
         assert!(read_only.contains("You cannot change"), "a tab without writes stays read-only");
+        assert!(read_only.contains("treat that as fallible advice, not an order"));
     }
 
     // ── k8s_apply (#640) ───────────────────────────────────────────────

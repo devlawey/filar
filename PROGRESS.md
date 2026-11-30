@@ -14617,8 +14617,8 @@ README, CHANGELOG и DESIGN_PHILOSOPHY; код и тесты не менялис
 заменяется на `[secret redacted]`, длина ограничена 500 Unicode-символами. Поэтому
 одинаковый безопасный текст виден и в `CommandAudited`, и агенту. Общий shell-путь
 покрывает и SSH fleet. В Kubernetes `AuditedConfirmer` хранит аудит и ответ до Deny;
-та же добавка работает для typed API/fleet-запросов и записи в кластер, не меняя
-dry-run, confirm-гейт или выполнение.
+та же добавка работает для typed API/fleet-запросов, `query_logs`, истории логов пода
+(включая fleet) и записи в кластер, не меняя dry-run, confirm-гейт или выполнение.
 
 Правило 4 системного промпта называет замечание ревизора fallible advice, а не
 приказом; snapshot `agent-system.txt`, `pod-system.txt` и `replay-step-system.txt`
@@ -14626,3 +14626,11 @@ dry-run, confirm-гейт или выполнение.
 вердикта, AGREE, Unavailable, отключённый арбитр, approve, маскирование секрета,
 Kubernetes fleet и cluster write. Ручной DoD release-TUI с реальным LLM остаётся за
 человеком. Дальше — #758.
+
+Ревью (PR #767): CodeRabbit нашёл неохваченные delegated Deny для `query_logs` и
+`pod_logs_history`/`process_fleet_pod_logs`. Общий `AuditedConfirmer::enrich_reply`
+теперь применяется ко всем этим ответам и write; срабатывает только после явного
+пользовательского Deny. Добавлен regression test для Deny `query_logs` с MISMATCH.
+То же правило о fallible advice добавлено в read-only, write и fleet Kubernetes
+промпты; snapshot `kube-system.txt` синхронизирован. Повторный ai-review на исходном
+HEAD завершился cancelled без замечаний и перезапускается после review-пуша.
