@@ -14683,3 +14683,30 @@ Windows smoke заменяет несуществующий в PowerShell `print
 graphemes на mouse-down и drag. Поэтому `é✅a` в legacy-виде `é·a` копирует `a`
 по выделению cell 2, а не соседний исходный emoji; modern wide graphemes не делятся.
 Регрессии покрывают оба преобразования и screen-to-char mapping; TUI — 1026 passed.
+
+## 2026-12-01 — релиз v3.2.1
+
+Подготовлен релиз v3.2.1 (вехи 3.1.0, 3.2.0 и 3.2.1 закрыты полностью). Что вошло:
+пароль из чата превращается в Ctrl+P-секрет (#752); сквозной `[secret_provider]` —
+`ChainSecretProvider`, 1Password/Bitwarden/KeePassXC CLI и подключение цепочки ко всем
+точкам резолва (#690–#695); журнал аудита `AuditRecord`/`AuditWriter`, hash chain, viewer
+F1+A и `filar audit verify` (#696–#700); секрет как настоящая shell-переменная (#749);
+отличимый маркер маскирования `‹secret FILAR_SECRET_N›` (#750); детектор циклов агента
+(#753); Ctrl+C как отмена (#755); семантика background-job для арбитра (#756); вердикт
+арбитра в сообщении об отказе (#757); emoji-вывод в legacy-консолях Windows (#758).
+
+Движок менялся ломающим образом: `Config` получил поля `secret_provider`/`audit`,
+`AgentEvent::{CommandProposed,CommandFinished,Cancelled}` — новые поля (у `Cancelled`
+вариант стал struct), `FleetView::source`, `ViewGroup.exits`. Поэтому к релизу прилагается
+тег `engine-v3.2.1`, а в `docs/ENGINE_API.md` заведена секция «Upgrading to engine-v3.2.1»
+(строки #698–#753 вынесены из таблицы 3.0.2, где их оставили feature-PR) и обновлены
+примеры зависимостей.
+
+Preflight: `main` на 93d4b08, тегов `v3.2.1`/`engine-v3.2.1` и релиза не было, `release.yml`
+собирает windows + macos (`all`). Сборка и тесты прогонялись дважды: первый прогон упал на
+`os error 112` (диск), после `cargo clean` + очистки temp прогнан полный gate —
+`BUILD_EXIT=0`, `TEST_EXIT=0`. Бампаются `Cargo.toml` (3.2.1), `docs/ENGINE_API.md`,
+`CHANGELOG.md` (Unreleased → 3.2.1 - 2026-12-01), `PROGRESS.md`.
+
+Ручной smoke Win + Mac по `docs/SMOKE.md` остаётся за человеком. Дальше — следующая веха.
+
