@@ -14710,3 +14710,31 @@ Preflight: `main` на 93d4b08, тегов `v3.2.1`/`engine-v3.2.1` и рели�
 
 Ручной smoke Win + Mac по `docs/SMOKE.md` остаётся за человеком. Дальше — следующая веха.
 
+## 2026-12-02 — #701: политика группы canary и её валидация (веха 3.3.0)
+
+Первый шаг канареечной записи во флоте — только конфиг. `HostGroupPolicy::Canary`
+(`policy = "canary"`) и плоские поля `[[host_groups]]` `canary_host`, `canary_requires`,
+`stage_confirm`, собранные в `CanarySettings` (`#[serde(flatten)]`, все `Option`, чтобы
+read-only группа не несла их в файле). Дефолт остаётся `read-only`.
+
+Решения:
+- `canary_requires` — список `CanaryRequirement` (`exit-zero`, `snapshot-matches`);
+  `exit-zero` обязателен в любом списке, дубликаты — ошибка. Таймаут хоста и отмена
+  не настраиваются: это стоп всегда (#703).
+- `stage_confirm = false` запрещён: каждый этап меняет цели и подтверждается отдельно
+  (инвариант 2). Поле оставлено, как требует issue, со значением только `true`.
+- Канареечные поля на не-canary группе — ошибка с именем поля, а не молчаливое игнорирование.
+- Членство `canary_host` проверяется в `Config::load` (`validate_canary_membership`):
+  нужен список `[[ssh_targets]]`, а `HostGroup::validate` его не видит.
+- Режим сам ничего не разрешает: `is_read_only_target` по-прежнему означает «член
+  read-only группы», флот всегда за `ReadOnlyExecutor` (`fleet_connector`). Хост, входящий
+  только в canary-группу, во вкладке ведёт себя как хост без группы — обычный confirm-гейт.
+  Вступление флота пишет `canary (writes not enabled yet, read-only)`.
+- GUI (вкладка Groups) канареечные поля не редактирует, но и не теряет при сохранении;
+  `canary` в выпадающем списке — только для группы, у которой они уже есть; переключение
+  в read-only их сбрасывает; ошибки — текстом из core.
+
+Контракты: `HostGroup` получил поле `canary` (литералы без `..default()` ломаются) —
+строка в `docs/ENGINE_API.md`, секция «next engine tag». `CommandExecutor`/`LlmClient`
+не менялись. Дальше — #702 (модель прогона и путь PerHost в `fleet_gate`).
+

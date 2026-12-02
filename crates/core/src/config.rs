@@ -968,18 +968,88 @@ pub fn tag_policy_floor(
 // Host groups (#418)
 // ---------------------------------------------------------------------------
 
-/// What a host group permits its members to do (#418).
+/// What a host group permits its members to do (#418, #701).
 ///
-/// Only read-only exists so far — the fleet mode is defined as "one dialogue
-/// session with N executors, read-only". An unknown value in the config is a
-/// parse error, not a silently loosened policy: a typo must not turn a ban
-/// into permission.
+/// The default is read-only — the fleet mode is "one dialogue session with N
+/// executors, read-only". An unknown value in the config is a parse error,
+/// not a silently loosened policy: a typo must not turn a ban into
+/// permission.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HostGroupPolicy {
     /// Members are read-only: write commands are refused by the transport.
     #[default]
     ReadOnly,
+    /// Staged fleet write (#701): first on [`CanarySettings::canary_host`],
+    /// then on the rest, each stage behind its own confirmation. SSH groups
+    /// only. The policy by itself permits nothing: until the canary gate
+    /// lands, the fleet stays behind the read-only transport.
+    Canary,
+}
+
+impl HostGroupPolicy {
+    /// The config spelling of the policy, as written in `policy = "…"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::Canary => "canary",
+        }
+    }
+}
+
+/// One condition the canary host must meet for stage 1 to succeed (#701).
+///
+/// A host timeout and a cancel by the user always stop the run; they are not
+/// listed here because they cannot be switched off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CanaryRequirement {
+    /// The command exits with code 0. Mandatory in every list.
+    ExitZero,
+    /// The read-only state snapshot taken after the command matches the
+    /// expectation set by the write plan.
+    SnapshotMatches,
+}
+
+/// Canary settings of a `policy = "canary"` host group (#701), flattened
+/// into the `[[host_groups]]` entry.
+///
+/// Every field is optional in the file so that a read-only group carries
+/// none of them; [`HostGroup::validate`] rejects them on any other policy.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanarySettings {
+    /// Name of the `[[ssh_targets]]` entry that receives the command first;
+    /// it must be a member of the group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_host: Option<String>,
+    /// What counts as a successful canary; `None` = `["exit-zero"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_requires: Option<Vec<CanaryRequirement>>,
+    /// Confirm each stage separately; `None` = `true`. `false` is rejected:
+    /// every stage changes targets and must be approved on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_confirm: Option<bool>,
+}
+
+impl CanarySettings {
+    /// Whether no canary field is set — the shape of a non-canary group.
+    pub fn is_empty(&self) -> bool {
+        self.canary_host.is_none() && self.canary_requires.is_none() && self.stage_confirm.is_none()
+    }
+
+    /// The effective success conditions: the configured list, or
+    /// `[ExitZero]` when the field is absent.
+    pub fn requirements(&self) -> Vec<CanaryRequirement> {
+        self.canary_requires
+            .clone()
+            .unwrap_or_else(|| vec![CanaryRequirement::ExitZero])
+    }
+
+    /// Whether each stage needs its own confirmation (always `true` for a
+    /// valid group).
+    pub fn stage_confirm(&self) -> bool {
+        self.stage_confirm.unwrap_or(true)
+    }
 }
 
 /// Kubernetes selection for a fleet host group (#568).
@@ -1062,6 +1132,10 @@ pub struct HostGroup {
     /// LLM profile for the group's dialogue; `None` = the session profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_profile: Option<String>,
+    /// Canary fields (`canary_host`, `canary_requires`, `stage_confirm`),
+    /// meaningful only with `policy = "canary"` (#701).
+    #[serde(flatten)]
+    pub canary: CanarySettings,
 }
 
 fn default_max_parallel() -> u32 {
@@ -1085,6 +1159,7 @@ impl Default for HostGroup {
             per_host_timeout_secs: default_per_host_timeout_secs(),
             kube: None,
             llm_profile: None,
+            canary: CanarySettings::default(),
         }
     }
 }
@@ -1119,6 +1194,91 @@ impl HostGroup {
         }
         if let Some(kube) = &self.kube {
             kube.validate(&self.name)?;
+        }
+        self.validate_canary()
+    }
+
+    /// Structural checks of the canary fields (#701). Membership of
+    /// `canary_host` needs the target list and is checked by
+    /// [`validate_canary_membership`](Self::validate_canary_membership).
+    fn validate_canary(&self) -> Result<()> {
+        let name = &self.name;
+        if self.policy != HostGroupPolicy::Canary {
+            let field = if self.canary.canary_host.is_some() {
+                Some("canary_host")
+            } else if self.canary.canary_requires.is_some() {
+                Some("canary_requires")
+            } else if self.canary.stage_confirm.is_some() {
+                Some("stage_confirm")
+            } else {
+                None
+            };
+            if let Some(field) = field {
+                return Err(CoreError::Config(format!(
+                    "host_groups: \"{name}\": {field} is only valid with policy = \"canary\""
+                )));
+            }
+            return Ok(());
+        }
+        if self.kube.is_some() {
+            return Err(CoreError::Config(format!(
+                "host_groups: \"{name}\": policy = \"canary\" is not supported for a kube group; \
+                 cluster writes have their own confirmation gate"
+            )));
+        }
+        if self
+            .canary
+            .canary_host
+            .as_deref()
+            .is_none_or(|host| host.trim().is_empty())
+        {
+            return Err(CoreError::Config(format!(
+                "host_groups: \"{name}\": canary_host must not be empty with policy = \"canary\""
+            )));
+        }
+        if let Some(requires) = &self.canary.canary_requires {
+            if !requires.contains(&CanaryRequirement::ExitZero) {
+                return Err(CoreError::Config(format!(
+                    "host_groups: \"{name}\": canary_requires must include \"exit-zero\""
+                )));
+            }
+            for (index, req) in requires.iter().enumerate() {
+                if requires[..index].contains(req) {
+                    return Err(CoreError::Config(format!(
+                        "host_groups: \"{name}\": canary_requires contains a duplicate entry"
+                    )));
+                }
+            }
+        }
+        if self.canary.stage_confirm == Some(false) {
+            return Err(CoreError::Config(format!(
+                "host_groups: \"{name}\": stage_confirm = false is not allowed; \
+                 every stage of a canary write is confirmed separately"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check that `canary_host` names a `[[ssh_targets]]` entry that is a
+    /// member of this group (#701). A no-op for non-canary groups.
+    pub fn validate_canary_membership(&self, targets: &[SshTarget]) -> Result<()> {
+        if self.policy != HostGroupPolicy::Canary {
+            return Ok(());
+        }
+        let Some(host) = self.canary.canary_host.as_deref() else {
+            return Ok(());
+        };
+        let name = &self.name;
+        let Some(target) = targets.iter().find(|t| t.name == host) else {
+            return Err(CoreError::Config(format!(
+                "host_groups: \"{name}\": canary_host \"{host}\" is not an [[ssh_targets]] entry"
+            )));
+        };
+        if !target_matches_group(self, target) {
+            return Err(CoreError::Config(format!(
+                "host_groups: \"{name}\": canary_host \"{host}\" is not a member of the group \
+                 (it must carry every tag in match)"
+            )));
         }
         Ok(())
     }
@@ -1456,6 +1616,7 @@ impl Config {
         cfg.timeouts.validate()?;
         for group in &cfg.host_groups {
             group.validate()?;
+            group.validate_canary_membership(&cfg.ssh_targets)?;
         }
         for cluster in &cfg.kube_clusters {
             cluster.validate()?;
@@ -2730,7 +2891,7 @@ match = ["prod"]
         assert_eq!(
             g.policy,
             HostGroupPolicy::ReadOnly,
-            "read-only is the only policy and the default"
+            "read-only is the default policy"
         );
         assert_eq!(g.max_parallel, 3);
         assert_eq!(g.per_host_timeout_secs, 30);
@@ -2748,6 +2909,180 @@ policy = "read-write"
         assert!(
             toml::from_str::<Config>(text).is_err(),
             "a policy typo must fail the parse, not silently loosen the ban"
+        );
+    }
+
+    // ── Canary policy (#701) ───────────────────────────────────
+
+    const CANARY_TARGETS: &str = r#"
+[[ssh_targets]]
+name = "web-1"
+host = "10.0.0.1"
+user = "root"
+tags = ["work", "prod"]
+
+[[ssh_targets]]
+name = "web-2"
+host = "10.0.0.2"
+user = "root"
+tags = ["work", "prod"]
+
+[[ssh_targets]]
+name = "dev-1"
+host = "10.0.0.3"
+user = "root"
+tags = ["work"]
+"#;
+
+    fn load_config_text(text: &str) -> Result<Config> {
+        let file = TempConfig::new("canary", text);
+        Config::load(file.path())
+    }
+
+    #[test]
+    fn host_group_default_policy_carries_no_canary_fields() {
+        let cfg = load_config_text(&format!(
+            "{CANARY_TARGETS}\n[[host_groups]]\nname = \"prod\"\nmatch = [\"prod\"]\n"
+        ))
+        .unwrap();
+        let g = &cfg.host_groups[0];
+        assert_eq!(g.policy, HostGroupPolicy::ReadOnly, "the default stays read-only");
+        assert!(g.canary.is_empty());
+        let serialized = toml::to_string(&cfg).unwrap();
+        for field in ["canary_host", "canary_requires", "stage_confirm"] {
+            assert!(!serialized.contains(field), "{field} must stay out of a read-only group");
+        }
+    }
+
+    #[test]
+    fn host_group_valid_canary_loads_and_round_trips() {
+        let cfg = load_config_text(&format!(
+            r#"{CANARY_TARGETS}
+[[host_groups]]
+name = "prod"
+match = ["work", "prod"]
+policy = "canary"
+canary_host = "web-1"
+canary_requires = ["exit-zero", "snapshot-matches"]
+stage_confirm = true
+"#
+        ))
+        .unwrap();
+        let g = &cfg.host_groups[0];
+        assert_eq!(g.policy, HostGroupPolicy::Canary);
+        assert_eq!(g.canary.canary_host.as_deref(), Some("web-1"));
+        assert_eq!(
+            g.canary.requirements(),
+            [CanaryRequirement::ExitZero, CanaryRequirement::SnapshotMatches]
+        );
+        assert!(g.canary.stage_confirm());
+        assert!(
+            !is_read_only_target(&cfg.host_groups, &cfg.ssh_targets[0]),
+            "a canary group is not a read-only group"
+        );
+
+        let serialized = toml::to_string(&cfg).unwrap();
+        assert!(serialized.contains("policy = \"canary\""));
+        let back: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(back.host_groups, cfg.host_groups);
+    }
+
+    #[test]
+    fn host_group_canary_defaults_fill_optional_fields() {
+        let cfg = load_config_text(&format!(
+            "{CANARY_TARGETS}\n[[host_groups]]\nname = \"prod\"\nmatch = [\"prod\"]\npolicy = \"canary\"\ncanary_host = \"web-2\"\n"
+        ))
+        .unwrap();
+        let g = &cfg.host_groups[0];
+        assert_eq!(g.canary.requirements(), [CanaryRequirement::ExitZero]);
+        assert!(g.canary.stage_confirm(), "each stage is confirmed by default");
+    }
+
+    fn canary_load_error(group: &str) -> String {
+        load_config_text(&format!("{CANARY_TARGETS}\n[[host_groups]]\n{group}"))
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn host_group_canary_host_outside_composition_is_rejected() {
+        let err = canary_load_error(
+            "name = \"prod\"\nmatch = [\"prod\"]\npolicy = \"canary\"\ncanary_host = \"dev-1\"\n",
+        );
+        assert!(err.contains("canary_host \"dev-1\" is not a member"), "{err}");
+        let err = canary_load_error(
+            "name = \"prod\"\nmatch = [\"prod\"]\npolicy = \"canary\"\ncanary_host = \"ghost\"\n",
+        );
+        assert!(err.contains("canary_host \"ghost\" is not an [[ssh_targets]] entry"), "{err}");
+    }
+
+    #[test]
+    fn host_group_canary_requires_a_canary_host() {
+        for line in ["", "canary_host = \"  \"\n"] {
+            let err = canary_load_error(&format!(
+                "name = \"prod\"\nmatch = [\"prod\"]\npolicy = \"canary\"\n{line}"
+            ));
+            assert!(err.contains("canary_host must not be empty"), "{err}");
+        }
+    }
+
+    #[test]
+    fn host_group_canary_for_kube_group_is_rejected() {
+        let group = HostGroup {
+            name: "shop".into(),
+            policy: HostGroupPolicy::Canary,
+            kube: Some(KubeGroup {
+                clusters: vec!["c1".into()],
+                namespace: "shop".into(),
+                selector: None,
+            }),
+            canary: CanarySettings {
+                canary_host: Some("c1".into()),
+                ..CanarySettings::default()
+            },
+            ..HostGroup::default()
+        };
+        let err = group.validate().unwrap_err().to_string();
+        assert!(err.contains("policy = \"canary\" is not supported for a kube group"), "{err}");
+    }
+
+    #[test]
+    fn host_group_canary_fields_need_the_canary_policy() {
+        for line in [
+            "canary_host = \"web-1\"",
+            "canary_requires = [\"exit-zero\"]",
+            "stage_confirm = true",
+        ] {
+            let field = line.split(' ').next().unwrap();
+            let err = canary_load_error(&format!(
+                "name = \"prod\"\nmatch = [\"prod\"]\n{line}\n"
+            ));
+            assert!(
+                err.contains(&format!("{field} is only valid with policy = \"canary\"")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_group_canary_cannot_be_loosened() {
+        let base = "name = \"prod\"\nmatch = [\"prod\"]\npolicy = \"canary\"\ncanary_host = \"web-1\"\n";
+        let err = canary_load_error(&format!("{base}stage_confirm = false\n"));
+        assert!(err.contains("stage_confirm = false is not allowed"), "{err}");
+        let err = canary_load_error(&format!("{base}canary_requires = []\n"));
+        assert!(err.contains("must include \"exit-zero\""), "{err}");
+        let err = canary_load_error(&format!("{base}canary_requires = [\"snapshot-matches\"]\n"));
+        assert!(err.contains("must include \"exit-zero\""), "{err}");
+        let err = canary_load_error(&format!(
+            "{base}canary_requires = [\"exit-zero\", \"exit-zero\"]\n"
+        ));
+        assert!(err.contains("duplicate"), "{err}");
+        assert!(
+            load_config_text(&format!(
+                "{CANARY_TARGETS}\n[[host_groups]]\n{base}canary_requires = [\"exit-always\"]\n"
+            ))
+            .is_err(),
+            "an unknown requirement is a parse error"
         );
     }
 
