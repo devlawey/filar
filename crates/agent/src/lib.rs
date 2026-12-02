@@ -43,6 +43,7 @@ pub mod fleet_result;
 pub mod fleet_retry;
 pub mod fleet_run;
 pub mod fleet_view;
+pub mod fleet_write;
 pub mod kube_agent;
 pub mod kube_fleet;
 pub mod kube_fleet_fold;

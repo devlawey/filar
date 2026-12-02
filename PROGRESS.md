@@ -14742,3 +14742,31 @@ read-only группа не несла их в файле). Дефолт ост�
 строка в `docs/ENGINE_API.md`, секция «next engine tag». `CommandExecutor`/`LlmClient`
 не менялись. Дальше — #702 (модель прогона и путь PerHost в `fleet_gate`).
 
+## 2026-12-03 — #702: модель канареечного прогона и путь PerHost в fleet_gate (веха 3.3.0)
+
+Сделано (только модель и гейт, ничего не исполняется):
+- `fleet_gate::fleet_gate_for(command, &FleetGateContext { policy, confirm_mode })`.
+  Чтение — `Ask(Once)`; запись в read-only группе — отказ, как раньше; запись в canary —
+  `Ask(PerHost)` только при `always`/`explain`, при `never`/`allowlist` — отказ с
+  объяснением до выполнения; `$FILAR_SECRET` — отказ везде. `fleet_gate(command)` —
+  тот же гейт с `FleetGateContext::read_only()`, поведение не изменилось.
+- `fleet_confirm_mode(global, tag_policies, member_tags)` — режим флота, ужесточённый
+  тегами всех членов (#414): строжайший пол побеждает, тег не ослабляет.
+- `fleet_write::FleetWritePlan::new(command, group, members, snapshot)` — стадии
+  `Canary` (canary_host) и `Rest` (остальные в порядке состава), требования
+  (`exit-zero`/`snapshot-matches`), `SnapshotSpec { command, expected_after }` (команда
+  снимка обязана пройти read-only allowlist), `stop_conditions()` (non-zero exit,
+  snapshot mismatch при требовании, таймаут хоста, отмена). План строится только для
+  валидной canary-группы с canary_host в составе и только для записи.
+
+Решения:
+- Агент (`agent.rs`) продолжает звать `fleet_gate` с read-only контекстом: исполнять
+  запись `FleetExecutor` ещё не умеет (#703), а окна этапов — #704. Открыть путь в агенте
+  без исполнения значило бы спрашивать подтверждение у записи, которая всё равно не уйдёт.
+  Поэтому цикл агента и промпт не менялись — eval-smoke не нужен.
+- Два слоя остаются независимыми: члены canary-группы по-прежнему за `ReadOnlyExecutor`
+  (#701); снимать его будет исполнение канарейки, а не гейт.
+
+Контракты: новые публичные типы в `filar-agent` (`ENGINE_API.md`, секция next engine tag),
+`CommandExecutor`/`LlmClient` не менялись. Дальше — #703 (исполнение канарейки и сравнение).
+
