@@ -13,7 +13,7 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ### Added
 
-- Host groups accept `policy = "canary"` with `canary_host` (a member of the group that receives a fleet write first), `canary_requires` (`exit-zero`, optionally `snapshot-matches`; default `["exit-zero"]`) and `stage_confirm` (default and only allowed value `true`); config load rejects a canary host outside the group or missing from `[[ssh_targets]]`, an empty canary host, a canary Kubernetes group and canary fields on a read-only group, each by field name. The default stays `read-only`, and a canary group's fleet remains read-only until the staged write gate lands; the GUI Groups tab keeps canary fields on save ([#701](https://github.com/devlawey/filar/issues/701)).
+- Host groups accept `policy = "canary"` with `canary_host` (a member of the group that receives a fleet write first), `canary_requires` (`exit-zero`, optionally `snapshot-matches`; default `["exit-zero"]`) and `stage_confirm` (default and only allowed value `true`); config load rejects an empty canary host, a canary Kubernetes group and canary fields on a read-only group, and start-up rejects a canary host that is not among the session's SSH targets or not a member of the group, each by field name. The default stays `read-only`, and a canary group's members stay read-only — in the fleet and in tabs — until the staged write gate lands; the GUI Groups tab keeps canary fields on save ([#701](https://github.com/devlawey/filar/issues/701)).
 
 ## [3.2.1] - 2026-12-01
 

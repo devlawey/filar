@@ -14724,12 +14724,16 @@ read-only группа не несла их в файле). Дефолт ост�
 - `stage_confirm = false` запрещён: каждый этап меняет цели и подтверждается отдельно
   (инвариант 2). Поле оставлено, как требует issue, со значением только `true`.
 - Канареечные поля на не-canary группе — ошибка с именем поля, а не молчаливое игнорирование.
-- Членство `canary_host` проверяется в `Config::load` (`validate_canary_membership`):
-  нужен список `[[ssh_targets]]`, а `HostGroup::validate` его не видит.
-- Режим сам ничего не разрешает: `is_read_only_target` по-прежнему означает «член
-  read-only группы», флот всегда за `ReadOnlyExecutor` (`fleet_connector`). Хост, входящий
-  только в canary-группу, во вкладке ведёт себя как хост без группы — обычный confirm-гейт.
-  Вступление флота пишет `canary (writes not enabled yet, read-only)`.
+- Членство `canary_host` проверяется не в `Config::load`, а при старте сессии
+  (`validate_canary_hosts(host_groups, launch_ssh_targets)` в `app/main.rs`, до подключений):
+  запуск из лаунчера приносит свои `ssh_targets` через `pending_launch.json`, и список из
+  `config.toml` — не тот состав. Проверка в `Config::load` делала бы config.toml
+  незагружаемым после правки тегов в лаунчере (ревью #769). GUI проверяет по
+  `launch_ssh_targets()` — тому же списку, что уйдёт в сессию.
+- Режим сам ничего не разрешает: `is_read_only_target` истинно и для членов canary-группы —
+  во вкладках и SFTP-панелях они остаются за `ReadOnlyExecutor`, как были в read-only группе
+  (ревью #769); флот всегда за `ReadOnlyExecutor` (`fleet_connector`). Снимать это будет
+  гейт канарейки (#702/#704). Вступление флота пишет `canary (writes not enabled yet, read-only)`.
 - GUI (вкладка Groups) канареечные поля не редактирует, но и не теряет при сохранении;
   `canary` в выпадающем списке — только для группы, у которой они уже есть; переключение
   в read-only их сбрасывает; ошибки — текстом из core.

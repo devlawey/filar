@@ -34,6 +34,7 @@ pub use compaction::{
 };
 pub use config::{
     is_read_only_target, select_hosts_for_group, tag_policy_floor, target_matches_group,
+    validate_canary_hosts,
     AuditConfig, CanaryRequirement, CanarySettings, CommandConfirmMode, Config, HostGroup,
     HostGroupPolicy, HostKeyPolicy,
     KeePassXcProviderConfig, KubeCluster, KubeGroup, LlmConfig, LlmProfile, ProviderItemsConfig,

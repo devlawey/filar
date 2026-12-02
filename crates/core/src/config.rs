@@ -1199,7 +1199,7 @@ impl HostGroup {
     }
 
     /// Structural checks of the canary fields (#701). Membership of
-    /// `canary_host` needs the target list and is checked by
+    /// `canary_host` needs the session's target list and is checked by
     /// [`validate_canary_membership`](Self::validate_canary_membership).
     fn validate_canary(&self) -> Result<()> {
         let name = &self.name;
@@ -1312,15 +1312,34 @@ pub fn target_matches_group(group: &HostGroup, target: &SshTarget) -> bool {
             .all(|tag| target.tags.iter().any(|t| t == tag))
 }
 
-/// Whether `target` falls under a read-only policy: it is a member of at
-/// least one [`HostGroupPolicy::ReadOnly`] group (#419).
+/// Check every canary group against the targets the session will actually
+/// use (#701): the canary fields are well-formed and `canary_host` is an
+/// SSH target that belongs to its group.
 ///
-/// The most restrictive policy wins — a target that is also a member of a
-/// (future) less restrictive group stays read-only.
+/// Not part of [`Config::load`] on purpose: a launch from the GUI brings
+/// its own `ssh_targets` (`pending_launch.json`), so `config.toml`'s list is
+/// not the composition the group is resolved against. Call this once the
+/// session's targets are known, before any connection.
+pub fn validate_canary_hosts(groups: &[HostGroup], targets: &[SshTarget]) -> Result<()> {
+    for group in groups {
+        group.validate_canary()?;
+        group.validate_canary_membership(targets)?;
+    }
+    Ok(())
+}
+
+/// Whether `target` falls under a read-only policy: it is a member of at
+/// least one [`HostGroupPolicy::ReadOnly`] or [`HostGroupPolicy::Canary`]
+/// group (#419, #701).
+///
+/// A canary group counts as read-only here until the staged write gate
+/// exists: the policy by itself must not lift the transport block its
+/// members had as a read-only group. The most restrictive policy wins.
 pub fn is_read_only_target(groups: &[HostGroup], target: &SshTarget) -> bool {
-    groups
-        .iter()
-        .any(|g| g.policy == HostGroupPolicy::ReadOnly && target_matches_group(g, target))
+    groups.iter().any(|g| {
+        matches!(g.policy, HostGroupPolicy::ReadOnly | HostGroupPolicy::Canary)
+            && target_matches_group(g, target)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1616,7 +1635,6 @@ impl Config {
         cfg.timeouts.validate()?;
         for group in &cfg.host_groups {
             group.validate()?;
-            group.validate_canary_membership(&cfg.ssh_targets)?;
         }
         for cluster in &cfg.kube_clusters {
             cluster.validate()?;
@@ -2976,9 +2994,14 @@ stage_confirm = true
             [CanaryRequirement::ExitZero, CanaryRequirement::SnapshotMatches]
         );
         assert!(g.canary.stage_confirm());
+        validate_canary_hosts(&cfg.host_groups, &cfg.ssh_targets).unwrap();
         assert!(
-            !is_read_only_target(&cfg.host_groups, &cfg.ssh_targets[0]),
-            "a canary group is not a read-only group"
+            is_read_only_target(&cfg.host_groups, &cfg.ssh_targets[0]),
+            "a canary member keeps the read-only transport until the canary gate lands"
+        );
+        assert!(
+            !is_read_only_target(&cfg.host_groups, &cfg.ssh_targets[2]),
+            "a non-member is unaffected"
         );
 
         let serialized = toml::to_string(&cfg).unwrap();
@@ -3004,16 +3027,55 @@ stage_confirm = true
             .to_string()
     }
 
+    fn canary_membership_error(host: &str) -> String {
+        let cfg = load_config_text(&format!(
+            "{CANARY_TARGETS}\n[[host_groups]]\nname = \"prod\"\nmatch = [\"prod\"]\npolicy = \"canary\"\ncanary_host = \"{host}\"\n"
+        ))
+        .expect("membership is not checked at load: the session's targets may differ");
+        validate_canary_hosts(&cfg.host_groups, &cfg.ssh_targets)
+            .unwrap_err()
+            .to_string()
+    }
+
     #[test]
     fn host_group_canary_host_outside_composition_is_rejected() {
-        let err = canary_load_error(
-            "name = \"prod\"\nmatch = [\"prod\"]\npolicy = \"canary\"\ncanary_host = \"dev-1\"\n",
-        );
+        let err = canary_membership_error("dev-1");
         assert!(err.contains("canary_host \"dev-1\" is not a member"), "{err}");
-        let err = canary_load_error(
-            "name = \"prod\"\nmatch = [\"prod\"]\npolicy = \"canary\"\ncanary_host = \"ghost\"\n",
-        );
+        let err = canary_membership_error("ghost");
         assert!(err.contains("canary_host \"ghost\" is not an [[ssh_targets]] entry"), "{err}");
+    }
+
+    #[test]
+    fn host_group_canary_membership_uses_the_given_targets() {
+        // A GUI launch brings its own targets: config.toml may list none,
+        // and the check runs against the launch's list (#701 review).
+        let cfg = load_config_text(
+            "[[host_groups]]\nname = \"prod\"\nmatch = [\"prod\"]\npolicy = \"canary\"\ncanary_host = \"web-1\"\n",
+        )
+        .expect("a canary group loads without [[ssh_targets]] in the file");
+        let launch = [target_with_tags("web-1", &["prod"])];
+        validate_canary_hosts(&cfg.host_groups, &launch).unwrap();
+        assert!(validate_canary_hosts(&cfg.host_groups, &[]).is_err());
+    }
+
+    #[test]
+    fn validate_canary_hosts_rechecks_structure() {
+        // Launch groups skip Config::load; the session check catches a
+        // loosened definition all the same.
+        let group = HostGroup {
+            name: "prod".into(),
+            match_tags: vec!["prod".into()],
+            policy: HostGroupPolicy::Canary,
+            canary: CanarySettings {
+                canary_host: Some("web-1".into()),
+                stage_confirm: Some(false),
+                ..CanarySettings::default()
+            },
+            ..HostGroup::default()
+        };
+        let targets = [target_with_tags("web-1", &["prod"])];
+        let err = validate_canary_hosts(&[group], &targets).unwrap_err().to_string();
+        assert!(err.contains("stage_confirm = false"), "{err}");
     }
 
     #[test]
