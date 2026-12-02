@@ -40,7 +40,8 @@ pub struct SnapshotSpec {
     /// The snapshot command; must pass the read-only allowlist.
     pub command: String,
     /// The expected output after the command; `None` = only "the snapshot
-    /// was taken" is checked, the diff is shown to the user.
+    /// was taken" is checked, the diff is shown to the user. Required when
+    /// the group requires `snapshot-matches`.
     pub expected_after: Option<String>,
 }
 
@@ -93,8 +94,9 @@ impl FleetWritePlan {
         if !group.canary.stage_confirm() {
             return Err(plan_error("every stage must be confirmed separately".into()));
         }
-        let command = command.trim();
-        if command.is_empty() {
+        // Stored as given: trimming could drop an escaped trailing space
+        // (`…name\ `) and change what the shell runs.
+        if command.trim().is_empty() {
             return Err(plan_error("the command is empty".into()));
         }
         if check_read_only(command).is_ok() {
@@ -120,11 +122,22 @@ impl FleetWritePlan {
                 )));
             }
         }
-        if requirements.contains(&CanaryRequirement::SnapshotMatches) && snapshot.is_none() {
-            return Err(plan_error(
-                "the group requires snapshot-matches, but the plan has no snapshot command"
-                    .into(),
-            ));
+        if requirements.contains(&CanaryRequirement::SnapshotMatches) {
+            match &snapshot {
+                None => {
+                    return Err(plan_error(
+                        "the group requires snapshot-matches, but the plan has no snapshot command"
+                            .into(),
+                    ))
+                }
+                Some(spec) if spec.expected_after.is_none() => {
+                    return Err(plan_error(
+                        "the group requires snapshot-matches, but the snapshot has no expected result"
+                            .into(),
+                    ))
+                }
+                Some(_) => {}
+            }
         }
         let rest = members
             .iter()
@@ -260,6 +273,24 @@ mod tests {
             .to_string();
         assert!(err.contains("snapshot command must be read-only"), "{err}");
 
+        let no_expectation = SnapshotSpec {
+            command: "systemctl is-active nginx".into(),
+            expected_after: None,
+        };
+        let err =
+            FleetWritePlan::new("systemctl restart nginx", &g, &members(), Some(no_expectation.clone()))
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("no expected result"), "{err}");
+        // Without snapshot-matches, a snapshot without expectation is fine.
+        assert!(FleetWritePlan::new(
+            "systemctl restart nginx",
+            &group(None),
+            &members(),
+            Some(no_expectation)
+        )
+        .is_ok());
+
         let snap = SnapshotSpec {
             command: "systemctl is-active nginx".into(),
             expected_after: Some("active".into()),
@@ -297,6 +328,13 @@ mod tests {
         for cmd in ["uname -r", "   "] {
             assert!(FleetWritePlan::new(cmd, &group(None), &members(), None).is_err(), "{cmd}");
         }
+    }
+
+    #[test]
+    fn the_command_is_stored_as_given() {
+        let cmd = "echo x > /tmp/filar-name\\ ";
+        let plan = FleetWritePlan::new(cmd, &group(None), &members(), None).unwrap();
+        assert_eq!(plan.command(), cmd, "an escaped trailing space must survive");
     }
 
     #[test]
