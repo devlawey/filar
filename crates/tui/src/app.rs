@@ -7838,9 +7838,7 @@ fn fleet_intro(
     op: &filar_core::FleetOperation,
     creds: &filar_agent::fleet_creds::FleetCredentials,
 ) -> Vec<String> {
-    let policy = match op.policy() {
-        filar_core::HostGroupPolicy::ReadOnly => "read-only",
-    };
+    let policy = fleet_policy_label(op.policy());
     let mut lines = vec![format!(
         "Fleet: {} — {} host(s), {policy}, up to {} at a time, {}s per host.",
         op.group_name(),
@@ -7898,12 +7896,20 @@ fn fleet_intro(
     lines
 }
 
+/// The policy as the fleet intro states it. A canary group (#701) is named
+/// as such, but the fleet still runs behind the read-only transport until
+/// the canary gate lands — the line says so rather than promising writes.
+fn fleet_policy_label(policy: filar_core::HostGroupPolicy) -> &'static str {
+    match policy {
+        filar_core::HostGroupPolicy::ReadOnly => "read-only",
+        filar_core::HostGroupPolicy::Canary => "canary (writes not enabled yet, read-only)",
+    }
+}
+
 /// Opening feed lines of a discovered or restored Kubernetes fleet.
 fn kube_fleet_intro(op: &filar_core::FleetOperation) -> Vec<String> {
     let kind = fleet_radius_kind(op);
-    let policy = match op.policy() {
-        filar_core::HostGroupPolicy::ReadOnly => "read-only",
-    };
+    let policy = fleet_policy_label(op.policy());
     let mut lines = vec![format!(
         "Fleet: {} — {} {}, {policy}, up to {} at a time, {}s per member.",
         op.group_name(),
@@ -8887,6 +8893,16 @@ fn encode_legacy_mouse(m: &crossterm::event::MouseEvent, x: usize, y: usize) -> 
 mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn fleet_policy_label_does_not_promise_canary_writes() {
+        // #701: the canary policy exists in the config, but the fleet still
+        // runs behind the read-only transport — the intro must say so.
+        assert_eq!(fleet_policy_label(filar_core::HostGroupPolicy::ReadOnly), "read-only");
+        let canary = fleet_policy_label(filar_core::HostGroupPolicy::Canary);
+        assert!(canary.starts_with("canary"), "{canary}");
+        assert!(canary.contains("read-only"), "{canary}");
+    }
 
     #[test]
     fn app_new_initializes_correctly() {

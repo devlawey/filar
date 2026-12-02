@@ -2893,6 +2893,9 @@ struct HostGroupDraft {
     kube_selector: String,
     /// LLM profile name; empty = the session profile.
     llm_profile: String,
+    /// Canary fields of a `policy = "canary"` group (#701), carried through
+    /// unchanged: the tab does not edit them yet, but must not drop them.
+    canary: filar_core::CanarySettings,
 }
 
 impl HostGroupDraft {
@@ -2914,6 +2917,7 @@ impl HostGroupDraft {
                 .and_then(|k| k.selector.clone())
                 .unwrap_or_default(),
             llm_profile: group.llm_profile.clone().unwrap_or_default(),
+            canary: group.canary.clone(),
         }
     }
 
@@ -2984,7 +2988,12 @@ impl HostGroupDraft {
                 .unwrap_or(defaults.per_host_timeout_secs);
         let llm_profile = clean_tag(&self.llm_profile);
         let kube = self.kube_group()?;
-        Ok(filar_core::HostGroup {
+        let canary = if self.policy == filar_core::HostGroupPolicy::Canary {
+            self.canary.clone()
+        } else {
+            filar_core::CanarySettings::default()
+        };
+        let group = filar_core::HostGroup {
             name,
             match_tags: parse_tags(&self.match_tags),
             policy: self.policy,
@@ -2996,7 +3005,18 @@ impl HostGroupDraft {
             } else {
                 Some(llm_profile)
             },
-        })
+            canary,
+        };
+        // The canary rules live in core (#701): the same message as a
+        // hand-edited config, without the generic prefix.
+        if group.policy == filar_core::HostGroupPolicy::Canary {
+            group.validate().map_err(|e| {
+                e.to_string()
+                    .trim_start_matches("config error: ")
+                    .to_string()
+            })?;
+        }
+        Ok(group)
     }
 }
 
@@ -5043,18 +5063,23 @@ impl LauncherApp {
                 ui.horizontal(|ui| {
                     ui.label("Policy:");
                     egui::ComboBox::from_id_salt(format!("group_policy_{i}"))
-                        .selected_text(match draft.policy {
-                            filar_core::HostGroupPolicy::ReadOnly => "read-only",
-                        })
+                        .selected_text(draft.policy.as_str())
                         .show_ui(ui, |ui| {
-                            // The only choice today — the fleet dialogue is
-                            // read-only by definition (#418). The combo keeps
-                            // the binding visible and extendable.
                             ui.selectable_value(
                                 &mut draft.policy,
                                 filar_core::HostGroupPolicy::ReadOnly,
                                 "read-only",
                             );
+                            // Canary (#701) is configured in config.toml —
+                            // the tab cannot set canary_host yet, so it is
+                            // offered only for a group that already has one.
+                            if !draft.canary.is_empty() {
+                                ui.selectable_value(
+                                    &mut draft.policy,
+                                    filar_core::HostGroupPolicy::Canary,
+                                    "canary",
+                                );
+                            }
                         });
                     ui.label("Max parallel:");
                     ui.add(
@@ -5467,6 +5492,9 @@ impl LauncherApp {
                     ));
                 }
             }
+            group
+                .validate_canary_membership(&self.launch_ssh_targets())
+                .map_err(|e| e.to_string().trim_start_matches("config error: ").to_string())?;
             if !seen.insert(group.name.clone()) {
                 return Err(format!(
                     "Duplicate group name \"{}\". Names must be unique.",
@@ -5719,6 +5747,7 @@ impl LauncherApp {
             kube_namespace: String::new(),
             kube_selector: String::new(),
             llm_profile: String::new(),
+            canary: filar_core::CanarySettings::default(),
         });
         self.active_tab = 1;
     }
@@ -8914,6 +8943,7 @@ host_key_policy = \"strict\"
             kube_namespace: String::new(),
             kube_selector: String::new(),
             llm_profile: String::new(),
+            canary: filar_core::CanarySettings::default(),
         }
     }
 
@@ -8927,6 +8957,7 @@ host_key_policy = \"strict\"
             per_host_timeout_secs: 45,
             kube: None,
             llm_profile: Some("glm".into()),
+            canary: filar_core::CanarySettings::default(),
         };
         let draft = HostGroupDraft::from_group(&group);
         assert_eq!(draft.match_tags, "work, prod");
@@ -8947,8 +8978,41 @@ host_key_policy = \"strict\"
                 selector: Some("app=web".into()),
             }),
             llm_profile: None,
+            canary: filar_core::CanarySettings::default(),
         };
         assert_eq!(HostGroupDraft::from_group(&group).to_group().unwrap(), group);
+    }
+
+    #[test]
+    fn group_draft_keeps_canary_settings() {
+        // The tab does not edit canary fields yet (#701), but a save must
+        // not drop them — a canary group without canary_host fails to load.
+        let group = filar_core::HostGroup {
+            name: "prod".into(),
+            match_tags: vec!["prod".into()],
+            policy: filar_core::HostGroupPolicy::Canary,
+            canary: filar_core::CanarySettings {
+                canary_host: Some("web-1".into()),
+                canary_requires: Some(vec![filar_core::CanaryRequirement::ExitZero]),
+                stage_confirm: Some(true),
+            },
+            ..filar_core::HostGroup::default()
+        };
+        let draft = HostGroupDraft::from_group(&group);
+        assert_eq!(draft.to_group().unwrap(), group);
+
+        // Switching such a group to read-only drops the canary fields
+        // instead of writing a config core would reject.
+        let mut read_only = draft.clone();
+        read_only.policy = filar_core::HostGroupPolicy::ReadOnly;
+        assert!(read_only.to_group().unwrap().canary.is_empty());
+
+        // An invalid canary definition is refused with core's message.
+        let mut broken = draft;
+        broken.canary.stage_confirm = Some(false);
+        let err = broken.to_group().unwrap_err();
+        assert!(err.contains("stage_confirm = false is not allowed"), "{err}");
+        assert!(!err.starts_with("config error"), "{err}");
     }
 
     // ── Kubernetes groups in the launcher (#615) ───────────────

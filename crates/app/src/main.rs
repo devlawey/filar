@@ -1036,6 +1036,11 @@ async fn run() -> anyhow::Result<()> {
         )
     };
     let host_groups = session_host_groups(launch_host_groups, &config.host_groups);
+    // Canary groups (#701) are checked against the targets this session
+    // really uses — the launcher's list, not necessarily config.toml's —
+    // before anything connects.
+    filar_core::validate_canary_hosts(&host_groups, &launch_ssh_targets)
+        .map_err(|e| anyhow::anyhow!(e))?;
     let kube_clusters = session_kube_clusters(launch_kube_clusters, &config.kube_clusters);
 
     // Validate API key unless the profile is explicitly keyless (empty key_env).

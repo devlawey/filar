@@ -34,7 +34,9 @@ pub use compaction::{
 };
 pub use config::{
     is_read_only_target, select_hosts_for_group, tag_policy_floor, target_matches_group,
-    AuditConfig, CommandConfirmMode, Config, HostGroup, HostGroupPolicy, HostKeyPolicy,
+    validate_canary_hosts,
+    AuditConfig, CanaryRequirement, CanarySettings, CommandConfirmMode, Config, HostGroup,
+    HostGroupPolicy, HostKeyPolicy,
     KeePassXcProviderConfig, KubeCluster, KubeGroup, LlmConfig, LlmProfile, ProviderItemsConfig,
     RiskScorerConfig, RiskScorerKind, SecretProviderConfig, SecretProviderKind, SshAuth, SshTarget,
     TagPolicy, TimeoutConfig, DEFAULT_AUDIT_MAX_FILE_MB, DEFAULT_AUDIT_RETENTION_DAYS,

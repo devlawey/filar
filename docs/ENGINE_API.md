@@ -1015,6 +1015,14 @@ let _agent = builder.log_sources(sources);
   and any proxy in front of it (VictoriaLogs documents that it does). Kinds without an adapter in the
   build are reported by `build_log_sources` and not offered.
 
+## Upgrading to the next engine tag (unreleased)
+
+| Change | Breaks | What to do |
+|--------|--------|------------|
+| `HostGroupPolicy::Canary` and `HostGroupPolicy::as_str()`; new `filar_core::{CanarySettings, CanaryRequirement}`; `HostGroup` gained `canary: CanarySettings` (flattened: `canary_host`, `canary_requires`, `stage_confirm`); `HostGroup::validate_canary_membership(&[SshTarget])`, `filar_core::validate_canary_hosts(&[HostGroup], &[SshTarget])`; `is_read_only_target` is also true for canary members (#701) | Exhaustive matches on `HostGroupPolicy` need a `Canary` arm; `HostGroup` literals without `..HostGroup::default()` need `canary`; a target that is only in a canary group is now wrapped in `ReadOnlyExecutor` by callers of `is_read_only_target` | Add `canary: CanarySettings::default()`. The policy by itself permits nothing: canary members stay read-only in tabs and in the fleet until the canary gate lands. `Config::load` rejects an empty `canary_host`, a kube canary group, `stage_confirm = false` and a `canary_requires` list without `exit-zero`; membership is not checked there, because the session's targets may come from elsewhere — call `validate_canary_hosts(groups, session_targets)` before connecting |
+
+`CommandExecutor` and `LlmClient` are unchanged.
+
 ## Upgrading to `engine-v3.2.1`
 
 | Change | Breaks | What to do |
