@@ -19,6 +19,7 @@ use filar_core::fleet_op::{FleetOperation, OperationId};
 
 use crate::fleet_fold::{ComparedValue, FoldedTable};
 use crate::fleet_result::{HostState, OperationSummary};
+use crate::fleet_canary::CanaryReport;
 use crate::fleet_run::{FleetRunReport, HostRun};
 
 /// How many hosts of a fleet are answering (#439) — for the status bar.
@@ -102,9 +103,26 @@ pub struct FleetView {
     pub groups: Vec<ViewGroup>,
     /// Hosts without a value, in composition order.
     pub dropped: Vec<ViewDropped>,
+    /// The canary stage of a fleet write (#703): its output, snapshots,
+    /// diff and verdict. `None` for a read.
+    pub canary: Option<CanaryReport>,
 }
 
 impl FleetView {
+    /// The view of a canary stage on its own (#703): the canary host's
+    /// report, no groups. `operation` is a fresh id for this stage.
+    pub fn canary_only(operation: OperationId, source: OperationId, report: CanaryReport) -> Self {
+        Self {
+            operation,
+            source,
+            command: report.command.clone(),
+            headline: report.headline(),
+            groups: Vec::new(),
+            dropped: Vec::new(),
+            canary: Some(report),
+        }
+    }
+
     /// Build the view of `op` from the fan-out `report`, the `table` folded
     /// from it and its `summary`. `source` is the composition `op` was
     /// reopened from — the identity the tab and its proposals know.
@@ -200,6 +218,7 @@ impl FleetView {
             headline: summary.headline(),
             groups,
             dropped,
+            canary: None,
         }
     }
 }

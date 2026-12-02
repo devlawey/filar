@@ -586,6 +586,7 @@ mod tests {
         let operation = filar_core::FleetOperation::from_targets(&group, &[]);
         app.active_session_mut().fleet = Some(operation.clone());
         app.active_session_mut().fleet_view = Some(FleetView {
+            canary: None,
             operation: operation.id(),
             source: operation.id(),
             command: "k8s_get pod -l app=web".into(),

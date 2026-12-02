@@ -59,6 +59,15 @@
 //! answered, and the hosts without a value (#438). It goes to the observer
 //! set with [`FleetExecutor::with_observer`], i.e. to the UI only. That
 //! path carries host output; nothing on it reaches the tool result.
+//!
+//! # Canary writes (#703)
+//!
+//! [`run`](CommandExecutor::run) stays read-only. A staged write of a
+//! canary group goes through [`FleetExecutor::run_canary`] and
+//! [`FleetExecutor::run_rest`] (or [`FleetExecutor::run_write_plan`]),
+//! which need a separate, unwrapped connector set with
+//! [`FleetExecutor::with_write_connector`] — refused for any group that is
+//! not a canary group. Each stage runs only after its own confirmation.
 
 use std::sync::Arc;
 
@@ -82,6 +91,9 @@ use crate::fleet_result::{NotAsked, OperationResult};
 use crate::fleet_run::{run_on_fleet_observed, HostRun, HostTask};
 use crate::fleet_view::{FleetStatus, FleetView};
 use crate::preprocess::PreprocessorRegistry;
+
+mod canary;
+pub use canary::WriteRun;
 
 /// Opens a connection to one fleet host.
 ///
@@ -114,6 +126,9 @@ pub struct FleetExecutor {
     observer: Option<FleetObserver>,
     /// Receives the answering count as an operation progresses (#439).
     status: Option<FleetStatusObserver>,
+    /// Connects a host for a canary write (#703): no read-only wrapper.
+    /// Set only for a canary group; `None` = no write is possible.
+    write_connect: Option<HostConnector>,
 }
 
 /// Receives the [`FleetStatus`] of an operation: at its start, after every
@@ -168,7 +183,25 @@ impl FleetExecutor {
             runs: std::sync::atomic::AtomicU64::new(0),
             observer: None,
             status: None,
+            write_connect: None,
         })
+    }
+
+    /// Allow staged writes through `connect` (#703), which returns host
+    /// executors **without** the read-only wrapper.
+    ///
+    /// Refused unless the fleet's group has `policy = "canary"`: a
+    /// read-only group never gets a writing connection.
+    pub fn with_write_connector(mut self, connect: HostConnector) -> Result<Self> {
+        if self.fleet.policy() != filar_core::HostGroupPolicy::Canary {
+            return Err(CoreError::Other(format!(
+                "group \"{}\" is {}: a fleet write needs policy = \"canary\"",
+                self.fleet.group_name(),
+                self.fleet.policy().as_str()
+            )));
+        }
+        self.write_connect = Some(connect);
+        Ok(self)
     }
 
     /// Report how many hosts are answering, as each operation progresses

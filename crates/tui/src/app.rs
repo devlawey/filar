@@ -7766,6 +7766,7 @@ pub(crate) fn test_fleet_view() -> filar_agent::fleet_view::FleetView {
         &[] as &[filar_core::SshTarget],
     );
     FleetView {
+        canary: None,
         operation: op.id(),
         source: op.id(),
         command: "cat /etc/os-release".into(),
@@ -17378,6 +17379,7 @@ mod tests {
             &[] as &[filar_core::SshTarget],
         );
         let view = FleetView {
+            canary: None,
             operation: op.id(),
             source: op.id(),
             command: "uname -r".into(),
