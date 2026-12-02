@@ -34,6 +34,7 @@ pub mod arbiter;
 pub mod background;
 pub mod compaction;
 pub mod events;
+pub mod fleet_canary;
 pub mod fleet_creds;
 pub mod fleet_exec;
 pub mod fleet_file_fold;

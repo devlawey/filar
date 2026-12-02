@@ -1787,6 +1787,7 @@ mod tests {
             mode_switch: false,
         });
         let view = FleetView {
+            canary: None,
             operation: op.id(),
             source: op.id(),
             command: "uname -r".into(),
@@ -2156,6 +2157,7 @@ mod tests {
             mode_switch: false,
         });
         let view = FleetView {
+            canary: None,
             operation: op.id(),
             source: op.id(),
             command: "uname -r".into(),
@@ -2329,6 +2331,7 @@ mod tests {
         let run = op.reopen();
         assert_ne!(run.id(), op.id());
         let view = FleetView {
+            canary: None,
             operation: run.id(),
             source: op.id(),
             command: "uname -r".into(),
