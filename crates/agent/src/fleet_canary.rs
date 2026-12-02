@@ -97,6 +97,9 @@ pub struct CanaryReport {
     /// Line diff of `before` → `after`; `None` without both snapshots,
     /// empty when they are identical.
     pub diff: Option<String>,
+    /// Whether the full (not bounded) snapshot after the command equals
+    /// `expected_after`; `None` when there is nothing to compare.
+    pub snapshot_matched: Option<bool>,
     /// Whether the run goes on.
     pub verdict: CanaryVerdict,
 }
@@ -114,6 +117,7 @@ impl CanaryReport {
             after: None,
             expected_after: plan.snapshot().and_then(|s| s.expected_after.clone()),
             diff: None,
+            snapshot_matched: None,
             verdict: CanaryVerdict::Passed,
         }
     }
@@ -130,24 +134,26 @@ impl CanaryReport {
     }
 
     /// Judge a finished canary against the plan: the exit code first, then
-    /// the snapshot when the group requires `snapshot-matches`.
-    pub(crate) fn judge(mut self, plan: &FleetWritePlan) -> Self {
+    /// the snapshot when the group requires `snapshot-matches`. `full_after`
+    /// is the snapshot as the host printed it — compared in full, since
+    /// [`after`](Self::after) is bounded for display only.
+    pub(crate) fn judge(mut self, plan: &FleetWritePlan, full_after: Option<&str>) -> Self {
         self.diff = match (&self.before, &self.after) {
             (Some(before), Some(after)) => Some(snapshot_diff(before, after)),
+            _ => None,
+        };
+        self.snapshot_matched = match (full_after, &self.expected_after) {
+            (Some(after), Some(expected)) => Some(after.trim() == expected.trim()),
             _ => None,
         };
         if self.exit_code != Some(0) {
             let code = self.exit_code;
             return self.stopped(CanaryStop::NonZeroExit(code));
         }
-        if plan.requirements().contains(&CanaryRequirement::SnapshotMatches) {
-            let matches = match (&self.after, &self.expected_after) {
-                (Some(after), Some(expected)) => after.trim() == expected.trim(),
-                _ => false,
-            };
-            if !matches {
-                return self.stopped(CanaryStop::SnapshotMismatch);
-            }
+        if plan.requirements().contains(&CanaryRequirement::SnapshotMatches)
+            && self.snapshot_matched != Some(true)
+        {
+            return self.stopped(CanaryStop::SnapshotMismatch);
         }
         self.verdict = CanaryVerdict::Passed;
         self
@@ -159,12 +165,10 @@ impl CanaryReport {
         let exit = self
             .exit_code
             .map_or_else(|| "no exit code".to_string(), |c| format!("exit {c}"));
-        let snapshot = match (&self.after, &self.expected_after) {
-            (Some(after), Some(expected)) if after.trim() == expected.trim() => {
-                ", snapshot as expected"
-            }
-            (Some(_), Some(_)) => ", snapshot differs from the expected one",
-            _ => "",
+        let snapshot = match self.snapshot_matched {
+            Some(true) => ", snapshot as expected",
+            Some(false) => ", snapshot differs from the expected one",
+            None => "",
         };
         match &self.verdict {
             CanaryVerdict::Passed => {
@@ -266,6 +270,7 @@ mod tests {
             after: Some("failed".into()),
             expected_after: Some("active".into()),
             diff: Some("- inactive\n+ failed".into()),
+            snapshot_matched: Some(false),
             verdict: CanaryVerdict::Stopped(CanaryStop::NonZeroExit(Some(3))),
         };
         let line = report.headline();

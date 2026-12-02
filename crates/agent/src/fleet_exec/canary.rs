@@ -188,10 +188,12 @@ impl FleetExecutor {
             Step::Failed(e) => return report.stopped(CanaryStop::Failed(e.to_string())),
         }
 
+        let mut full_after = None;
         if let Some(spec) = plan.snapshot() {
             let after_failed = match step(&exec, &spec.command, deadline, cancel).await {
                 Step::Done(r) if r.exit_code == Some(0) => {
                     report.after = Some(bounded(&r.stdout));
+                    full_after = Some(r.stdout);
                     None
                 }
                 Step::Done(r) => Some(CanaryStop::SnapshotFailed(format!(
@@ -206,11 +208,11 @@ impl FleetExecutor {
             };
             if let Some(stop) = after_failed {
                 // A failed command outranks a failed snapshot after it.
-                let judged = report.judge(plan);
+                let judged = report.judge(plan, None);
                 return if judged.exit_code == Some(0) { judged.stopped(stop) } else { judged };
             }
         }
-        report.judge(plan)
+        report.judge(plan, full_after.as_deref())
     }
 
     /// Stage 2: fan `plan`'s command out to the remaining hosts.
@@ -578,6 +580,24 @@ mod tests {
         let exec = executor(&op, connector(Arc::clone(&log), 0, None, "active"));
         let report = exec.run_canary(&plan(&op, &g, Some("active"))).await.unwrap();
         assert!(report.passed(), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_longer_than_the_display_bound_is_compared_in_full() {
+        // #771 review: the report keeps a bounded copy, the comparison
+        // must use what the host printed.
+        let long: &'static str =
+            Box::leak("y".repeat(crate::fleet_canary::MAX_CANARY_TEXT + 50).into_boxed_str());
+        let g = group(
+            HostGroupPolicy::Canary,
+            Some(vec![CanaryRequirement::ExitZero, CanaryRequirement::SnapshotMatches]),
+        );
+        let op = fleet(&g);
+        let exec = executor(&op, connector(Arc::default(), 0, None, long));
+        let report = exec.run_canary(&plan(&op, &g, Some(long))).await.unwrap();
+        assert!(report.passed(), "{:?}", report.verdict);
+        assert_eq!(report.snapshot_matched, Some(true));
+        assert!(report.after.as_ref().unwrap().len() < long.len(), "the display copy is bounded");
     }
 
     #[tokio::test]
