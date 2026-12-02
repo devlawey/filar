@@ -207,22 +207,29 @@ impl CanaryReport {
     }
 }
 
-/// A minimal line diff of two snapshots: `- ` for lines only in `before`,
-/// `+ ` for lines only in `after`, in their own order. Empty when equal.
+/// A minimal line diff of two snapshots, counting repeated lines: `- ` for
+/// each occurrence `before` has beyond `after`, `+ ` for each occurrence
+/// `after` has beyond `before`, in their own order. Empty when the two hold
+/// the same lines the same number of times.
 pub fn snapshot_diff(before: &str, after: &str) -> String {
-    let old: Vec<&str> = before.lines().collect();
-    let new: Vec<&str> = after.lines().collect();
+    use std::collections::HashMap;
+
+    fn surplus(from: &str, against: &str, mark: &str, out: &mut Vec<String>) {
+        let mut available: HashMap<&str, usize> = HashMap::new();
+        for line in against.lines() {
+            *available.entry(line).or_default() += 1;
+        }
+        for line in from.lines() {
+            match available.get_mut(line) {
+                Some(n) if *n > 0 => *n -= 1,
+                _ => out.push(format!("{mark} {line}")),
+            }
+        }
+    }
+
     let mut out = Vec::new();
-    for line in &old {
-        if !new.contains(line) {
-            out.push(format!("- {line}"));
-        }
-    }
-    for line in &new {
-        if !old.contains(line) {
-            out.push(format!("+ {line}"));
-        }
-    }
+    surplus(before, after, "-", &mut out);
+    surplus(after, before, "+", &mut out);
     out.join("\n")
 }
 
@@ -242,6 +249,9 @@ mod tests {
     fn diff_lists_removed_then_added_lines() {
         assert_eq!(snapshot_diff("a\nb\n", "a\nb\n"), "");
         assert_eq!(snapshot_diff("a\nold\n", "a\nnew\n"), "- old\n+ new");
+        // Repeated lines count (#771 review).
+        assert_eq!(snapshot_diff("a\na\n", "a\n"), "- a");
+        assert_eq!(snapshot_diff("a\n", "a\na\nb\n"), "+ a\n+ b");
     }
 
     #[test]
