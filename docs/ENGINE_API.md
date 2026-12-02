@@ -801,6 +801,8 @@ existing traits rather than by widening them:
 | `fleet_result::{OperationResult, HostState}` | `filar-agent` | Every host's state — answered, silent, not asked, cancelled (#428) |
 | `fleet_fold::fold`, `fleet_file_fold::fold_file` | `filar-agent` | The only text about an operation the model gets: groups of agreeing hosts by typed rows or digests (#430); for a file check, verdicts against the reference (#440) |
 | `fleet_creds::FleetCredentials` | `filar-agent` | One host's own credentials each; a host without them drops out (#436) |
+| `fleet_gate::{fleet_gate_for, FleetGateContext, fleet_confirm_mode}` | `filar-agent` | The gate with the group's policy and the fleet's effective mode: a write asks per host only in a canary group under `always`/`explain`, and is refused otherwise (#702) |
+| `fleet_write::{FleetWritePlan, FleetStage, FleetStageKind, SnapshotSpec, StopCondition}` | `filar-agent` | The staged canary write: canary host first, then the rest, each stage confirmed on its own; success conditions and stop conditions (#702) |
 | `fleet_view::FleetView` | `filar-agent` | The person-facing aggregate with sample answers — for a UI, never the model (#438) |
 | `FleetIdentifiers`, `generate_fleet_runbook` | `filar-agent` | A fleet session's runbook: a procedure for the group, with host names, addresses and accounts scrubbed in code (#443) ; starts with `FLEET_RUNBOOK_MARKER` (#667) |
 
@@ -1020,6 +1022,7 @@ let _agent = builder.log_sources(sources);
 | Change | Breaks | What to do |
 |--------|--------|------------|
 | `HostGroupPolicy::Canary` and `HostGroupPolicy::as_str()`; new `filar_core::{CanarySettings, CanaryRequirement}`; `HostGroup` gained `canary: CanarySettings` (flattened: `canary_host`, `canary_requires`, `stage_confirm`); `HostGroup::validate_canary_membership(&[SshTarget])`, `filar_core::validate_canary_hosts(&[HostGroup], &[SshTarget])`; `is_read_only_target` is also true for canary members (#701) | Exhaustive matches on `HostGroupPolicy` need a `Canary` arm; `HostGroup` literals without `..HostGroup::default()` need `canary`; a target that is only in a canary group is now wrapped in `ReadOnlyExecutor` by callers of `is_read_only_target` | Add `canary: CanarySettings::default()`. The policy by itself permits nothing: canary members stay read-only in tabs and in the fleet until the canary gate lands. `Config::load` rejects an empty `canary_host`, a kube canary group, `stage_confirm = false` and a `canary_requires` list without `exit-zero`; membership is not checked there, because the session's targets may come from elsewhere — call `validate_canary_hosts(groups, session_targets)` before connecting |
+| `fleet_gate::{fleet_gate_for, FleetGateContext, fleet_confirm_mode}`; `filar_agent::fleet_write::{FleetWritePlan, FleetStage, FleetStageKind, SnapshotSpec, StopCondition}` (#702) | Nothing — additive; `fleet_gate(command)` keeps the read-only behaviour (`fleet_gate_for` with `FleetGateContext::read_only()`) | To gate a canary fleet, pass the group's policy and `fleet_confirm_mode(tab_mode, tag_policies, member_tags)`; `Ask(PerHost)` means every host is approved on its own, and every stage of a `FleetWritePlan` gets its own confirmation. A read-only group still refuses every write, and members stay behind `ReadOnlyExecutor` |
 
 `CommandExecutor` and `LlmClient` are unchanged.
 
