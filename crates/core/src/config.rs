@@ -1911,6 +1911,32 @@ impl KubeCluster {
 // Loading
 // ---------------------------------------------------------------------------
 
+/// Reject a WinRM password before serde's `deny_unknown_fields` can produce a
+/// TOML error quoting its source line. This structural check does not depend on
+/// the wording of a serde or `toml` error and never includes the value.
+fn reject_winrm_password_values(value: &toml::Value) -> Result<()> {
+    let Some(targets) = value.get("winrm_targets").and_then(toml::Value::as_array) else {
+        return Ok(());
+    };
+    for target in targets {
+        let Some(table) = target.as_table() else {
+            continue;
+        };
+        if table.contains_key("password") {
+            let name = table
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or("<unnamed>");
+            return Err(CoreError::Config(format!(
+                "winrm_targets: \"{name}\": password: values are forbidden; \
+                 use password_source = \"keyring\", \"env\" or \"secret_provider\""
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Config {
     /// Load configuration from a TOML file at `path`.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
@@ -1921,20 +1947,19 @@ impl Config {
                 path.display()
             ))
         })?;
-        let mut cfg: Self = toml::from_str(&contents).map_err(|e| {
-            // TOML's full Display quotes the offending source line. For a
-            // rejected WinRM password that would return the secret value to
-            // logs or a UI, so keep only serde's field-level message. Every
-            // other parse error retains its normal line/column source snippet.
-            let message = if e.message().contains("unknown field `password`")
-                && e.message().contains("`password_source`")
-            {
-                e.message().to_string()
-            } else {
-                e.to_string()
-            };
+        // Parse generically first so a forbidden password can be rejected
+        // without TOML quoting its value. The typed pass below intentionally
+        // remains separate: ordinary type/serde errors keep line and column.
+        let value: toml::Value = toml::from_str(&contents).map_err(|e| {
             CoreError::Config(format!(
-                "failed to parse config file {}: {message}",
+                "failed to parse config file {}: {e}",
+                path.display()
+            ))
+        })?;
+        reject_winrm_password_values(&value)?;
+        let mut cfg: Self = toml::from_str(&contents).map_err(|e| {
+            CoreError::Config(format!(
+                "failed to parse config file {}: {e}",
                 path.display()
             ))
         })?;
@@ -2452,13 +2477,14 @@ confirm_mode = "explain"
     #[test]
     fn winrm_target_rejects_password_values_and_insecure_tls_fields() {
         let err = winrm_err("password = \"do-not-store\"");
-        assert!(err.contains("unknown field"), "{err}");
+        assert!(err.contains("password"), "{err}");
+        assert!(err.contains("password_source"), "{err}");
         assert!(!err.contains("do-not-store"), "{err}");
 
         let err = winrm_err("accept_invalid_certs = true");
         assert!(err.contains("unknown field"), "{err}");
 
-        // Only the sensitive unknown-password error loses its source snippet.
+        // Only the sensitive password rejection bypasses the source snippet.
         // Ordinary type errors keep TOML's line and column context.
         let err = winrm_err("port = \"not-a-port\"");
         assert!(err.contains("at line"), "{err}");
