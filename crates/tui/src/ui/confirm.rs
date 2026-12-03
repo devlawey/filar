@@ -398,32 +398,34 @@ pub(crate) fn stage_lines(radius: &[String], stage: &crate::app::StagePick) -> (
     } else {
         format!("Runs on {n} host")
     };
-    // A window of hosts that follows the cursor (#773 review): the header
-    // has a few rows only, so a long list never hides the host Space acts on.
-    let start = stage
-        .cursor
-        .saturating_sub(STAGE_LIST_WINDOW / 2)
-        .min(n.saturating_sub(STAGE_LIST_WINDOW));
-    let end = (start + STAGE_LIST_WINDOW).min(n);
-    let mut parts: Vec<String> = Vec::new();
-    if start > 0 {
-        parts.push(format!("… {start} before"));
-    }
-    for (i, host) in radius.iter().enumerate().take(end).skip(start) {
+    // The list starts at the cursor (#773 review): the header is cut at its
+    // end when rows run out, so the host Space acts on is always the part
+    // that stays drawn. What lies before and after is counted, not hidden.
+    let mark = |i: usize, host: &str| {
         let cursor = if n > 1 && i == stage.cursor { "› " } else { "" };
-        parts.push(if stage.excluded.get(i).copied().unwrap_or(false) {
+        if stage.excluded.get(i).copied().unwrap_or(false) {
             format!("{cursor}{host} (left out)")
         } else {
             format!("{cursor}{host}")
-        });
+        }
+    };
+    let start = stage.cursor.min(n.saturating_sub(1));
+    let end = (start + STAGE_LIST_WINDOW).min(n);
+    let mut parts: Vec<String> = (start..end).map(|i| mark(i, &radius[i])).collect();
+    let mut around = Vec::new();
+    if start > 0 {
+        around.push(format!("{start} above"));
     }
     if end < n {
-        parts.push(format!("{} more …", n - end));
+        around.push(format!("{} below", n - end));
+    }
+    if !around.is_empty() {
+        parts.push(format!("… {}", around.join(", ")));
     }
     (header, Some(parts.join(", ")))
 }
 
-/// Hosts a stage window lists at once around the cursor (#705).
+/// Hosts a stage window lists at once, from the cursor on (#705).
 const STAGE_LIST_WINDOW: usize = 8;
 
 /// Rows the header above the command may wrap to: the fleet radius line or
@@ -1727,10 +1729,23 @@ mod tests {
         stage.cursor = 150;
         let (_, list) = stage_lines(&hosts, &stage);
         let list = list.unwrap();
-        assert!(list.contains("› web-151"), "{list}");
-        assert!(list.starts_with("… 146 before"), "{list}");
-        assert!(list.ends_with("46 more …"), "{list}");
+        assert!(list.starts_with("› web-151"), "the cursor comes first: {list}");
+        assert!(list.ends_with("… 150 above, 42 below"), "{list}");
         assert!(!list.contains("web-001"), "{list}");
+
+        // Rendered in a small dialog, the selected host, the command and
+        // the buttons are all on screen.
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        let mut p = pending("systemctl restart nginx", false);
+        p.radius = hosts;
+        p.radius_expanded = true;
+        p.stage = Some(stage);
+        app.pending_confirm = Some(p);
+        app.mode = AppMode::Confirming;
+        let screen = render_confirm(&mut app, 60, 12);
+        assert!(screen.contains("› web-151"), "{screen}");
+        assert!(screen.contains("$ systemctl restart nginx"), "{screen}");
+        assert!(screen.contains("[ Approve (a) ]"), "{screen}");
     }
 
     #[test]

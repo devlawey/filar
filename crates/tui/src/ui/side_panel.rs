@@ -106,8 +106,11 @@ fn render_fleet_summary(f: &mut Frame, app: &App, area: Rect, glyphs: &Glyphs) {
                 rows.push((w, i == 0));
             }
         }
-        let hidden = rows.len().saturating_sub(MAX_CANARY_PANEL_ROWS);
-        rows.truncate(MAX_CANARY_PANEL_ROWS);
+        // At most a third of the panel, so the comparison keeps the rest
+        // even on a short terminal (#773 review).
+        let budget = MAX_CANARY_PANEL_ROWS.min(area.height as usize / 3).max(1);
+        let hidden = rows.len().saturating_sub(budget);
+        rows.truncate(budget);
         for (w, verdict) in rows {
             head.push(Line::from(Span::styled(
                 format!(" {w}"),
@@ -791,6 +794,12 @@ mod tests {
         assert!(text.contains("more line(s) of the canary"), "{text}");
         assert!(!text.contains("out-80"), "{text}");
         assert!(text.contains("web-1, web-2"), "the comparison is still drawn: {text}");
+
+        // A short panel (an 80×20 terminal leaves about 14 rows): the
+        // verdict and the first comparison row are still drawn.
+        let text = render(&app, 72, 14, Glyphs::detect());
+        assert!(text.contains("Canary web-9: passed"), "{text}");
+        assert!(text.contains("web-1, web-2"), "the comparison survives a short panel: {text}");
     }
 
     #[test]

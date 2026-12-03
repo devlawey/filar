@@ -4818,8 +4818,8 @@ fn spawn_agent(
             if overflow && fleet_wrote.load(std::sync::atomic::Ordering::SeqCst) {
                 let _ = tx.send(TuiEvent::Notice {
                     session_id: sid,
-                    text: "The context window overflowed after a fleet write reached hosts. Not \
-                           retrying, so the same change is not proposed again: see the \
+                    text: "The context window overflowed after a fleet write that may have reached \
+                           hosts. Not retrying, so the same change is not proposed again: see the \
                            «Изменение во флоте» lines above, compact the history and continue."
                         .to_string(),
                 });
