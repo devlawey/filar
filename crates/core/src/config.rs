@@ -92,11 +92,18 @@ pub struct Config {
     pub risk_scorer_error: Option<String>,
 
     /// Named Kubernetes clusters from `[[kube_clusters]]` (#562). A cluster
-    /// shares the target namespace with [`ssh_targets`](Self::ssh_targets):
-    /// `--target` and Ctrl+O look names up in one space. Only the kubeconfig
-    /// path and the context name live here — never its contents.
+    /// shares the target namespace with [`ssh_targets`](Self::ssh_targets) and
+    /// [`winrm_targets`](Self::winrm_targets): `--target` and Ctrl+O look names
+    /// up in one space. Only the kubeconfig path and the context name live here
+    /// — never its contents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kube_clusters: Vec<KubeCluster>,
+
+    /// Named Windows Remote Management targets from `[[winrm_targets]]` (#707).
+    /// They share the target namespace and tag-policy model with SSH and
+    /// Kubernetes. Only password *sources* live here, never password values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub winrm_targets: Vec<WinrmTarget>,
 
     /// Centralised log stores from `[[log_sources]]` (#579), queried by the
     /// agent's `query_logs` tool from any tab. Keys are referenced by name
@@ -142,6 +149,7 @@ impl Default for Config {
             risk_scorer: None,
             risk_scorer_error: None,
             kube_clusters: Vec::new(),
+            winrm_targets: Vec::new(),
             log_sources: Vec::new(),
             secret_provider: None,
             audit: AuditConfig::default(),
@@ -504,7 +512,8 @@ impl SecretProviderConfig {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ProviderItemsConfig {
     /// Maps a logical name (`FILAR_LLM_API_KEY`, `ssh_target:<name>`,
-    /// `ssh_key_passphrase:<name>`) to the provider's own reference.
+    /// `ssh_key_passphrase:<name>`, `winrm_target:<name>`) to the provider's
+    /// own reference.
     #[serde(default)]
     pub items: std::collections::HashMap<String, String>,
 }
@@ -661,6 +670,296 @@ pub enum HostKeyPolicy {
     Tofu,
     /// Accept new keys without recording, reject mismatches.
     AcceptNew,
+}
+
+// ---------------------------------------------------------------------------
+// WinRM target (#707)
+// ---------------------------------------------------------------------------
+
+/// Default HTTP port of a WinRM endpoint.
+pub const DEFAULT_WINRM_HTTP_PORT: u16 = 5985;
+/// Default HTTPS port of a WinRM endpoint.
+pub const DEFAULT_WINRM_HTTPS_PORT: u16 = 5986;
+/// Default per-operation WinRM timeout, seconds.
+pub const DEFAULT_WINRM_TIMEOUT_SECS: u64 = 60;
+
+/// Network transport for a WinRM target.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WinrmTransport {
+    /// WSMan over HTTP. NTLM still requires message sealing; this does not
+    /// authenticate the server by itself.
+    #[default]
+    Http,
+    /// WSMan over HTTPS with mandatory certificate-chain and hostname checks.
+    Https,
+}
+
+impl WinrmTransport {
+    /// Conventional port for this transport when `port` is omitted.
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Http => DEFAULT_WINRM_HTTP_PORT,
+            Self::Https => DEFAULT_WINRM_HTTPS_PORT,
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "http" => Some(Self::Http),
+            "https" => Some(Self::Https),
+            _ => None,
+        }
+    }
+}
+
+/// Authentication mechanism for a WinRM target.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WinrmAuth {
+    /// NTLMv2. Over HTTP, message sealing is mandatory but does not prove the
+    /// server's identity.
+    #[default]
+    Ntlm,
+    /// Kerberos, without silently falling back to NTLM.
+    Kerberos,
+    /// Basic authentication. Accepted only together with verified HTTPS.
+    Basic,
+}
+
+impl WinrmAuth {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ntlm" => Some(Self::Ntlm),
+            "kerberos" => Some(Self::Kerberos),
+            "basic" => Some(Self::Basic),
+            _ => None,
+        }
+    }
+}
+
+/// Where a WinRM executor obtains the password. The configuration stores only
+/// this selector; it has no field capable of holding the password itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WinrmPasswordSource {
+    /// OS credential store entry `winrm_target:<name>`.
+    #[default]
+    Keyring,
+    /// Process environment variable `WINRM_PASSWORD`.
+    Env,
+    /// The configured `[secret_provider]` chain, using logical name
+    /// `winrm_target:<name>`.
+    SecretProvider,
+}
+
+impl WinrmPasswordSource {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "keyring" => Some(Self::Keyring),
+            "env" => Some(Self::Env),
+            "secret_provider" => Some(Self::SecretProvider),
+            _ => None,
+        }
+    }
+}
+
+/// A named WinRM connection target from `[[winrm_targets]]` (#707).
+///
+/// HTTPS always verifies both the certificate chain and hostname. `ca_file`
+/// adds a private CA to the trusted roots; there is deliberately no option to
+/// accept an arbitrary certificate. No password value is deserialised, stored,
+/// serialised or exposed through `Debug` — only [`password_source`](Self::password_source)
+/// selects its external source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "WinrmTargetFields")]
+pub struct WinrmTarget {
+    /// Target name, unique across SSH, Kubernetes and WinRM targets.
+    #[serde(default)]
+    pub name: String,
+    /// Remote Windows host or IP address.
+    #[serde(default)]
+    pub host: String,
+    /// WinRM port. Omitted in TOML, this follows [`transport`](Self::transport):
+    /// 5985 for HTTP and 5986 for HTTPS.
+    pub port: u16,
+    /// HTTP or HTTPS (default HTTP).
+    #[serde(default)]
+    pub transport: WinrmTransport,
+    /// NTLM, Kerberos or Basic (default NTLM).
+    #[serde(default)]
+    pub auth: WinrmAuth,
+    /// Remote Windows account, for example `DOMAIN\\user` or `user@domain`.
+    #[serde(default)]
+    pub username: String,
+    /// External password source (default OS keyring). Never a password value.
+    #[serde(default)]
+    pub password_source: WinrmPasswordSource,
+    /// Additional private CA for verified HTTPS. Invalid with plain HTTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
+    /// Free-form tags used by [`tag_policy_floor`], exactly like SSH and
+    /// Kubernetes target tags.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Per-operation timeout in seconds (default 60).
+    #[serde(default = "default_winrm_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_winrm_timeout_secs() -> u64 {
+    DEFAULT_WINRM_TIMEOUT_SECS
+}
+
+impl Default for WinrmTarget {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            host: String::new(),
+            port: DEFAULT_WINRM_HTTP_PORT,
+            transport: WinrmTransport::Http,
+            auth: WinrmAuth::Ntlm,
+            username: String::new(),
+            password_source: WinrmPasswordSource::Keyring,
+            ca_file: None,
+            tags: Vec::new(),
+            timeout_secs: DEFAULT_WINRM_TIMEOUT_SECS,
+        }
+    }
+}
+
+/// Raw representation used to make the default port depend on `transport` and
+/// to report an unknown enum value together with its target and field.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WinrmTargetFields {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    port: Option<i64>,
+    #[serde(default)]
+    transport: Option<String>,
+    #[serde(default)]
+    auth: Option<String>,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password_source: Option<String>,
+    #[serde(default)]
+    ca_file: Option<PathBuf>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default = "default_winrm_timeout_secs")]
+    timeout_secs: u64,
+}
+
+impl TryFrom<WinrmTargetFields> for WinrmTarget {
+    type Error = String;
+
+    fn try_from(raw: WinrmTargetFields) -> std::result::Result<Self, Self::Error> {
+        let label = if raw.name.trim().is_empty() {
+            "<unnamed>"
+        } else {
+            raw.name.as_str()
+        };
+        let transport_value = raw.transport.as_deref().unwrap_or("http");
+        let transport = WinrmTransport::parse(transport_value).ok_or_else(|| {
+            format!(
+                "winrm_targets: \"{label}\": transport: unknown value \
+                 \"{transport_value}\" (expected http or https)"
+            )
+        })?;
+        let auth_value = raw.auth.as_deref().unwrap_or("ntlm");
+        let auth = WinrmAuth::parse(auth_value).ok_or_else(|| {
+            format!(
+                "winrm_targets: \"{label}\": auth: unknown value \"{auth_value}\" \
+                 (expected ntlm, kerberos or basic)"
+            )
+        })?;
+        let source_value = raw.password_source.as_deref().unwrap_or("keyring");
+        let password_source = WinrmPasswordSource::parse(source_value).ok_or_else(|| {
+            format!(
+                "winrm_targets: \"{label}\": password_source: unknown value \
+                 \"{source_value}\" (expected keyring, env or secret_provider)"
+            )
+        })?;
+        let port = raw
+            .port
+            .unwrap_or_else(|| i64::from(transport.default_port()));
+        let port = u16::try_from(port).map_err(|_| {
+            format!(
+                "winrm_targets: \"{label}\": port: must be between 1 and 65535"
+            )
+        })?;
+        Ok(Self {
+            name: raw.name,
+            host: raw.host,
+            port,
+            transport,
+            auth,
+            username: raw.username,
+            password_source,
+            ca_file: raw.ca_file,
+            tags: raw.tags,
+            timeout_secs: raw.timeout_secs,
+        })
+    }
+}
+
+impl WinrmTarget {
+    /// Reject definitions that cannot work or would weaken authentication.
+    /// Every error names the target and the offending field.
+    pub fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            return Err(CoreError::Config(
+                "winrm_targets: name must not be empty".into(),
+            ));
+        }
+        let field_error = |field: &str, message: &str| {
+            CoreError::Config(format!(
+                "winrm_targets: \"{}\": {field}: {message}",
+                self.name
+            ))
+        };
+        if self.host.trim().is_empty() {
+            return Err(field_error("host", "must not be empty"));
+        }
+        if self.host.chars().any(char::is_whitespace) {
+            return Err(field_error(
+                "host",
+                "must be a host name or IP address without whitespace",
+            ));
+        }
+        if self.port == 0 {
+            return Err(field_error("port", "must be between 1 and 65535"));
+        }
+        if self.username.trim().is_empty() {
+            return Err(field_error("username", "must not be empty"));
+        }
+        if self.auth == WinrmAuth::Basic && self.transport != WinrmTransport::Https {
+            return Err(field_error(
+                "auth",
+                "basic requires transport = \"https\" with certificate verification",
+            ));
+        }
+        if let Some(ca_file) = &self.ca_file {
+            if ca_file.as_os_str().is_empty() {
+                return Err(field_error("ca_file", "must not be empty"));
+            }
+            if self.transport != WinrmTransport::Https {
+                return Err(field_error(
+                    "ca_file",
+                    "requires transport = \"https\"; it cannot enable TLS verification on HTTP",
+                ));
+            }
+        }
+        if self.timeout_secs == 0 {
+            return Err(field_error("timeout_secs", "must be at least 1"));
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -930,12 +1229,13 @@ impl CommandConfirmMode {
 
 /// A tag-bound confirmation policy (#414), from `[[tag_policies]]`.
 ///
-/// A policy may only **tighten** `confirm_mode` for targets whose
-/// [`SshTarget::tags`] contain [`tag`](Self::tag) — never loosen it. When no
-/// policy matches the target, no floor is applied (see [`tag_policy_floor`]).
+/// A policy may only **tighten** `confirm_mode` for targets whose SSH,
+/// Kubernetes or WinRM `tags` contain [`tag`](Self::tag) — never loosen it.
+/// When no policy matches the target, no floor is applied (see
+/// [`tag_policy_floor`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TagPolicy {
-    /// Tag name, matched exactly against `SshTarget::tags`.
+    /// Tag name, matched exactly against the target's tags.
     pub tag: String,
     /// Mode this tag forces (subject to the global floor).
     pub confirm_mode: CommandConfirmMode,
@@ -1611,6 +1911,35 @@ impl KubeCluster {
 // Loading
 // ---------------------------------------------------------------------------
 
+/// Reject a WinRM password before serde's `deny_unknown_fields` can produce a
+/// TOML error quoting its source line. This structural check does not depend on
+/// the wording of a serde or `toml` error and never includes the value.
+fn reject_winrm_password_values(value: &toml::Value) -> std::result::Result<(), String> {
+    let Some(targets) = value.get("winrm_targets").and_then(toml::Value::as_array) else {
+        return Ok(());
+    };
+    for target in targets {
+        let Some(table) = target.as_table() else {
+            continue;
+        };
+        if table.contains_key("password") {
+            let name = table
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .ok_or_else(|| {
+                    "winrm_targets: name must not be empty (while rejecting password)"
+                        .to_string()
+                })?;
+            return Err(format!(
+                "winrm_targets: \"{name}\": password: values are forbidden; \
+                 use password_source = \"keyring\", \"env\" or \"secret_provider\""
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Config {
     /// Load configuration from a TOML file at `path`.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
@@ -1618,6 +1947,21 @@ impl Config {
         let contents = std::fs::read_to_string(path).map_err(|e| {
             CoreError::Config(format!(
                 "failed to read config file {}: {e}",
+                path.display()
+            ))
+        })?;
+        // Parse generically first so a forbidden password can be rejected
+        // without TOML quoting its value. The typed pass below intentionally
+        // remains separate: ordinary type/serde errors keep line and column.
+        let value: toml::Value = toml::from_str(&contents).map_err(|e| {
+            CoreError::Config(format!(
+                "failed to parse config file {}: {e}",
+                path.display()
+            ))
+        })?;
+        reject_winrm_password_values(&value).map_err(|message| {
+            CoreError::Config(format!(
+                "failed to parse config file {}: {message}",
                 path.display()
             ))
         })?;
@@ -1638,6 +1982,9 @@ impl Config {
         }
         for cluster in &cfg.kube_clusters {
             cluster.validate()?;
+        }
+        for target in &cfg.winrm_targets {
+            target.validate()?;
         }
         cfg.validate_target_names()?;
         cfg.validate_log_sources()?;
@@ -1826,10 +2173,14 @@ impl Config {
         self.kube_clusters.iter().find(|c| c.name == name)
     }
 
-    /// Enforce one target-name space (#562): `--target` and Ctrl+O resolve a
-    /// name without knowing whether it is an SSH host or a cluster, so a name
-    /// repeated anywhere — two SSH targets, two clusters, or one of each —
-    /// would make the choice ambiguous and is rejected at load time.
+    /// Look up a WinRM target by name (#707).
+    pub fn winrm_target(&self, name: &str) -> Option<&WinrmTarget> {
+        self.winrm_targets.iter().find(|t| t.name == name)
+    }
+
+    /// Enforce one target-name space (#562, #707): `--target` and Ctrl+O
+    /// resolve a name without knowing whether it is an SSH host, a cluster or
+    /// a WinRM endpoint, so a name repeated anywhere is ambiguous and rejected.
     fn validate_target_names(&self) -> Result<()> {
         let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
         let all = self
@@ -1840,12 +2191,17 @@ impl Config {
                 self.kube_clusters
                     .iter()
                     .map(|c| (c.name.as_str(), "[[kube_clusters]]")),
+            )
+            .chain(
+                self.winrm_targets
+                    .iter()
+                    .map(|t| (t.name.as_str(), "[[winrm_targets]]")),
             );
         for (name, section) in all {
             if let Some(previous) = seen.insert(name, section) {
                 return Err(CoreError::Config(format!(
                     "duplicate target name \"{name}\": used in {previous} and {section}; \
-                     names are shared between SSH targets and Kubernetes clusters"
+                     names are shared between SSH targets, Kubernetes clusters and WinRM targets"
                 )));
             }
         }
@@ -1993,6 +2349,207 @@ confirm_mode = "explain"
         assert_eq!(cfg.tag_policies[0].confirm_mode, CommandConfirmMode::Always);
         assert_eq!(cfg.tag_policies[1].tag, "db");
         assert_eq!(cfg.tag_policies[1].confirm_mode, CommandConfirmMode::Explain);
+    }
+
+    // ── WinRM targets (#707) ──────────────────────────────────
+
+    fn winrm_toml(extra: &str) -> String {
+        format!(
+            "[[winrm_targets]]\nname = \"prod-win\"\nhost = \"win.example.com\"\n\
+             username = \"DOMAIN\\\\Administrator\"\n{extra}"
+        )
+    }
+
+    fn winrm_err_raw(toml: &str) -> String {
+        let dir = std::env::temp_dir().join(format!(
+            "filar-winrm-cfg-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, toml).unwrap();
+        let err = Config::load(&path).err().map(|e| e.to_string());
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            eprintln!("failed to clean up {dir:?}: {e}");
+        }
+        err.unwrap_or_default()
+    }
+
+    fn winrm_err(extra: &str) -> String {
+        winrm_err_raw(&winrm_toml(extra))
+    }
+
+    #[test]
+    fn winrm_targets_absent_by_default() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.winrm_targets.is_empty());
+        assert!(cfg.winrm_target("prod-win").is_none());
+        let text = toml::to_string(&cfg).unwrap();
+        assert!(!text.contains("winrm_targets"), "{text}");
+    }
+
+    #[test]
+    fn winrm_target_minimal_entry_uses_transport_defaults() {
+        let cfg = load_str(&winrm_toml(""));
+        let target = cfg.winrm_target("prod-win").unwrap();
+        assert_eq!(target.host, "win.example.com");
+        assert_eq!(target.username, "DOMAIN\\Administrator");
+        assert_eq!(target.port, DEFAULT_WINRM_HTTP_PORT);
+        assert_eq!(target.transport, WinrmTransport::Http);
+        assert_eq!(target.auth, WinrmAuth::Ntlm);
+        assert_eq!(target.password_source, WinrmPasswordSource::Keyring);
+        assert_eq!(target.ca_file, None);
+        assert!(target.tags.is_empty());
+        assert_eq!(target.timeout_secs, DEFAULT_WINRM_TIMEOUT_SECS);
+        assert_eq!(
+            *target,
+            WinrmTarget {
+                name: "prod-win".into(),
+                host: "win.example.com".into(),
+                username: "DOMAIN\\Administrator".into(),
+                ..WinrmTarget::default()
+            }
+        );
+
+        let https = load_str(&winrm_toml("transport = \"https\"\n"));
+        let target = https.winrm_target("prod-win").unwrap();
+        assert_eq!(target.transport, WinrmTransport::Https);
+        assert_eq!(target.port, DEFAULT_WINRM_HTTPS_PORT);
+    }
+
+    #[test]
+    fn winrm_target_parses_all_fields_and_feeds_tag_policies() {
+        let cfg = load_str(&winrm_toml(
+            "port = 8443\ntransport = \"https\"\nauth = \"basic\"\n\
+             password_source = \"secret_provider\"\nca_file = \"/etc/filar/private-ca.pem\"\n\
+             tags = [\"prod\", \"windows\"]\ntimeout_secs = 90\n",
+        ));
+        let target = cfg.winrm_target("prod-win").unwrap();
+        assert_eq!(target.port, 8443);
+        assert_eq!(target.transport, WinrmTransport::Https);
+        assert_eq!(target.auth, WinrmAuth::Basic);
+        assert_eq!(target.password_source, WinrmPasswordSource::SecretProvider);
+        assert_eq!(
+            target.ca_file,
+            Some(PathBuf::from("/etc/filar/private-ca.pem"))
+        );
+        assert_eq!(target.tags, vec!["prod", "windows"]);
+        assert_eq!(target.timeout_secs, 90);
+        let policies = [policy("prod", CommandConfirmMode::Always)];
+        assert_eq!(
+            tag_policy_floor(CommandConfirmMode::Allowlist, &policies, &target.tags),
+            Some(CommandConfirmMode::Always)
+        );
+
+        let roundtrip: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(roundtrip.winrm_targets, cfg.winrm_targets);
+    }
+
+    #[test]
+    fn winrm_target_validation_names_target_and_field() {
+        let cases = [
+            ("port = 0\n", "port"),
+            ("port = -1\n", "port"),
+            ("port = 70000\n", "port"),
+            ("timeout_secs = 0\n", "timeout_secs"),
+            ("transport = \"ftp\"\n", "transport"),
+            ("auth = \"credssp\"\n", "auth"),
+            ("password_source = \"literal\"\n", "password_source"),
+            ("auth = \"basic\"\n", "auth"),
+            ("ca_file = \"/tmp/ca.pem\"\n", "ca_file"),
+            ("transport = \"https\"\nca_file = \"\"\n", "ca_file"),
+        ];
+        for (extra, field) in cases {
+            let err = winrm_err(extra);
+            assert!(err.contains("prod-win"), "{extra}: {err}");
+            assert!(err.contains(field), "{extra}: {err}");
+        }
+        for (entry, field) in [
+            ("host = \"\"", "host"),
+            ("host = \"bad host\"", "host"),
+            ("host = \"win.example.com\"\nusername = \"  \"", "username"),
+        ] {
+            let err = winrm_err_raw(&format!(
+                "[[winrm_targets]]\nname = \"prod-win\"\n{entry}\n"
+            ));
+            assert!(err.contains("prod-win"), "{entry}: {err}");
+            assert!(err.contains(field), "{entry}: {err}");
+        }
+        let err = winrm_err_raw(
+            "[[winrm_targets]]\nhost = \"win.example.com\"\nusername = \"administrator\"\n",
+        );
+        assert!(err.contains("name must not be empty"), "{err}");
+    }
+
+    #[test]
+    fn winrm_target_rejects_password_values_and_insecure_tls_fields() {
+        let err = winrm_err("password = \"do-not-store\"");
+        assert!(err.contains("failed to parse config file"), "{err}");
+        assert!(err.contains("config.toml"), "{err}");
+        assert!(err.contains("password"), "{err}");
+        assert!(err.contains("password_source"), "{err}");
+        assert!(!err.contains("do-not-store"), "{err}");
+
+        let err = winrm_err_raw(
+            "[[winrm_targets]]\nname = \"  \"\nhost = \"win.example.com\"\n\
+             username = \"administrator\"\npassword = \"empty-name-secret\"\n",
+        );
+        assert!(err.contains("name must not be empty"), "{err}");
+        assert!(!err.contains("empty-name-secret"), "{err}");
+
+        let err = winrm_err("accept_invalid_certs = true");
+        assert!(err.contains("unknown field"), "{err}");
+
+        // Only the sensitive password rejection bypasses the source snippet.
+        // Ordinary type errors keep TOML's line and column context.
+        let err = winrm_err("port = \"not-a-port\"");
+        assert!(err.contains("at line"), "{err}");
+        assert!(err.contains("column"), "{err}");
+    }
+
+    #[test]
+    fn winrm_target_serialization_and_debug_have_no_password_value() {
+        let cfg = load_str(&winrm_toml("password_source = \"env\"\n"));
+        let target = cfg.winrm_target("prod-win").unwrap();
+        let serialized = toml::to_string(target).unwrap();
+        let debug = format!("{target:?}");
+        assert!(
+            serialized.contains("password_source = \"env\""),
+            "{serialized}"
+        );
+        assert!(debug.contains("password_source: Env"), "{debug}");
+        assert!(!serialized.contains("password ="), "{serialized}");
+        assert!(!debug.contains("password:"), "{debug}");
+        // The marker cannot occur in either representation: WinrmTarget has no
+        // password-value field at all, only the external source selector.
+        let password_marker = "winrm-test-password-value";
+        assert!(!serialized.contains(password_marker));
+        assert!(!debug.contains(password_marker));
+    }
+
+    #[test]
+    fn winrm_names_share_the_ssh_and_kube_namespace() {
+        let base = "name = \"shared\"\nhost = \"win.example.com\"\nusername = \"admin\"\n";
+        let ssh = format!(
+            "[[ssh_targets]]\nname = \"shared\"\nhost = \"10.0.0.1\"\nuser = \"admin\"\n\
+             [[winrm_targets]]\n{base}"
+        );
+        let err = winrm_err_raw(&ssh);
+        assert!(err.contains("[[ssh_targets]]"), "{err}");
+        assert!(err.contains("[[winrm_targets]]"), "{err}");
+
+        let kube = format!(
+            "[[kube_clusters]]\nname = \"shared\"\ncontext = \"prod\"\n\
+             [[winrm_targets]]\n{base}"
+        );
+        let err = winrm_err_raw(&kube);
+        assert!(err.contains("[[kube_clusters]]"), "{err}");
+        assert!(err.contains("[[winrm_targets]]"), "{err}");
+
+        let duplicate = format!("[[winrm_targets]]\n{base}[[winrm_targets]]\n{base}");
+        let err = winrm_err_raw(&duplicate);
+        assert!(err.contains("duplicate target name \"shared\""), "{err}");
     }
 
     // ── Kubernetes clusters (#562) ────────────────────────────

@@ -14947,3 +14947,49 @@ HTTP явно отделён от server authentication (для HTTP+NTLM — п
 подтверждение в #711); Server/client defaults внесены в
 `docs/PLATFORM_NOTES.md` с пометкой pending validation до ручной матрицы #708.
 Первый ai-review завершился `cancelled` по таймауту, замечаний не опубликовал.
+
+
+## 2026-12-04 — #707: безопасная конфигурация `[[winrm_targets]]` (веха 3.4.0)
+
+Сделано:
+- В `filar-core` добавлены `WinrmTarget`, `WinrmTransport`, `WinrmAuth`,
+  `WinrmPasswordSource`, `Config::winrm_targets` и `winrm_target(name)`.
+  Минимальная цель использует HTTP 5985, NTLM, keyring и timeout 60 секунд;
+  при `transport = "https"` и незаданном порте автоматически выбирается 5986.
+- Пароль не представлен полем вообще: конфиг хранит только источник `keyring`,
+  `env` или `secret_provider`. Для keyring/chain зафиксировано логическое имя
+  `winrm_target:<name>`, для env — `WINRM_PASSWORD`; TOML `password` отклоняется.
+  Сериализация и `Debug` содержат только selector, не значение секрета.
+- HTTPS не имеет insecure-режима: chain/hostname verification обязательны,
+  `ca_file` только добавляет приватный CA. Basic разрешён только с HTTPS;
+  `ca_file` с HTTP отклоняется. Неизвестные transport/auth/source и неверные
+  значения остальных полей сообщают имя цели и поле при `Config::load`.
+- Имена WinRM входят в общий namespace с SSH/Kubernetes, tags используют общий
+  `tag_policy_floor`. Семь новых тестов покрывают defaults, все поля и их
+  валидацию, pairwise конфликты имён, tag policies, round-trip, отказ от
+  `password`/`accept_invalid_certs`, сериализацию и `Debug`.
+- `CHANGELOG.md` и `docs/ENGINE_API.md` описывают публичный конфигурационный
+  контракт. Риск NTLM over HTTP (sealing не аутентифицирует сервер) явно
+  задокументирован; предупреждение/подтверждение остаётся в #711. Executor,
+  UI и `CommandExecutor` в #707 не меняются.
+
+Ревью #775, раунд 1: оба замечания CodeRabbit приняты. Raw `port` расширен до
+`i64`, поэтому отрицательные и больше 65535 значения отклоняются с именем цели
+и полем (покрыты -1 и 70000). Для запрещённого TOML `password` больше не
+возвращается source snippet со значением секрета: ошибка сохраняет unknown-field
+диагностику без значения; обычные parse errors сохраняют line/column. Тесты
+прямо проверяют отсутствие маркера пароля и наличие позиции у обычной ошибки.
+
+Ревью #775, раунд 2 (ai-review): замечание о зависимости фильтра от текста
+`toml::de::Error` принято. Текстовый фильтр удалён; перед типизированным serde
+проходом `Config::load` проверяет `winrm_targets` в `toml::Value` и отклоняет
+`password` собственной ошибкой с целью/полем, но без значения. Обычный второй
+проход сохраняет исходные line/column для остальных parse errors. Регрессионный
+тест по-прежнему проверяет, что маркер пароля не возвращается.
+
+Ревью #775, раунд 3 (ai-review): приняты оба замечания. Ошибка отклонения
+`password` снова содержит путь к файлу через обёртку в `Config::load`; helper
+возвращает String, поэтому вложенного `config error` в сообщении нет. Пустое или
+пробельное `name` при запрещённом пароле явно отклоняется как `name must not be
+empty`, а не только помечается `<unnamed>`. Оба случая покрыты тестами, маркеры
+паролей из сообщений отсутствуют.

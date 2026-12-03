@@ -386,6 +386,51 @@ no-op hook). `FleetExecutor::built_from()` returns the id of
 the operation it was built from; if you cache executors, reuse one only while
 that id matches the fleet on screen.
 
+## WinRM target configuration (`[[winrm_targets]]`, #707)
+
+`filar_core::{WinrmTarget, WinrmTransport, WinrmAuth, WinrmPasswordSource}`
+describe a named Windows Remote Management endpoint. `Config::winrm_targets`
+holds the entries and `Config::winrm_target(name)` looks one up. The name space
+is shared with SSH targets and Kubernetes clusters, so `Config::load` rejects a
+duplicate in any pair of sections. `WinrmTarget::tags` feed the same
+`tag_policy_floor` / `[[tag_policies]]` tightening as the other target kinds.
+
+```toml
+[[winrm_targets]]
+name = "prod-win"
+host = "win.example.com"
+transport = "https"             # default: http
+# port = 5986                   # default follows transport: 5985 / 5986
+auth = "ntlm"                   # ntlm (default), kerberos or basic
+username = "DOMAIN\\Administrator"
+password_source = "secret_provider"
+ca_file = "/etc/filar/private-ca.pem" # optional, HTTPS only
+tags = ["prod", "windows"]
+timeout_secs = 60               # default: 60; must be positive
+```
+
+The password itself has **no configuration field**. `password_source` selects
+only its external resolver: `keyring` (the default) uses OS credential-store
+entry `winrm_target:<name>`, `env` uses `WINRM_PASSWORD`, and `secret_provider`
+uses the configured chain under logical name `winrm_target:<name>`. A TOML
+`password` key is rejected. Serialization and the derived `Debug` can expose
+the source selector, never a password value.
+
+For HTTPS, certificate-chain and hostname verification are always required.
+`ca_file` adds a private CA to the trusted roots; it does not relax either
+check, and there is no `accept_invalid_certs` or equivalent escape hatch.
+`auth = "basic"` is valid only with `transport = "https"`; `ca_file` with HTTP
+is rejected rather than silently ignored. NTLM over HTTP requires message
+sealing in the executor, but sealing alone does not authenticate the server:
+prefer Kerberos or verified HTTPS when server identity matters. The first
+connection warning and confirmation for HTTP+NTLM belong to #711.
+
+Validation at `Config::load` names the target and offending field, including
+unknown transport/auth/source values, an empty name/host/username, zero port or
+timeout, and the Basic/CA transport constraints. This issue adds configuration
+only: no WinRM executor or front-end target is connected yet, and
+`CommandExecutor` is unchanged.
+
 ## SSH credentials (password auth)
 
 For `SshAuth::Password`, the SSH password is resolved in this order:
@@ -1028,6 +1073,7 @@ let _agent = builder.log_sources(sources);
 | `FleetExecutor::with_write_connector`, `run_canary`, `run_rest`, `run_write_plan`; `fleet_exec::WriteRun`; new module `fleet_canary` (`CanaryReport`, `CanaryVerdict`, `CanaryStop`, `CANCEL_NOTE`, `snapshot_diff`); `FleetView` gained `canary: Option<CanaryReport>` and `FleetView::canary_only` (#703) | `FleetView` literals without `..` need `canary` | Add `canary: None` for a read. To run a canary write, give the executor an **unwrapped** connector with `with_write_connector` (refused for any non-canary group), call `run_canary` only after the user approved stage 1 and `run_rest` only after stage 2 was approved in a window that showed the `CanaryReport`; `run_write_plan` takes that stage-2 confirmation as a callback. Hand the model `CanaryReport::headline()` and the stage-2 fold, never the report's output or snapshots. A cancel stops the stage and undoes nothing |
 | `AgentBuilder::canary_fleet(CanaryFleet)`, `filar_agent::CanaryFleet::new(executor, &fleet, tag_policies)`; `CommandConfirmer::confirm_hosts` (default method); `AgentEvent::FleetChanged { trace }`; `FleetWritePlan::excluding` (#704) | Exhaustive matches on `AgentEvent` need a `FleetChanged` arm | A confirmer that cannot drop hosts needs nothing: `confirm_hosts` falls back to `confirm` and approves all or none. To let the user leave hosts out of stage 2, override it and return the approved subset (`None` = deny). Show `FleetChanged` in the feed and export like `ClusterChanged`; per-host audit records come from the fleet views — a `FleetView` with `canary: Some(_)` and no groups is stage 1's canary-only view |
 | `FleetStatus` gained `canary: bool`; `CanaryReport::state_cell()`; the fleet executor reports status during both canary stages (#705) | `FleetStatus` literals need `canary` | Add `canary: false`. While stage 1 runs, the executor's status observer gets `canary: true` with `answering` 0 then 1 over the whole fleet; stage 2 counts the canary as already answered |
+| `WinrmTarget`, `WinrmTransport`, `WinrmAuth`, `WinrmPasswordSource`, `Config::winrm_targets` / `winrm_target(name)` and the WinRM default constants (#707) | `Config` literals without `..Default::default()` need `winrm_targets`; configurations with a cross-kind duplicate name, Basic over HTTP or a CA file over HTTP now fail load | Add `winrm_targets: Vec::new()` unless using the default. Opt in with `[[winrm_targets]]`; passwords come only from the selected external source. HTTPS verification is mandatory, `ca_file` only adds a trusted root, and this change does not provide an executor |
 
 `CommandExecutor` and `LlmClient` are unchanged.
 
