@@ -80,14 +80,21 @@ git-зависимый стек за нашим трейтом не уменьш
 ## 3. Windows Server 2016+ и Windows 10/11
 
 WinRM встроен в поддерживаемые Windows, поэтому на удалённой машине Filar
-ничего не устанавливает. Базовый транспорт должен использовать встроенный
-Windows PowerShell 5.1 endpoint `microsoft.windows.powershell`; наличие
+ничего не устанавливает. Базовый транспорт должен использовать встроенную
+Windows PowerShell 5.1 session configuration `Microsoft.PowerShell` с resource
+URI `http://schemas.microsoft.com/powershell/Microsoft.PowerShell`; наличие
 `pwsh` / PowerShell 7 предполагать нельзя.
 
 | Цель | Что поддерживаем | Что нельзя считать настроенным |
 |---|---|---|
 | Windows Server 2016+ | WSMan/PSRP, HTTP 5985; HTTPS 5986 после создания listener; Negotiate (NTLM/Kerberos) по умолчанию | PowerShell remoting обычно включён на Server, но политика может его отключить. HTTPS listener и сертификат по умолчанию не гарантированы |
-| Windows 10/11 | Тот же WSMan/PSRP после административного `Enable-PSRemoting` / `winrm quickconfig`; HTTP 5985 и HTTPS 5986 | На клиентских SKU remoting не включён по умолчанию. Firewall/network profile и права пользователя могут запрещать подключение |
+| Windows 10/11 | Тот же WSMan/PSRP после административного `Enable-PSRemoting`, запущенного в Windows PowerShell 5.1; HTTP 5985 и HTTPS 5986 | На клиентских SKU remoting не включён по умолчанию. Firewall/network profile и права пользователя могут запрещать подключение |
+
+`winrm quickconfig` не является эквивалентом `Enable-PSRemoting`: он настраивает
+сервис/listener/firewall, но не гарантирует включение PowerShell session
+configuration. Если endpoint выключен, требуется `Enable-PSRemoting` именно в
+Windows PowerShell 5.1 (или отдельное включение этой session configuration);
+одного доступного WSMan listener для PSRP недостаточно.
 
 Общие факты по конфигурации Microsoft:
 
@@ -114,10 +121,19 @@ CredSSP не входит в #707 и остаётся отклонённым: о
 
 | Механизм | Решение для #707/#708 | Условия и ограничения |
 |---|---|---|
-| NTLMv2 / Negotiate | Основной сценарий для local account и workgroup | По HTTP обязательны integrity/confidentiality сообщений поверх NTLM session security; простой SOAP с паролем/challenge-response без sealing недопустим. По HTTPS проверяем сертификат, используем channel binding там, где его даёт выбранный SSPI/NTLM backend |
+| NTLMv2 / Negotiate | Основной сценарий для local account и workgroup | По HTTP обязательны integrity/confidentiality сообщений поверх NTLM session security; простой SOAP с паролем/challenge-response без sealing недопустим. Sealing не аутентифицирует сервер (см. предупреждение ниже). По HTTPS проверяем сертификат, используем channel binding там, где его даёт выбранный SSPI/NTLM backend |
 | Kerberos | Основной сценарий для домена | Нужны корректные SPN `HTTP/<host>`, DNS и ticket cache/keytab через существующий секретный/backend API. Не сваливаться молча на NTLM, если выбран `kerberos`; ошибка должна называть SPN/этап без раскрытия секретов |
 | Basic | Поддерживаем только для совместимости | Только HTTPS + успешная проверка сертификата. Пароль приходит из `SecretProvider`, не из значения в TOML. Нужно явно документировать, что сервисный Basic по умолчанию выключен |
 | CredSSP | Не поддерживаем | Риск делегирования; не добавлять скрытый feature flag |
+
+**NTLM over HTTP не доказывает identity сервера.** Message sealing защищает
+содержимое после handshake, но атакующий с доступом к domain machine account
+может выдать себя за цель. Когда требуется аутентичность сервера, используем
+Kerberos либо NTLM по verified HTTPS. Выбор `auth=ntlm` + `transport=http`
+должен быть осознанным: #707 документирует этот риск, а #711 перед первым
+подключением показывает предупреждение и требует подтверждения. Молча
+считать HTTP+NTLM взаимной аутентификацией или заменять её `TrustedHosts`
+запрещено.
 
 Пароли, ticket material и ответы `SecretProvider` не попадают в `Debug`,
 сериализацию конфигурации, trace SOAP, URL или ошибки аутентификации. Для
@@ -341,7 +357,9 @@ review в #706 не выдаётся за неё. Секреты реально�
    POSIX allowlist.
 4. **#710 — промпт и OS probe.** Описывать фактическую персистентность pool,
    потерю state после нового pool, PowerShell 5.1/encoding/права. Windows OS
-   probe через транспорт/`$PSVersionTable`; eval-smoke ≥90% и PLATFORM_NOTES.
+   probe через транспорт/`$PSVersionTable`; eval-smoke ≥90%. Defaults из #706
+   уже записаны в `PLATFORM_NOTES`; сюда добавляются только новые расхождения,
+   обнаруженные при реальном прогоне.
 5. **#711 — вкладка WinRM.** Общий путь launcher/Ctrl+O/`--target`, политики,
    подтверждения, аудит/rating, reconnect/state notice и session restore.
    Ctrl+T/Ctrl+G — честные отказы, потому что PSRP command channel не является
@@ -359,6 +377,8 @@ review в #706 не выдаётся за неё. Секреты реально�
 - [Enable-PSRemoting](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/enable-psremoting?view=powershell-7.5) — Server/client defaults, listener/firewall и endpoint configurations.
 - [Configure WinRM for HTTPS](https://learn.microsoft.com/en-us/troubleshoot/windows-client/system-management-components/configure-winrm-for-https) — сертификат, hostname, Server Authentication и HTTPS listener.
 - [New-PSSession](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/new-pssession?view=powershell-7.5) — persistent shared state, auth methods, риск CredSSP, HTTP/HTTPS ports.
+- [about_Preference_Variables](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_preference_variables?view=powershell-5.1) — default `$PSSessionConfigurationName` и resource URI `Microsoft.PowerShell`.
+- [Security considerations for PowerShell Remoting using WinRM](https://learn.microsoft.com/en-us/powershell/scripting/security/remoting/winrm-security?view=powershell-7.5) — server identity Kerberos/NTLM/HTTPS, message encryption и риск NTLM over HTTP.
 - [MS-PSRP: PowerShell Remoting Protocol Message](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-psrp/497ac440-89fb-4cb3-9cc1-3434c1aa74c3) и [полная спецификация PDF](https://winprotocoldoc.z19.web.core.windows.net/MS-PSRP/%5BMS-PSRP%5D.pdf) — RunspacePool, pipeline, messages, Signal, fragmentation и host calls.
 - [MS-WSMV: Receive](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wsmv/50cc2c38-e094-4d59-aec2-39e09f314862) — Receive polling, `CommandState/Done`, stream end и финальный Terminate.
 

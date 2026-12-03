@@ -14939,3 +14939,11 @@ DoD: прогон бинарника против docker-sshd в окружен�
 (документация). Реальная Windows-матрица — ручная проверка будущего #708,
 не выполнялась в этом исследовании. Дальше — #707 (безопасный конфиг
 `[[winrm_targets]]`) после согласования решения.
+
+Ревью CodeRabbit (PR #774), все четыре замечания приняты: исправлены default
+session configuration `Microsoft.PowerShell` и её resource URI; `winrm
+quickconfig` больше не приравнивается к `Enable-PSRemoting`; NTLM sealing над
+HTTP явно отделён от server authentication (для HTTP+NTLM — предупреждение и
+подтверждение в #711); Server/client defaults внесены в
+`docs/PLATFORM_NOTES.md` с пометкой pending validation до ручной матрицы #708.
+Первый ai-review завершился `cancelled` по таймауту, замечаний не опубликовал.
