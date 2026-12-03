@@ -734,3 +734,44 @@ the architecture and sources.
 completed interoperability run. Real Windows Server 2016+ and Windows 10/11
 checks for HTTP/HTTPS, auth, streaming, cancellation, timeouts, cwd persistence
 and reconnect remain manual acceptance coverage for #708.
+
+## WinRM executor implementation notes (#708)
+
+Findings from implementing `WinrmExecutor` (`crates/transport/src/winrm/`,
+feature `winrm`); wire formats verified against the `pypsrp` source.
+
+- **PSRP over WSMan shape.** A runspace pool rides inside one WSMan shell: the
+  client opens the shell (`transfer/Create`), starts an *empty* `shell/Command`
+  (that command id is the pool id), then exchanges PSRP
+  SESSION_CAPABILITY/INIT_RUNSPACEPOOL as WSMan `shell/Send` payloads on the
+  pool command's stdin stream. Real commands are PSRP CREATE_PIPELINE messages
+  sharing the same streams and are told apart by the pipeline GUID, not by
+  separate WSMan commands.
+- **Message layout.** PSRP message header: 40 bytes — destination u32 LE
+  (1=client, 2=server), message type u32 LE, rpid 16 bytes, pid 16 bytes, both
+  as .NET GUIDs (little-endian byte order, `uuid::Uuid::to_bytes_le`). Each
+  message is one or more fragments: 21-byte big-endian header (object id u64,
+  fragment id u64, length u32, flags u8; 0x01 start, 0x02 end). One WSMan
+  `Stream` element may carry several concatenated base64 PSRP messages; a
+  fragmented message may span several `Stream` elements.
+- **CLIXML strings.** Escapes are exactly `_xHHHH_` (four hex digits); UTF-16
+  surrogate pairs appear as two consecutive escapes (`_xD83D__xDE00_`, 14
+  chars). Output arrives as `<S>`/`<ToString>` text; errors as ERROR_RECORD
+  with `<S N="Message">`.
+- **SSPI sealing.** NTLM/Kerberos legs run through the `sspi` crate generator;
+  its boxed future is not `Send`, so legs resolve via the synchronous
+  `resolve_with_client` inside one poll (KDC sockets have timeouts; NTLM does
+  no network I/O). Sequence numbers are strict: a normal request holds one
+  mutex for the whole round trip, and the cancellation Signal uses a separate
+  fire-and-forget POST so its response never enters the ordered receive
+  sequence. An unencrypted response after sealing is established is rejected
+  as a downgrade.
+- **Status record.** Commands run as an Invoke-Expression wrapper that ends
+  with a single line `__FILAR_<uuid>__<base64(ok|exit|cwd)>__END__`; the
+  client strips that record from stdout and uses it for cwd/exit semantics.
+  Output may be split at arbitrary byte boundaries, so the filter is
+  line-based with marker-prefix buffering.
+- **Interop caveat.** The mock server tests cover the wire protocol, but a
+  real Windows matrix (Server 2016+/Windows 10/11, HTTP+NTLM, HTTPS+Basic,
+  Kerberos with a KDC) remains the manual acceptance run — see the ignored
+  `real_windows_winrm_roundtrip` test for the exact procedure.

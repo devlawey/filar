@@ -14993,3 +14993,56 @@ HTTP явно отделён от server authentication (для HTTP+NTLM — п
 пробельное `name` при запрещённом пароле явно отклоняется как `name must not be
 empty`, а не только помечается `<unnamed>`. Оба случая покрыты тестами, маркеры
 паролей из сообщений отсутствуют.
+
+## 2026-12-04 — #708: WinRM-executor за feature `winrm` (веха 3.4.0)
+
+**Что сделано.** `WinrmExecutor` в `crates/transport/src/winrm.rs` — полный
+`CommandExecutor` для `WinrmTarget` из #707. Модуль за feature `winrm`
+(выключен по умолчанию; deps: reqwest, sspi, quick-xml, base64, picky, zeroize).
+Архитектура: один WSMan shell на executor (Create → пустой Command как носитель
+runspace pool → PSRP SESSION_CAPABILITY/INIT_RUNSPACEPOOL через Send/Receive →
+каждая команда = CREATE_PIPELINE + END_OF_PIPELINE_INPUT, вывод и состояние через
+Receive). Аутентификация: NTLM/Kerberos через sspi с sealing по [MS-WSMV]
+3.1.4.5 (package_list пинится — никакого Kerberos→NTLM fallback), Basic только
+повер HTTPS (двойная проверка). Пароль только через SecretProvider
+(resolve_password → env WINRM_PASSWORD / keyring `winrm_target:<name>` / chain),
+внутренние копии в Zeroizing. Проверка сертификата всегда включена, `ca_file`
+только добавляет корень; unencrypted-ответ после established-сессии = ошибка
+downgrade. Таймауты: deadline на команду, cancel через Signal на отдельном
+fire-and-forget соединении (не трогает recv_seq упорядоченной sealed-последовательности).
+Ровно одно переподключение до dispatch с событием в лог; после dispatch
+connection-lost = indeterminate, без retry. cwd через status record
+(`__FILAR_<uuid>__<b64(ok|exit|cwd)>__END__`), который StatusFilter вырезает из
+stdout; семантика set_cwd/current_cwd как у LocalExecutor.
+`CommandExecutor` не менялся — WinRM-специфика не протекает за трейт.
+
+Wire-форматы сверены с pypsrp: 40-байтовый заголовок (dest/type LE, rpid/pid —
+.NET Guid LE), 21-байтовый фрагментный заголовок BE, CLIXML-escape `_xHHHH_`
+(4 hex, суррогатные пары `_xD83D__xDE00_`), типы сообщений и состояния
+runspace/pipeline. Defragmenter строгий: duplicate/object-mismatch/beyond-end/
+truncation — ошибки, не молчаливая порча; concatenated base64 в одном Stream
+сплитится на отдельные сообщения, drain после каждого. Реальная Windows-матрица
+— ручной ignored-тест `real_windows_winrm_roundtrip` (env FILAR_WINRM_TEST_HOST,
+WINRM_PASSWORD; `cmd /c exit 7`, ожидает exit 7).
+
+**Тесты.** Mock TLS WSMan-сервер (rcgen self-signed + tokio-rustls ring,
+127.0.0.1:0, tempfile CA): success (stdout/stderr/exit/cwd/streaming/close,
+persistent session = 1 Create/1 Delete), auth failure (401 → credentials error,
+без retry-шторма), timeout (deadline → Signal, освобождение execution lock),
+cancel (Signal с независимого соединения, «cancelled», exit нет), invalid
+certificate (reject без ca_file). Unit: defrag (включая порядок «end раньше
+start» — Ok(None) пока нет фрагмента 0), CLIXML/surrogates, concatenated base64,
+create/command responses, encrypted multipart, basic_requires_tls, StatusFilter
+(разрезание маркера по произвольным границам, cwd с `|`, False|0→exit 1).
+`cargo test -p filar-transport --no-default-features --features winrm`: 159
+passed; `--features winrm` (combined): 283 passed.
+
+**Доки.** CHANGELOG (Unreleased/Added), docs/ENGINE_API.md (feature table,
+раздел WinrmExecutor, строка в таблице совместимости), PLATFORM_NOTES.md
+(implementation notes). MSRV: `cargo +1.85.0 check -p filar-transport
+--no-default-features --features winrm` чист (picky зажат `=7.0.0-rc.12`,
+uuid 1.23.3, time 0.3.44, idna_adapter 1.2.0 — blanket `cargo update` ломает
+MSRV, см. #708).
+
+**Дальше:** #709 (агент/планировщик узнаёт про winrm targets) по порядку вехи
+3.4.0: #709 → #710 → #711.

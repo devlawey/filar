@@ -24,6 +24,19 @@ working example.
 |----------|---------|---------------------------------------------------|
 | `local`  | Yes     | `LocalExecutor`, `LocalInteractive` (requires `portable-pty`) |
 | `kube`   | Yes     | Read-only `ClusterApi` / `KubeClusterApi` and the pod shell `KubeExecutor` (requires `kube-rs`) |
+| `winrm`  | No      | `WinrmExecutor` for Windows hosts over WinRM/WSMan with PSRP (requires `reqwest`, `sspi`, `quick-xml`) |
+
+Bots and mobile apps that only need SSH should disable default features:
+
+```toml
+filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.2.1", default-features = false }
+```
+
+Consumers that need WinRM opt in explicitly:
+
+```toml
+filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.2.1", default-features = false, features = ["winrm"] }
+```
 
 Bots and mobile apps that only need SSH should disable default features:
 
@@ -63,6 +76,53 @@ back only to namespaces explicitly configured on the target. Absent
 `metrics.k8s.io` support is reported as `Unsupported`; RBAC, policy and
 not-found errors are sanitized so credentials and kubeconfig contents do not
 leak. ConfigMap values still require the consumer's output-redaction policy.
+
+## WinRM — `WinrmExecutor` (#708)
+
+With the `winrm` feature, `WinrmExecutor` is another `CommandExecutor` for
+`WinrmTarget`s from `filar-core` (#707): a persistent WSMan shell whose empty
+command carries a PowerShell runspace pool ([MS-PSRP]); each `run` creates a
+pipeline in that pool. The trait is unchanged — the agent never learns about
+WinRM specifics.
+
+```rust,ignore
+use std::sync::Arc;
+use filar_core::{EnvSecretProvider, WinrmAuth, WinrmTarget};
+use filar_transport::{CommandExecutor, WinrmExecutor};
+
+# async fn example(target: WinrmTarget) -> filar_core::Result<()> {
+let exec = WinrmExecutor::new(target, Arc::new(EnvSecretProvider::new()))?;
+let r = exec.run("Get-Item .").await?;
+println!("exit {:?}\n{}\n{}", r.exit_code, r.stdout, r.stderr);
+exec.close().await?; // deletes the persistent shell
+# Ok(()) }
+```
+
+- **Authentication.** NTLM and Kerberos use SSPI with sealed messages
+  ([MS-WSMV] 3.1.4.5) and work over plain HTTP; the package list is pinned
+  per scheme, so Kerberos never silently falls back to NTLM. Basic is HTTPS-
+  only (double-checked here even though `WinrmTarget::validate` already
+  enforces it). The password comes only from the configured
+  `WinrmPasswordSource`; internal copies are zeroized and never appear in
+  URLs, logs or error strings.
+- **TLS.** Certificate chain and hostname verification are always on;
+  `ca_file` only adds a private root. There is no insecure-TLS switch, and a
+  downgraded unencrypted response after a sealed session is rejected.
+- **Lifecycle.** One shell per executor; `close()` deletes it. A connection
+  loss before a command is dispatched triggers exactly one reconnect with a
+  log event; after dispatch the outcome is reported as indeterminate and
+  never retried. `cancel()` sends a WSMan Signal on an independent
+  fire-and-forget connection so the ordered sealed-response sequence of the
+  running Receive is not disturbed.
+- **Output.** stdout/stderr and the exit code are captured from PSRP
+  messages; a PowerShell invocation wrapper emits a unique-marker status
+  record carrying success, exit code and the filesystem cwd, which is
+  stripped from stdout and drives `current_cwd`/`CommandResult::cwd` like the
+  local executor.
+- **Testing.** Unit and mock-server tests (a self-signed TLS WSMan endpoint)
+  run in `cargo test -p filar-transport --features winrm`; the real-Windows
+  roundtrip is a manually-run ignored test (see
+  `winrm::mock_tests::real_windows_winrm_roundtrip`).
 
 ## Pod shell — `KubeExecutor` (#563)
 
@@ -1074,6 +1134,7 @@ let _agent = builder.log_sources(sources);
 | `AgentBuilder::canary_fleet(CanaryFleet)`, `filar_agent::CanaryFleet::new(executor, &fleet, tag_policies)`; `CommandConfirmer::confirm_hosts` (default method); `AgentEvent::FleetChanged { trace }`; `FleetWritePlan::excluding` (#704) | Exhaustive matches on `AgentEvent` need a `FleetChanged` arm | A confirmer that cannot drop hosts needs nothing: `confirm_hosts` falls back to `confirm` and approves all or none. To let the user leave hosts out of stage 2, override it and return the approved subset (`None` = deny). Show `FleetChanged` in the feed and export like `ClusterChanged`; per-host audit records come from the fleet views — a `FleetView` with `canary: Some(_)` and no groups is stage 1's canary-only view |
 | `FleetStatus` gained `canary: bool`; `CanaryReport::state_cell()`; the fleet executor reports status during both canary stages (#705) | `FleetStatus` literals need `canary` | Add `canary: false`. While stage 1 runs, the executor's status observer gets `canary: true` with `answering` 0 then 1 over the whole fleet; stage 2 counts the canary as already answered |
 | `WinrmTarget`, `WinrmTransport`, `WinrmAuth`, `WinrmPasswordSource`, `Config::winrm_targets` / `winrm_target(name)` and the WinRM default constants (#707) | `Config` literals without `..Default::default()` need `winrm_targets`; configurations with a cross-kind duplicate name, Basic over HTTP or a CA file over HTTP now fail load | Add `winrm_targets: Vec::new()` unless using the default. Opt in with `[[winrm_targets]]`; passwords come only from the selected external source. HTTPS verification is mandatory, `ca_file` only adds a trusted root, and this change does not provide an executor |
+| `WinrmExecutor` under the `winrm` feature (#708) | Nothing for consumers not enabling `winrm`; those that do gain `reqwest`/`sspi`/`quick-xml` in the tree | Opt in with `features = ["winrm"]`. Construct with `WinrmExecutor::new(target, secrets)`; passwords resolve through the `SecretProvider` at connect time. One persistent shell per executor — call `close()` to delete it. Session-establishment failures retry the connection once; failures after a command may have started are reported as indeterminate and never retried |
 
 `CommandExecutor` and `LlmClient` are unchanged.
 
