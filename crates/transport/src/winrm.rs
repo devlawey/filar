@@ -150,14 +150,17 @@ impl WinrmExecutor {
         let tls = target.transport == WinrmTransport::Https;
         let auth = AuthSession::new(target.auth, &target.username, password, &target.host, tls)?;
         let timeout = Duration::from_secs(target.timeout_secs);
-        Ok(Arc::new(WsmanClient::new(
-            &target.host,
-            target.port,
-            tls,
-            target.ca_file.as_deref(),
-            auth,
-            timeout,
-        )?))
+        Ok(Arc::new(
+            WsmanClient::new(
+                &target.host,
+                target.port,
+                tls,
+                target.ca_file.as_deref(),
+                auth,
+                timeout,
+            )
+            .await?,
+        ))
     }
 
     /// Open a session, reconnecting once if the connection dies before any
@@ -612,7 +615,12 @@ impl StatusFilter {
             return;
         }
         if self.can_become_marker(line) {
-            // A fragment of the marker split at a line boundary: hold it.
+            // A fragment of the marker split at a line boundary: put it
+            // back so later chunks can complete it (the line was already
+            // drained from `partial` by feed). The newline is not restored:
+            // the record itself never contains one, and a false prefix
+            // forwarded later keeps its own terminator.
+            self.partial.insert_str(0, line);
             return;
         }
         out.push_str(line);
@@ -664,6 +672,24 @@ mod tests {
         let status = filter.status().expect("status record parsed");
         assert!(status.ok);
         assert_eq!(status.exit, 0);
+        assert_eq!(status.cwd, "C:\\dir");
+    }
+
+    #[test]
+    fn status_filter_restores_marker_prefix_ending_at_line_boundary() {
+        // A chunk ending exactly at a newline can leave a strict prefix of
+        // the marker as a complete line; it must be put back so the record
+        // still assembles (review round 1, StatusFilter::handle_line).
+        let mut filter = StatusFilter::new("__FILAR_m__".to_string());
+        let record = format!(
+            "{}__END__",
+            base64::engine::general_purpose::STANDARD.encode("True|0|C:\\dir")
+        );
+        assert!(filter.feed("__FI\n").is_empty());
+        assert!(filter.feed(&format!("LAR_m__{record}\n")).is_empty());
+        assert!(filter.finish().is_empty());
+        let status = filter.status().expect("status record parsed");
+        assert!(status.ok);
         assert_eq!(status.cwd, "C:\\dir");
     }
 

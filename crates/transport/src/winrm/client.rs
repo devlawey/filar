@@ -65,7 +65,7 @@ impl WsmanClient {
     /// enabled: `ca_file` only ADDS a private root for targets with a
     /// self-signed or internal CA certificate; there is deliberately no
     /// option to accept an arbitrary certificate.
-    pub(crate) fn new(
+    pub(crate) async fn new(
         host: &str,
         port: u16,
         tls: bool,
@@ -82,7 +82,7 @@ impl WsmanClient {
             .pool_max_idle_per_host(4);
         if tls {
             if let Some(ca_file) = ca_file {
-                let pem = std::fs::read(ca_file).map_err(|error| {
+                let pem = tokio::fs::read(ca_file).await.map_err(|error| {
                     CoreError::Config(format!(
                         "winrm ca_file {} cannot be read: {error}",
                         ca_file.display()
