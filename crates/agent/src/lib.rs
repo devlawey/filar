@@ -65,7 +65,7 @@ pub mod security;
 pub mod tools;
 
 // Re-export key types for convenience.
-pub use agent::{Agent, AgentBuilder};
+pub use agent::{Agent, AgentBuilder, CanaryFleet};
 pub use arbiter::{ArbiterContext, ArbiterVerdict, KubePodTarget, ARBITER_TIMEOUT_SECS};
 pub use compaction::{summarise_history, SummaryOutcome, COMPACTION_SYSTEM_PROMPT};
 pub use events::{AgentEvent, EventSink, LoopStop};

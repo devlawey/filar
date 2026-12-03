@@ -13,7 +13,7 @@
 //! writer's directory, rollover size and hash-chain flag come from the
 //! `[audit]` config section (#699), prepared by the runner.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use filar_agent::fleet_result::HostState;
@@ -700,6 +700,10 @@ pub struct AuditCollector {
     /// composition id — the executor reopens it with a fresh run id, which
     /// the view carries separately. Bounded like the hold.
     fleet_ctx: HashMap<(String, u64), VecDeque<FleetCtx>>,
+    /// Fleet proposals whose summary already landed and used the live
+    /// proposal (#704): their finish must not queue a context the next
+    /// summary of the same composition — a canary's stage 2 — would take.
+    summarized: HashSet<(String, u64)>,
     /// The last proposal whose outcome was journaled, per session: a
     /// cancellation naming an already-finished command still journals the
     /// cancelled turn (#698 review). One slot is enough — runs of a session
@@ -1129,6 +1133,19 @@ impl AuditCollector {
                     .pending
                     .get(&session_id)
                     .filter(|p| p.fleet_op == Some(source_op));
+                // This proposal's summary has landed: a later finish of it
+                // must not queue its context again for the next summary of
+                // the same composition — a canary's stage 2 (#704).
+                let used = ctx
+                    .as_ref()
+                    .and_then(|c| c.proposal_id)
+                    .or_else(|| live.and_then(|p| p.proposal_id));
+                if let Some(pid) = used {
+                    if self.summarized.len() >= 256 {
+                        self.summarized.clear();
+                    }
+                    self.summarized.insert((session_id.clone(), pid));
+                }
                 let (decision, source) = ctx
                     .as_ref()
                     .and_then(|c| c.decision)
@@ -1215,7 +1232,33 @@ impl AuditCollector {
                         record(host, decision, source, exit, None);
                     }
                 }
+                // A canary stage (#704): stage 1's view carries only the
+                // canary's report — journal that host from it; stage 2's
+                // lists the canary as not asked, which it was not — it
+                // already has its stage-1 record.
+                let canary_host = view.canary.as_ref().map(|c| c.host.clone());
+                if let Some(canary) = &view.canary {
+                    if view.groups.is_empty() && view.dropped.is_empty() {
+                        use filar_agent::fleet_canary::{CanaryStop, CanaryVerdict};
+                        let note = format!("canary stage: {}", canary.headline());
+                        let (dec, src, exit) = match &canary.verdict {
+                            CanaryVerdict::Passed
+                            | CanaryVerdict::Stopped(
+                                CanaryStop::NonZeroExit(_)
+                                | CanaryStop::SnapshotMismatch
+                                | CanaryStop::SnapshotFailed(_),
+                            ) => (decision, source, canary.exit_code),
+                            CanaryVerdict::Stopped(_) => {
+                                (AuditDecision::Cancelled, AuditDecisionSource::Policy, None)
+                            }
+                        };
+                        record(&canary.host, dec, src, exit, Some(note));
+                    }
+                }
                 for d in &view.dropped {
+                    if canary_host.as_deref() == Some(d.host.as_str()) {
+                        continue;
+                    }
                     // The host's state and reason go into the explanation:
                     // the decision enum has no error variant, but a dropped
                     // host's fate must still be readable (#698 review).
@@ -1298,6 +1341,11 @@ impl AuditCollector {
     /// not grow the map without end. Contexts of one composition queue in
     /// proposal order; an update of the same proposal replaces its entry.
     fn insert_fleet_ctx(&mut self, key: (String, u64), ctx: FleetCtx) {
+        if let Some(pid) = ctx.proposal_id {
+            if self.summarized.contains(&(key.0.clone(), pid)) {
+                return;
+            }
+        }
         if let Some(queue) = self.fleet_ctx.get_mut(&key) {
             if let Some(slot) = queue
                 .iter_mut()
@@ -1754,6 +1802,115 @@ mod tests {
         assert_eq!(records[0].decision, AuditDecision::Approved);
         assert_eq!(records[0].decision_source, AuditDecisionSource::User);
         assert_eq!(records[0].exit_code, Some(0));
+    }
+
+    /// A canary write (#704): stage 1's view journals the canary host from
+    /// its report under proposal 1; stage 2's view, landing after both
+    /// finishes, journals the rest under proposal 2 — not under the stage-1
+    /// context the finish would otherwise have queued — and skips the
+    /// canary it lists as not asked.
+    #[test]
+    fn a_canary_write_journals_each_host_once_under_its_own_stage() {
+        use filar_agent::fleet_canary::{CanaryReport, CanaryVerdict};
+        let mut c = AuditCollector::default();
+        let group = filar_core::HostGroup {
+            name: "web".into(),
+            match_tags: vec!["web".into()],
+            ..Default::default()
+        };
+        let targets: Vec<filar_core::SshTarget> = ["web-1", "web-2", "web-3"]
+            .iter()
+            .map(|name| filar_core::SshTarget {
+                name: (*name).into(),
+                host: (*name).into(),
+                port: 22,
+                user: "root".into(),
+                auth: Default::default(),
+                host_key_policy: Default::default(),
+                tags: vec!["web".into()],
+            })
+            .collect();
+        let op = filar_core::FleetOperation::open(&group, &targets);
+        let source = op.id().as_u64();
+        let decide = |c: &mut AuditCollector| {
+            c.handle(AuditInput::Decision {
+                session_id: "1".into(),
+                command: "systemctl restart nginx".into(),
+                approved: true,
+                mode_switch: false,
+            })
+        };
+        let fleet_finish = |pid: u64| AuditInput::Finished {
+            session_id: "1".into(),
+            proposal_id: Some(pid),
+            target: target(),
+            command: "systemctl restart nginx".into(),
+            output: "Canary web-2: passed (exit 0).".into(),
+            denied: false,
+            exit_code: Some(0),
+            duration_ms: None,
+            confirm_mode: CommandConfirmMode::Always,
+            fleet: true,
+        };
+        let report = CanaryReport {
+            host: "web-2".into(),
+            command: "systemctl restart nginx".into(),
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            before: None,
+            after: None,
+            expected_after: None,
+            diff: None,
+            snapshot_matched: None,
+            verdict: CanaryVerdict::Passed,
+        };
+
+        // Stage 1: the canary-only view lands before its finish.
+        c.handle(proposed_fleet("1", 10, "systemctl restart nginx", source));
+        decide(&mut c);
+        let stage_one = FleetView::canary_only(op.reopen().id(), op.id(), report.clone());
+        let records = c.handle(AuditInput::Fleet {
+            session_id: "1".into(),
+            view: stage_one,
+            hosts: HashMap::new(),
+            confirm_mode: CommandConfirmMode::Always,
+        });
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].proposal_id, Some(10));
+        assert_eq!(records[0].exit_code, Some(0));
+        assert_eq!(records[0].decision, AuditDecision::Approved);
+        assert!(records[0].explanation.contains("canary stage: Canary web-2: passed"), "{}", records[0].explanation);
+        assert!(c.handle(fleet_finish(10)).is_empty());
+
+        // Stage 2: its own proposal; the view lands after the finish.
+        c.handle(proposed_fleet("1", 11, "systemctl restart nginx", source));
+        decide(&mut c);
+        assert!(c.handle(fleet_finish(11)).is_empty());
+        let mut stage_two = FleetView::canary_only(op.reopen().id(), op.id(), report);
+        stage_two.groups = vec![ViewGroup {
+            hosts: vec!["web-1".into(), "web-3".into()],
+            sample: String::new(),
+            role: GroupRole::Baseline,
+            exits: vec![Some(0), Some(0)],
+        }];
+        stage_two.dropped = vec![ViewDropped {
+            host: "web-2".into(),
+            state: HostState::Skipped,
+            exit_code: None,
+            reason: None,
+        }];
+        let records = c.handle(AuditInput::Fleet {
+            session_id: "1".into(),
+            view: stage_two,
+            hosts: HashMap::new(),
+            confirm_mode: CommandConfirmMode::Always,
+        });
+        let names: Vec<&str> = records.iter().map(|r| r.target.name.as_str()).collect();
+        assert_eq!(records.len(), 2, "the canary is not journaled twice: {records:?}");
+        assert!(records.iter().all(|r| r.proposal_id == Some(11)), "{records:?}");
+        assert!(records.iter().all(|r| r.decision == AuditDecision::Approved));
+        let _ = names;
     }
 
     /// A fleet view becomes one record per host: group members exited 0,

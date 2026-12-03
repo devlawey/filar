@@ -24,6 +24,27 @@ pub trait CommandConfirmer: Send + Sync {
     ///
     /// Returns `Ok(true)` if the user approves, `Ok(false)` if they deny.
     async fn confirm(&self, command: &str, explanation: &str, destructive: bool) -> Result<bool>;
+
+    /// Ask the user to confirm one stage of a canary fleet write over
+    /// `hosts` (#704): one window that lists every host, from which the
+    /// user may drop hosts.
+    ///
+    /// Returns the approved hosts — a subset of `hosts` — or `None` when the
+    /// stage is denied. The default asks [`confirm`](Self::confirm) and
+    /// approves all of `hosts` or none; a frontend that can exclude hosts
+    /// overrides it.
+    async fn confirm_hosts(
+        &self,
+        command: &str,
+        explanation: &str,
+        destructive: bool,
+        hosts: &[String],
+    ) -> Result<Option<Vec<String>>> {
+        Ok(self
+            .confirm(command, explanation, destructive)
+            .await?
+            .then(|| hosts.to_vec()))
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -145,6 +145,16 @@ pub enum AgentEvent {
         trace: String,
     },
 
+    /// A stage of a canary fleet write was sent to hosts, or stage 2 was
+    /// declined after the canary ran (#704): «Изменение во флоте: …». For
+    /// the feed and the session export, like [`AgentEvent::ClusterChanged`];
+    /// never part of the conversation. The per-host audit records come
+    /// from the fleet views.
+    FleetChanged {
+        /// The trace line.
+        trace: String,
+    },
+
     /// A command was executed (or did not run — see `denied`).
     CommandFinished {
         /// The `proposal_id` of the originating [`CommandProposed`], when

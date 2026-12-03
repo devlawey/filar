@@ -132,6 +132,9 @@ fn imitates_command_execution(text: &str) -> bool {
     false
 }
 
+mod canary;
+pub use canary::CanaryFleet;
+
 /// Appended to the system prompt when the agent works over a fleet (#434,
 /// #435). Must match what the fleet agent actually does: only run_command,
 /// every command on every host, read-only, a fold back instead of output.
@@ -439,6 +442,9 @@ pub struct Agent {
     log_sources: Option<Arc<crate::logs::LogSources>>,
     /// The pod of a pod tab (#564): `pod_logs_history` defaults to it (#583).
     kube_pod: Option<KubePodTarget>,
+    /// A canary group's staged write path (#704); `None` = the fleet (if
+    /// any) is read-only.
+    canary: Option<CanaryFleet>,
 }
 
 /// Process-wide source of [`AgentEvent::CommandProposed`] ids: unique across
@@ -478,6 +484,7 @@ pub struct AgentBuilder {
     log_sources: Option<Arc<crate::logs::LogSources>>,
     kube_pod: Option<KubePodTarget>,
     runbook_replay: bool,
+    canary: Option<CanaryFleet>,
 }
 
 impl AgentBuilder {
@@ -508,6 +515,7 @@ impl AgentBuilder {
             log_sources: None,
             kube_pod: None,
             runbook_replay: false,
+            canary: None,
         }
     }
 
@@ -643,6 +651,15 @@ impl AgentBuilder {
         self
     }
 
+    /// Give a fleet agent the staged write path of a canary group (#704).
+    /// Implies [`fleet`](Self::fleet). Without it every write in a fleet is
+    /// refused by the read-only gate.
+    pub fn canary_fleet(mut self, canary: CanaryFleet) -> Self {
+        self.fleet = true;
+        self.canary = Some(canary);
+        self
+    }
+
     /// Run the agent over a fleet (#434): `read_file` and `list_dir` are left
     /// out of the tool set, refused if called anyway, and the system prompt
     /// says so.
@@ -773,6 +790,10 @@ impl AgentBuilder {
         if self.fleet {
             system_prompt.push('\n');
             system_prompt.push_str(FLEET_PROMPT);
+            if let Some(canary) = &self.canary {
+                system_prompt.push('\n');
+                system_prompt.push_str(&canary::canary_prompt(canary));
+            }
         }
         // Log sources (#579): single-target tabs only; the prompt names
         // exactly the sources the tool accepts.
@@ -831,6 +852,7 @@ impl AgentBuilder {
             risk_scorer: self.risk_scorer,
             log_sources,
             kube_pod: self.kube_pod,
+            canary: self.canary,
         })
     }
 }
@@ -895,6 +917,29 @@ impl Agent {
         conversation: &[ChatMessage],
         tool_name: &str,
     ) -> Option<arbiter::AuditResult> {
+        let target_desc = arbiter::target_description(&self.arbiter_context);
+        self.run_command_audit_for(
+            command,
+            explanation,
+            destructive,
+            conversation,
+            tool_name,
+            &target_desc,
+        )
+        .await
+    }
+
+    /// [`run_command_audit`](Self::run_command_audit) with an explicit
+    /// target — a canary stage names its own hosts (#704).
+    async fn run_command_audit_for(
+        &self,
+        command: &str,
+        explanation: &str,
+        destructive: bool,
+        conversation: &[ChatMessage],
+        tool_name: &str,
+        target_desc: &str,
+    ) -> Option<arbiter::AuditResult> {
         if !self.arbiter_enabled || self.confirm_mode == CommandConfirmMode::Never {
             return None;
         }
@@ -902,14 +947,13 @@ impl Agent {
             return None;
         };
 
-        let target_desc = arbiter::target_description(&self.arbiter_context);
         let history_tail =
             arbiter::history_tail_from_messages(conversation, HISTORY_TAIL_EXCHANGES);
         let messages = arbiter::build_audit_messages(
             command,
             explanation,
             destructive,
-            &target_desc,
+            target_desc,
             &history_tail,
             tool_name,
         );
@@ -956,13 +1000,27 @@ impl Agent {
         command: &str,
         explanation: &str,
     ) {
+        let target = arbiter::target_description(&self.arbiter_context);
+        self.spawn_risk_score_for(scores, proposal_id, command, explanation, target);
+    }
+
+    /// [`spawn_risk_score`](Self::spawn_risk_score) with an explicit target
+    /// — a canary stage is rated against its own hosts (#704).
+    fn spawn_risk_score_for(
+        &self,
+        scores: &PendingScores,
+        proposal_id: u64,
+        command: &str,
+        explanation: &str,
+        target: String,
+    ) {
         let Some(scorer) = self.risk_scorer.clone() else {
             return;
         };
         let input = RiskInput {
             command: command.to_string(),
             explanation: explanation.to_string(),
-            target: arbiter::target_description(&self.arbiter_context),
+            target,
         };
         scores.spawn(scorer, input, proposal_id, self.event_sink.clone());
     }
@@ -1027,7 +1085,9 @@ impl Agent {
         messages.extend_from_slice(history);
         messages.push(ChatMessage::user(user_prompt));
 
-        let mut tool_defs = if self.fleet {
+        let mut tool_defs = if self.canary.is_some() {
+            canary::canary_tool_definitions(self.confirm_mode)
+        } else if self.fleet {
             tools::fleet_tool_definitions(self.confirm_mode)
         } else {
             tools::tool_definitions(self.confirm_mode)
@@ -1387,7 +1447,23 @@ impl Agent {
         // every host, so the radius must be seen before it is given. A write
         // would need an approval per host, and that path is closed — it is
         // refused below, before anyone is asked.
-        let fleet_gate = self.fleet.then(|| crate::fleet_gate::fleet_gate(&parsed.command));
+        let fleet_gate = self.fleet.then(|| match &self.canary {
+            Some(canary) => crate::fleet_gate::fleet_gate_for(
+                &parsed.command,
+                &canary.gate_context(self.confirm_mode),
+            ),
+            None => crate::fleet_gate::fleet_gate(&parsed.command),
+        });
+        // A write in a canary group (#704) goes through its two stages,
+        // each with its own proposal, rating, audit and window.
+        if matches!(
+            fleet_gate,
+            Some(crate::fleet_gate::FleetGate::Ask(crate::fleet_gate::ApprovalScope::PerHost))
+        ) {
+            return self
+                .run_canary_write(tc, &parsed, display_command, conversation, scores)
+                .await;
+        }
         if matches!(fleet_gate, Some(crate::fleet_gate::FleetGate::Ask(_)))
             && decision == ConfirmDecision::AutoApproved
         {
@@ -4424,5 +4500,352 @@ mod tests {
         assert!(scored(first_id).is_none(), "the first turn's rating landed: {events:?}");
         let second_scored = scored(second_id).expect("the second turn keeps its rating");
         assert!(second_scored < finished, "{events:?}");
+    }
+
+    // ── Canary fleet write (#704) ─────────────────────────────────────
+
+    mod canary_write {
+        use std::sync::Mutex as StdMutex;
+
+        use super::*;
+        use crate::fleet_creds::FleetCredentials;
+        use crate::fleet_exec::{FleetExecutor, HostConnector};
+        use filar_core::config::{HostGroup, SshAuth, SshTarget};
+        use filar_core::fleet_op::{FleetOperation, FleetTarget};
+        use filar_core::secrets::StaticSecretProvider;
+        use filar_core::{CanarySettings, HostGroupPolicy, TagPolicy};
+        use filar_transport::CommandResult;
+
+        type Log = Arc<StdMutex<Vec<(String, String)>>>;
+
+        struct Host {
+            name: String,
+            log: Log,
+        }
+
+        #[async_trait::async_trait]
+        impl CommandExecutor for Host {
+            async fn run(&self, command: &str) -> Result<CommandResult> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push((self.name.clone(), command.to_string()));
+                Ok(CommandResult {
+                    stdout: "ok".into(),
+                    stderr: String::new(),
+                    exit_code: Some(0),
+                    duration: Duration::ZERO,
+                    cwd: None,
+                })
+            }
+            async fn cancel(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        /// Answers each stage window in turn and records what it was shown.
+        struct StageConfirmer {
+            answers: StdMutex<Vec<Option<Vec<String>>>>,
+            asked: StdMutex<Vec<(Vec<String>, String, bool)>>,
+        }
+
+        impl StageConfirmer {
+            fn new(answers: Vec<Option<Vec<&str>>>) -> Arc<Self> {
+                Arc::new(Self {
+                    answers: StdMutex::new(
+                        answers
+                            .into_iter()
+                            .rev()
+                            .map(|a| a.map(|hs| hs.into_iter().map(String::from).collect()))
+                            .collect(),
+                    ),
+                    asked: StdMutex::default(),
+                })
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl CommandConfirmer for StageConfirmer {
+            async fn confirm(&self, _: &str, _: &str, _: bool) -> Result<bool> {
+                panic!("a canary stage must use confirm_hosts");
+            }
+            async fn confirm_hosts(
+                &self,
+                _command: &str,
+                explanation: &str,
+                destructive: bool,
+                hosts: &[String],
+            ) -> Result<Option<Vec<String>>> {
+                self.asked
+                    .lock()
+                    .unwrap()
+                    .push((hosts.to_vec(), explanation.to_string(), destructive));
+                Ok(self.answers.lock().unwrap().pop().flatten())
+            }
+        }
+
+        fn fleet() -> FleetOperation {
+            let group = HostGroup {
+                name: "web".into(),
+                match_tags: vec!["web".into()],
+                policy: HostGroupPolicy::Canary,
+                canary: CanarySettings {
+                    canary_host: Some("web-2".into()),
+                    ..CanarySettings::default()
+                },
+                ..HostGroup::default()
+            };
+            let targets: Vec<SshTarget> = ["web-1", "web-2", "web-3"]
+                .iter()
+                .map(|n| SshTarget {
+                    name: (*n).into(),
+                    host: format!("{n}.example"),
+                    port: 22,
+                    user: "admin".into(),
+                    auth: SshAuth::Key { path: None, passphrase: None },
+                    host_key_policy: Default::default(),
+                    tags: if *n == "web-1" {
+                        vec!["web".into(), "prod".into()]
+                    } else {
+                        vec!["web".into()]
+                    },
+                })
+                .collect();
+            FleetOperation::open(&group, &targets)
+        }
+
+        fn canary_fleet(log: &Log, policies: Vec<TagPolicy>) -> CanaryFleet {
+            let op = fleet();
+            let write_log = Arc::clone(log);
+            let write: HostConnector = Arc::new(move |target: FleetTarget| {
+                let log = Arc::clone(&write_log);
+                Box::pin(async move {
+                    Ok(Arc::new(Host { name: target.name(), log }) as Arc<dyn CommandExecutor>)
+                })
+            });
+            let read: HostConnector =
+                Arc::new(|_| Box::pin(async { Err(CoreError::Other("no reads here".into())) }));
+            let creds = FleetCredentials::resolve(&op, &StaticSecretProvider::new());
+            let exec = FleetExecutor::new(&op, creds, read)
+                .unwrap()
+                .with_write_connector(write)
+                .unwrap();
+            CanaryFleet::new(Arc::new(exec), &op, policies).unwrap()
+        }
+
+        struct Run {
+            events: Vec<AgentEvent>,
+            reply: String,
+            asked: Vec<(Vec<String>, String, bool)>,
+            hosts: Vec<String>,
+        }
+
+        async fn run(
+            command: &str,
+            mode: CommandConfirmMode,
+            answers: Vec<Option<Vec<&str>>>,
+            policies: Vec<TagPolicy>,
+        ) -> Run {
+            let log: Log = Arc::default();
+            let events: Arc<StdMutex<Vec<AgentEvent>>> = Arc::default();
+            let ev = Arc::clone(&events);
+            let sink: EventSink = Arc::new(move |e| ev.lock().unwrap().push(e));
+            let confirmer = StageConfirmer::new(answers);
+            let llm = Arc::new(RecordingLlm {
+                inner: MockLlm::new(vec![
+                    ChatResponse::tool_calls("", vec![ToolCall {
+                        id: "call_1".into(),
+                        name: "run_command".into(),
+                        arguments: serde_json::json!({
+                            "command": command,
+                            "explanation": "restart it",
+                        }),
+                    }]),
+                    ChatResponse::text("Done."),
+                ]),
+                requests: StdMutex::default(),
+            });
+            let agent = Agent::builder()
+                .llm(llm.clone())
+                .executor(Arc::new(MockExecutor { last_command: StdMutex::new(String::new()) }))
+                .confirmer(confirmer.clone())
+                .confirm_mode(mode)
+                .event_sink(sink)
+                .risk_scorer(Some(FakeScorer::new(Ok(40), Duration::ZERO) as Arc<dyn crate::risk::RiskScorer>))
+                .arbiter_llm(Some(Arc::new(StaticArbiterLlm {
+                    text: r#"{"verdict":"UNDERSTATED_RISK","reason":"restarts a service"}"#.into(),
+                })))
+                .canary_fleet(canary_fleet(&log, policies))
+                .build()
+                .unwrap();
+            let _ = agent.run("restart nginx everywhere", &[]).await.unwrap();
+            let requests = llm.requests.lock().unwrap();
+            let reply = requests
+                .get(1)
+                .and_then(|r| r.messages.iter().rev().find(|m| m.role == crate::MessageRole::Tool))
+                .map(|m| m.content.clone())
+                .unwrap_or_default();
+            let mut hosts: Vec<String> = log.lock().unwrap().iter().map(|(h, _)| h.clone()).collect();
+            hosts.sort();
+            let out = Run {
+                events: events.lock().unwrap().clone(),
+                reply,
+                asked: confirmer.asked.lock().unwrap().clone(),
+                hosts,
+            };
+            out
+        }
+
+        fn proposals(events: &[AgentEvent]) -> Vec<(u64, String, bool)> {
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    AgentEvent::CommandProposed { proposal_id, explanation, destructive, .. } => {
+                        Some((*proposal_id, explanation.clone(), *destructive))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn traces(events: &[AgentEvent]) -> Vec<String> {
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    AgentEvent::FleetChanged { trace } => Some(trace.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn both_windows_open_with_their_radius_rating_and_verdict() {
+            let r = run(
+                "systemctl restart nginx",
+                CommandConfirmMode::Always,
+                vec![Some(vec!["web-2"]), Some(vec!["web-1", "web-3"])],
+                Vec::new(),
+            )
+            .await;
+            let windows: Vec<Vec<String>> = r.asked.iter().map(|(h, _, _)| h.clone()).collect();
+            assert_eq!(windows, [vec!["web-2".to_string()], vec!["web-1".into(), "web-3".into()]]);
+            assert!(r.asked[0].1.contains("stage 1 of 2") && r.asked[0].1.contains("on 1 host: web-2"));
+            assert!(r.asked[1].1.contains("stage 2 of 2") && r.asked[1].1.contains("on 2 hosts: web-1, web-3"));
+            assert!(r.asked[1].1.contains("Canary web-2: passed"), "{}", r.asked[1].1);
+            assert_eq!(r.hosts, ["web-1", "web-2", "web-3"]);
+
+            // Two proposals, each rated and audited.
+            let props = proposals(&r.events);
+            assert_eq!(props.len(), 2, "{:?}", r.events);
+            for (pid, _, _) in &props {
+                assert!(
+                    r.events.iter().any(|e| matches!(e,
+                        AgentEvent::CommandScored { proposal_id, safety_pct: Some(40), .. } if proposal_id == pid)),
+                    "proposal {pid} has a rating"
+                );
+            }
+            let audited = r
+                .events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::CommandAudited { verdict, .. } if verdict == "UNDERSTATED RISK"))
+                .count();
+            assert_eq!(audited, 2, "the arbiter audits each window");
+            assert_eq!(traces(&r.events).len(), 2);
+            assert!(traces(&r.events)[0].starts_with("Изменение во флоте: этап 1"));
+            assert!(r.reply.starts_with("Canary web-2: passed"), "{}", r.reply);
+        }
+
+        #[tokio::test]
+        async fn a_denied_stage_one_runs_nothing_and_never_asks_stage_two() {
+            let r = run("systemctl restart nginx", CommandConfirmMode::Explain, vec![None], Vec::new()).await;
+            assert_eq!(r.asked.len(), 1);
+            assert!(r.hosts.is_empty(), "{:?}", r.hosts);
+            assert!(traces(&r.events).is_empty());
+            assert!(r.reply.contains("Stage 1 (canary) denied"), "{}", r.reply);
+        }
+
+        #[tokio::test]
+        async fn a_denied_stage_two_leaves_the_canary_done_and_says_so() {
+            let r = run(
+                "systemctl restart nginx",
+                CommandConfirmMode::Always,
+                vec![Some(vec!["web-2"]), None],
+                Vec::new(),
+            )
+            .await;
+            assert_eq!(r.hosts, ["web-2"], "only the canary ran");
+            let traces = traces(&r.events);
+            assert!(traces.last().unwrap().contains("этап 2 отклонён"), "{traces:?}");
+            assert!(traces.last().unwrap().contains("только на канарейке web-2"), "{traces:?}");
+            assert!(r.reply.contains("not rolled back"), "{}", r.reply);
+        }
+
+        #[tokio::test]
+        async fn hosts_left_out_in_the_stage_two_window_receive_nothing() {
+            let r = run(
+                "systemctl restart nginx",
+                CommandConfirmMode::Always,
+                vec![Some(vec!["web-2"]), Some(vec!["web-1"])],
+                Vec::new(),
+            )
+            .await;
+            assert_eq!(r.hosts, ["web-1", "web-2"]);
+            assert!(r.reply.contains("Left out by the user (received nothing): web-3"), "{}", r.reply);
+        }
+
+        #[tokio::test]
+        async fn never_and_allowlist_refuse_the_write_without_a_window() {
+            for mode in [CommandConfirmMode::Never, CommandConfirmMode::Allowlist] {
+                let r = run("systemctl restart nginx", mode, vec![], Vec::new()).await;
+                assert!(r.asked.is_empty(), "{mode:?}");
+                assert!(r.hosts.is_empty(), "{mode:?}");
+                assert!(r.reply.contains("always or explain"), "{}", r.reply);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_prod_tag_tightens_allowlist_into_the_staged_path() {
+            let prod = TagPolicy { tag: "prod".into(), confirm_mode: CommandConfirmMode::Always };
+            let r = run(
+                "systemctl restart nginx",
+                CommandConfirmMode::Allowlist,
+                vec![Some(vec!["web-2"]), Some(vec!["web-1", "web-3"])],
+                vec![prod],
+            )
+            .await;
+            assert_eq!(r.asked.len(), 2, "both windows open under the tag's mode");
+        }
+
+        #[tokio::test]
+        async fn a_destructive_command_is_flagged_on_both_stages() {
+            let r = run(
+                "rm -rf /var/cache/app",
+                CommandConfirmMode::Always,
+                vec![Some(vec!["web-2"]), Some(vec!["web-1", "web-3"])],
+                Vec::new(),
+            )
+            .await;
+            assert!(r.asked.iter().all(|(_, _, destructive)| *destructive));
+            assert!(proposals(&r.events).iter().all(|(_, _, d)| *d));
+        }
+
+        #[test]
+        fn the_canary_prompt_and_tool_match_the_flow() {
+            let log: Log = Arc::default();
+            let agent = Agent::builder()
+                .llm(Arc::new(MockLlm::new(vec![])))
+                .executor(Arc::new(MockExecutor { last_command: StdMutex::new(String::new()) }))
+                .confirmer(Arc::new(MockConfirmer { approve: true }))
+                .canary_fleet(canary_fleet(&log, Vec::new()))
+                .build()
+                .unwrap();
+            assert!(agent.system_prompt.contains("CANARY GROUP"));
+            assert!(agent.system_prompt.contains("canary host web-2"));
+            assert!(agent.system_prompt.contains("Nothing is rolled back"));
+            let defs = canary::canary_tool_definitions(CommandConfirmMode::Always);
+            let run = defs.iter().find(|d| d.name == "run_command").unwrap();
+            assert!(run.parameters["properties"]["snapshot_command"].is_object());
+            assert!(run.parameters["properties"]["expected_snapshot"].is_object());
+        }
     }
 }

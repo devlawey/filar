@@ -7001,6 +7001,11 @@ impl App {
                     // the session export, like the debug-container trace.
                     self.push_message(ChatBlock::System(trace));
                 }
+                filar_agent::AgentEvent::FleetChanged { trace } => {
+                    // A canary fleet write stage (#704): in the feed and the
+                    // session export, like a cluster write.
+                    self.push_message(ChatBlock::System(trace));
+                }
                 filar_agent::AgentEvent::CommandFinished {
                     command,
                     output,
