@@ -1799,6 +1799,30 @@ fn fleet_connector(command_timeout: Duration) -> filar_agent::fleet_exec::HostCo
     })
 }
 
+/// How a canary group's staged write reaches one host (#705): the same SSH
+/// transport as [`fleet_connector`] **without** the read-only wrapper.
+/// Handed only to a canary group's executor
+/// ([`FleetExecutor::with_write_connector`](filar_agent::fleet_exec::FleetExecutor::with_write_connector)
+/// refuses any other), and used only after a stage was approved.
+fn fleet_write_connector(command_timeout: Duration) -> filar_agent::fleet_exec::HostConnector {
+    Arc::new(move |target: filar_core::FleetTarget| {
+        Box::pin(async move {
+            let filar_core::FleetTarget::Ssh(target) = target else {
+                return Err(CoreError::Other(
+                    "canary writes support SSH fleet members only".into(),
+                ));
+            };
+            let ssh = SshExecutor::connect_with_provider(
+                &target,
+                ssh_transport_config(command_timeout),
+                Arc::new(StaticSecretProvider::new()),
+            )
+            .await?;
+            Ok(Arc::new(ssh) as Arc<dyn CommandExecutor>)
+        })
+    })
+}
+
 /// The group-level executor for the fleet session `sid` (#435).
 ///
 /// Reused only while it was built from this very `fleet` operation: an entry
@@ -1815,6 +1839,8 @@ fn fleet_executor_for(
     fleet: &filar_core::FleetOperation,
     credentials: &filar_agent::fleet_creds::FleetCredentials,
     connector: impl FnOnce() -> filar_agent::fleet_exec::HostConnector,
+    // The writing connector of a canary group (#705); ignored otherwise.
+    write_connector: impl FnOnce() -> filar_agent::fleet_exec::HostConnector,
     observer: impl FnOnce() -> Option<(
         filar_agent::fleet_exec::FleetObserver,
         filar_agent::fleet_exec::FleetStatusObserver,
@@ -1830,6 +1856,9 @@ fn fleet_executor_for(
             )?;
             if let Some((view, status)) = observer() {
                 exec = exec.with_observer(view).with_status(status);
+            }
+            if fleet.policy() == filar_core::HostGroupPolicy::Canary {
+                exec = exec.with_write_connector(write_connector())?;
             }
             let exec = Arc::new(exec);
             map.insert(sid, Arc::clone(&exec));
@@ -2853,6 +2882,7 @@ async fn run_app(
                         let sid = app.sessions[app.active].id;
                         let in_fleet = app.in_fleet();
                         let session = &app.sessions[app.active];
+                        let mut canary: Option<filar_agent::CanaryFleet> = None;
                         let (agent_exec, is_local, ssh_info) = if let (Some(fleet), Some(creds)) =
                             (session.fleet.as_ref(), session.fleet_credentials.as_ref())
                         {
@@ -2865,6 +2895,7 @@ async fn run_app(
                                 fleet,
                                 creds,
                                 || fleet_connector(command_timeout),
+                                || fleet_write_connector(command_timeout),
                                 // The view goes straight to this fleet's panel,
                                 // on the UI's own event — never through the agent.
                                 || {
@@ -2885,6 +2916,23 @@ async fn run_app(
                                     app.push_error(format!("Fleet not ready: {e}"));
                                     continue;
                                 }
+                            };
+                            // A canary group (#705): the agent gets the staged
+                            // write path over this very executor.
+                            canary = if fleet.policy() == filar_core::HostGroupPolicy::Canary {
+                                match filar_agent::CanaryFleet::new(
+                                    Arc::clone(&exec),
+                                    fleet,
+                                    app.tag_policies.clone(),
+                                ) {
+                                    Ok(c) => Some(c),
+                                    Err(e) => {
+                                        app.push_error(format!("Fleet not ready: {e}"));
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                None
                             };
                             let info = format!("fleet {} ({} hosts)", fleet.group_name(), fleet.len());
                             (exec as Arc<dyn CommandExecutor>, false, Some(info))
@@ -2973,6 +3021,7 @@ async fn run_app(
                             app.active_session().compaction_exhausted,
                             pending_compaction,
                             in_fleet,
+                            canary,
                             app.pod_agent_target(),
                             config.log_sources.clone(),
                             app.replay_runs.get(&sid).is_some_and(|r| {
@@ -4647,6 +4696,8 @@ fn spawn_agent(
     // The run is the fleet's (#435): `executor` is the group-level one and
     // the agent gets the fleet tool set, prompt and gate.
     fleet: bool,
+    // A canary group's staged write path (#705); `None` = read-only fleet.
+    canary: Option<filar_agent::CanaryFleet>,
     // A pod tab (#565): `executor` is the pod's shell and the agent gets the
     // pod prompt, arbiter context and safety target.
     pod_target: Option<filar_agent::KubePodTarget>,
@@ -4671,10 +4722,18 @@ fn spawn_agent(
 
         let tx_for_sink = tx.clone();
         let held_for_sink = Arc::clone(&held_error);
+        // A canary fleet write reached hosts in this run (#705 review): an
+        // overflow retry rebuilds the history without it and could offer
+        // the same change again as new work — so there is no retry then.
+        let fleet_wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fleet_wrote_in_sink = Arc::clone(&fleet_wrote);
         let sink: filar_agent::EventSink = Arc::new(move |event: filar_agent::AgentEvent| {
             if let filar_agent::AgentEvent::Error(msg) = &event {
                 *held_for_sink.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg.clone());
                 return;
+            }
+            if marks_fleet_write(&event) {
+                fleet_wrote_in_sink.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             let _ = tx_for_sink.send(TuiEvent::Agent {
                 session_id: sid,
@@ -4734,6 +4793,9 @@ fn spawn_agent(
                 .session_id(sid.0.to_string())
                 .fleet(fleet)
                 .runbook_replay(runbook_replay);
+            if let Some(canary) = canary.clone() {
+                builder = builder.canary_fleet(canary);
+            }
 
             let agent = match builder.build() {
                 Ok(a) => a,
@@ -4753,6 +4815,16 @@ fn spawn_agent(
             let outcome = agent.run(&user_input, &history).await;
 
             let overflow = matches!(outcome, Err(CoreError::ContextOverflow(_)));
+            if blocked_by_fleet_write(overflow, fleet_wrote.load(std::sync::atomic::Ordering::SeqCst)) {
+                let _ = tx.send(TuiEvent::Notice {
+                    session_id: sid,
+                    text: "The context window overflowed after a fleet write that may have reached \
+                           hosts. Not retrying, so the same change is not proposed again: see the \
+                           «Изменение во флоте» lines above, compact the history and continue."
+                        .to_string(),
+                });
+                break;
+            }
             if !should_retry_after_overflow(
                 overflow,
                 already_compacted,
@@ -5057,6 +5129,19 @@ fn spawn_kube_agent(
 ///   after the user had been told the history cannot be reduced further
 ///   (review of #390). Checked here rather than at the compaction itself so
 ///   the retry notice is not emitted either.
+/// Whether `event` says a canary fleet write stage was sent (#705): its
+/// trace is emitted before the stage runs, so a stage whose connection then
+/// failed counts too — the conservative side.
+fn marks_fleet_write(event: &filar_agent::AgentEvent) -> bool {
+    matches!(event, filar_agent::AgentEvent::FleetChanged { .. })
+}
+
+/// An overflow after a fleet write is not retried (#773 review): the retry
+/// rebuilds the history without the write and could propose it again.
+fn blocked_by_fleet_write(overflowed: bool, fleet_wrote: bool) -> bool {
+    overflowed && fleet_wrote
+}
+
 fn should_retry_after_overflow(
     overflowed: bool,
     already_retried: bool,
@@ -5221,9 +5306,9 @@ mod tests {
         let web = filar_core::FleetOperation::open(&group("web"), &targets);
         let web_creds = creds(&web);
         let first =
-            fleet_executor_for(&mut map, sid, &web, &web_creds, connector, || None).expect("web");
+            fleet_executor_for(&mut map, sid, &web, &web_creds, connector, connector, || None).expect("web");
         let again =
-            fleet_executor_for(&mut map, sid, &web, &web_creds, connector, || None).expect("web");
+            fleet_executor_for(&mut map, sid, &web, &web_creds, connector, connector, || None).expect("web");
         assert!(
             Arc::ptr_eq(&first, &again),
             "same fleet: connections are kept"
@@ -5233,11 +5318,11 @@ mod tests {
         // gets its own executor over its own composition.
         let db = filar_core::FleetOperation::open(&group("db"), &targets);
         assert!(
-            fleet_executor_for(&mut map, sid, &db, &web_creds, connector, || None).is_err(),
+            fleet_executor_for(&mut map, sid, &db, &web_creds, connector, connector, || None).is_err(),
             "another fleet's credentials are refused"
         );
         let swapped =
-            fleet_executor_for(&mut map, sid, &db, &creds(&db), connector, || None).expect("db");
+            fleet_executor_for(&mut map, sid, &db, &creds(&db), connector, connector, || None).expect("db");
         assert!(!Arc::ptr_eq(&first, &swapped));
         assert_eq!(
             swapped.radius(),
@@ -5249,6 +5334,21 @@ mod tests {
             1,
             "the stale executor is dropped with its connections"
         );
+    }
+
+    #[test]
+    fn an_overflow_after_a_fleet_write_is_never_retried() {
+        // #773 review: the stage trace marks the run before the stage runs,
+        // so both a completed write and one whose connection failed block
+        // the retry; a run without one keeps it.
+        let trace = filar_agent::AgentEvent::FleetChanged {
+            trace: "Изменение во флоте: этап 1 (канарейка) — `x` на web-2".into(),
+        };
+        assert!(marks_fleet_write(&trace));
+        assert!(!marks_fleet_write(&filar_agent::AgentEvent::Started));
+        assert!(blocked_by_fleet_write(true, true));
+        assert!(!blocked_by_fleet_write(true, false), "no write, the usual retry");
+        assert!(!blocked_by_fleet_write(false, true), "no overflow, nothing to block");
     }
 
     #[test]

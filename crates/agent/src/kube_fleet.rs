@@ -578,6 +578,7 @@ impl KubeFleetReport {
             answering: self.result.summary().answered(),
             total: self.fleet.len(),
             running: false,
+            canary: false,
         }
     }
 

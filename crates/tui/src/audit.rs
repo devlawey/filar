@@ -476,6 +476,11 @@ pub fn input_from_event(app: &App, event: &TuiEvent) -> Option<AuditInput> {
             session_id,
             explanation,
             ..
+        }
+        | TuiEvent::StageConfirmationRequest {
+            session_id,
+            explanation,
+            ..
         } => Some(AuditInput::Confirmation {
             session_id: session_id.0.to_string(),
             explanation: bound_output(explanation),

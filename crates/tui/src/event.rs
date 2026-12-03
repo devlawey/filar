@@ -53,6 +53,18 @@ pub enum TuiEvent {
         respond_to: oneshot::Sender<bool>,
     },
 
+    /// The agent asks to confirm one stage of a canary fleet write over
+    /// `hosts` (#705). The user may drop hosts: the reply is the approved
+    /// subset, or `None` for a denial.
+    StageConfirmationRequest {
+        session_id: SessionId,
+        command: String,
+        explanation: String,
+        destructive: bool,
+        hosts: Vec<String>,
+        respond_to: oneshot::Sender<Option<Vec<String>>>,
+    },
+
     /// The transport was switched (e.g. from local to SSH).
     /// The runner uses this to update per-session connection info.
     TransportChanged {

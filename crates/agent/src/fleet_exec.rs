@@ -380,7 +380,7 @@ impl FleetExecutor {
         let status = self.status.clone();
         let emit = |answering: usize, running: bool| {
             if let Some(status) = &status {
-                status(FleetStatus { operation, answering, total, running });
+                status(FleetStatus { operation, answering, total, running, canary: false });
             }
         };
         emit(0, true);

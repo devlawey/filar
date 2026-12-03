@@ -161,7 +161,11 @@ pub struct PendingConfirm {
     pub command: String,
     pub explanation: String,
     pub destructive: bool,
-    pub respond_to: oneshot::Sender<bool>,
+    /// Where the answer goes; taken by [`PendingConfirm::reply`].
+    pub(crate) respond_to: Option<ConfirmReply>,
+    /// A canary stage window (#705): the hosts in `radius` and which of
+    /// them the user left out. `None` for an ordinary confirmation.
+    pub(crate) stage: Option<StagePick>,
     /// Arbiter verdict label (`AGREE`, `MISMATCH`, …) when audit completed.
     pub audit_verdict: Option<String>,
     /// One-sentence arbiter reason (empty when `AGREE`).
@@ -194,7 +198,78 @@ pub struct PendingConfirm {
     pub chat_password: bool,
 }
 
+/// Where a confirmation's answer goes.
+#[derive(Debug)]
+pub(crate) enum ConfirmReply {
+    /// An ordinary window: approve or deny.
+    Bool(oneshot::Sender<bool>),
+    /// A canary stage window (#705): the approved hosts, or `None`.
+    Hosts(oneshot::Sender<Option<Vec<String>>>),
+}
+
+/// The host list of a canary stage window (#705): one flag per host of
+/// `PendingConfirm::radius`, and the host the arrows point at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StagePick {
+    pub(crate) excluded: Vec<bool>,
+    pub(crate) cursor: usize,
+}
+
+impl StagePick {
+    /// Every one of `n` hosts included, the cursor on the first.
+    pub(crate) fn new(n: usize) -> Self {
+        Self {
+            excluded: vec![false; n],
+            cursor: 0,
+        }
+    }
+
+    /// How many hosts stay included.
+    pub(crate) fn included(&self) -> usize {
+        self.excluded.iter().filter(|x| !**x).count()
+    }
+
+    /// Move the cursor by `delta`, within the list.
+    pub(crate) fn move_by(&mut self, delta: isize) {
+        let last = self.excluded.len().saturating_sub(1);
+        self.cursor = if delta < 0 {
+            self.cursor.saturating_sub(delta.unsigned_abs())
+        } else {
+            (self.cursor + delta.unsigned_abs()).min(last)
+        };
+    }
+
+    /// Leave out or bring back the host under the cursor.
+    pub(crate) fn toggle(&mut self) {
+        if let Some(flag) = self.excluded.get_mut(self.cursor) {
+            *flag = !*flag;
+        }
+    }
+}
+
 impl PendingConfirm {
+    /// Send the answer (once): for a stage window, the included hosts.
+    pub(crate) fn reply(&mut self, approved: bool) {
+        match self.respond_to.take() {
+            Some(ConfirmReply::Bool(tx)) => {
+                let _ = tx.send(approved);
+            }
+            Some(ConfirmReply::Hosts(tx)) => {
+                let hosts = approved.then(|| {
+                    let excluded = self.stage.as_ref().map(|s| s.excluded.as_slice()).unwrap_or(&[]);
+                    self.radius
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !excluded.get(*i).copied().unwrap_or(false))
+                        .map(|(_, h)| h.clone())
+                        .collect()
+                });
+                let _ = tx.send(hosts);
+            }
+            None => {}
+        }
+    }
+
     /// The body has rows that do not fit: scrolling keys move the dialog.
     pub(crate) fn scrolls(&self) -> bool {
         self.scroll_max > 0
@@ -443,7 +518,8 @@ impl PendingConfirm {
             command,
             explanation,
             destructive,
-            respond_to,
+            respond_to: Some(ConfirmReply::Bool(respond_to)),
+            stage: None,
             audit_verdict: None,
             audit_reason: String::new(),
             audit_model: None,
@@ -1386,8 +1462,8 @@ impl App {
         self.sync_confirm_mode();
 
         // Abort pending confirmation if any — toggle must not block.
-        if let Some(confirm) = self.pending_confirm.take() {
-            let _ = confirm.respond_to.send(false);
+        if let Some(mut confirm) = self.pending_confirm.take() {
+            confirm.reply(false);
             // The mode switch cancels the command rather than denying it
             // (#698 review): journal it as a user cancellation, not a denial.
             if let Some(audit) = &self.audit {
@@ -2052,11 +2128,20 @@ fn fleet_summary_markdown(
         members.len()
     );
     match view {
-        Some(view) => out.push_str(&format!(
-            "Last operation: `{}`  \n{}\n\n",
-            view.command.replace('`', "'").replace(['\r', '\n'], " "),
-            markdown_cell(&view.headline)
-        )),
+        Some(view) => {
+            out.push_str(&format!(
+                "Last operation: `{}`  \n{}\n\n",
+                view.command.replace('`', "'").replace(['\r', '\n'], " "),
+                markdown_cell(&view.headline)
+            ));
+            // A canary write (#705): its stage-1 verdict, before the table.
+            if let Some(canary) = &view.canary {
+                out.push_str(&format!(
+                    "Canary write: {}\n\n",
+                    markdown_cell(&canary.headline())
+                ));
+            }
+        }
         // A status without a view means an operation was started: saying no
         // command ran would be false — the note below says what happened.
         None if status.is_some() => {}
@@ -2098,6 +2183,11 @@ fn fleet_summary_markdown(
     out.push_str("| Host | State |\n|---|---|\n");
     for (index, member) in members.iter().enumerate() {
         let from_view = view.and_then(|view| {
+            // The canary of a write (#705) ran in stage 1, not in the
+            // comparison: its own verdict, not "skipped".
+            if let Some(canary) = view.canary.as_ref().filter(|c| &c.host == member) {
+                return Some(canary.state_cell());
+            }
             view.groups
                 .iter()
                 .find(|group| group.hosts.iter().any(|host| host == member))
@@ -3753,8 +3843,8 @@ impl App {
             token.cancel();
         }
         self.cancellation = None;
-        if let Some(confirm) = self.pending_confirm.take() {
-            let _ = confirm.respond_to.send(false);
+        if let Some(mut confirm) = self.pending_confirm.take() {
+            confirm.reply(false);
         }
         if self.terminal.is_some() {
             let sid = self.active_session().id;
@@ -5159,8 +5249,18 @@ impl App {
         }
 
         // Side panel (#431): ^J, and Esc/Up/Down while it is open. After
-        // the overlays, so an overlay's Esc stays the overlay's.
-        if self.handle_side_panel_key(&key) {
+        // the overlays, so an overlay's Esc stays the overlay's. A canary
+        // stage window's host picker comes first (#705 review).
+        let stage_pick_key = self.mode == AppMode::Confirming
+            && matches!(
+                key.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::Char(' ') | KeyCode::Char('x') | KeyCode::Char('ч')
+            )
+            && self
+                .pending_confirm
+                .as_ref()
+                .is_some_and(|p| p.stage.as_ref().is_some_and(|s| s.excluded.len() > 1));
+        if !stage_pick_key && self.handle_side_panel_key(&key) {
             return;
         }
 
@@ -5516,6 +5616,28 @@ impl App {
                 | KeyCode::Char('в')
                 | KeyCode::Char('т') => {
                     self.respond_to_confirmation(false);
+                }
+                // A canary stage window (#705): ↑/↓ pick a host, Space
+                // leaves it out or brings it back.
+                KeyCode::Up | KeyCode::Down
+                    if self
+                        .pending_confirm
+                        .as_ref()
+                        .is_some_and(|p| p.stage.as_ref().is_some_and(|s| s.excluded.len() > 1)) =>
+                {
+                    if let Some(stage) = self.pending_confirm.as_mut().and_then(|p| p.stage.as_mut()) {
+                        stage.move_by(if key.code == KeyCode::Up { -1 } else { 1 });
+                    }
+                }
+                KeyCode::Char(' ') | KeyCode::Char('x') | KeyCode::Char('ч')
+                    if self
+                        .pending_confirm
+                        .as_ref()
+                        .is_some_and(|p| p.stage.as_ref().is_some_and(|s| s.excluded.len() > 1)) =>
+                {
+                    if let Some(stage) = self.pending_confirm.as_mut().and_then(|p| p.stage.as_mut()) {
+                        stage.toggle();
+                    }
                 }
                 // Expand / collapse the fleet radius (#435).
                 KeyCode::Char('l') | KeyCode::Char('д') => {
@@ -6744,8 +6866,16 @@ impl App {
 
     /// Respond to a pending confirmation request.
     fn respond_to_confirmation(&mut self, approved: bool) {
-        if let Some(confirm) = self.pending_confirm.take() {
-            let _ = confirm.respond_to.send(approved);
+        // A stage window with every host left out (#705 review): approving
+        // it runs nothing, so it is a denial — to the agent and the journal.
+        let approved = approved
+            && !self
+                .pending_confirm
+                .as_ref()
+                .and_then(|p| p.stage.as_ref())
+                .is_some_and(|s| s.included() == 0);
+        if let Some(mut confirm) = self.pending_confirm.take() {
+            confirm.reply(approved);
             let tool = self
                 .pending_proposal
                 .as_ref()
@@ -6859,12 +6989,16 @@ impl App {
 
     /// Handle a TUI event (forwarded agent event or TUI-specific event).
     pub fn handle_agent_event(&mut self, event: TuiEvent) {
-        let is_confirm_request = matches!(&event, TuiEvent::ConfirmationRequest { .. });
+        let is_confirm_request = matches!(
+            &event,
+            TuiEvent::ConfirmationRequest { .. } | TuiEvent::StageConfirmationRequest { .. }
+        );
         let sid = match &event {
             TuiEvent::Agent { session_id, .. } => *session_id,
             TuiEvent::Shell { session_id, .. } => *session_id,
             TuiEvent::Thinking => self.sessions[self.active].id,
             TuiEvent::ConfirmationRequest { session_id, .. } => *session_id,
+            TuiEvent::StageConfirmationRequest { session_id, .. } => *session_id,
             TuiEvent::TransportChanged { session_id, .. } => *session_id,
             TuiEvent::TransportSwapFailed { session_id } => *session_id,
             TuiEvent::CwdChanged { session_id, .. } => *session_id,
@@ -7278,6 +7412,42 @@ impl App {
                 self.pending_confirm = Some(pending);
                 self.mode = AppMode::Confirming;
                 // Reset selection to safe default (Deny).
+                self.confirm_selected = false;
+            }
+            TuiEvent::StageConfirmationRequest {
+                session_id: _,
+                command,
+                explanation,
+                destructive,
+                hosts,
+                respond_to,
+            } => {
+                // A canary stage (#705): the radius is the stage's own hosts,
+                // listed, and the user may leave some out.
+                self.streaming = false;
+                auto_scroll = self.scroll == 0;
+                let (dummy, _) = oneshot::channel();
+                let mut pending =
+                    PendingConfirm::new(command.clone(), explanation, destructive, dummy);
+                pending.respond_to = Some(ConfirmReply::Hosts(respond_to));
+                if let Some(a) = self.pending_audit.take() {
+                    pending.audit_verdict = Some(a.verdict);
+                    pending.audit_reason = a.reason;
+                    pending.audit_model = a.arbiter_model;
+                    pending.audit_unavailable = a.unavailable;
+                }
+                pending.stage = Some(StagePick::new(hosts.len()));
+                pending.radius = hosts;
+                pending.radius_expanded = true;
+                pending.radius_kind = FleetRadiusKind::Hosts;
+                pending.proposal_id = self
+                    .pending_proposal
+                    .as_ref()
+                    .filter(|(cmd, _, _)| *cmd == command)
+                    .and(self.pending_proposal_id);
+                pending.chat_password = self.contains_chat_password(&pending.command);
+                self.pending_confirm = Some(pending);
+                self.mode = AppMode::Confirming;
                 self.confirm_selected = false;
             }
             TuiEvent::TransportChanged { .. } => {
@@ -7902,13 +8072,14 @@ fn fleet_intro(
     lines
 }
 
-/// The policy as the fleet intro states it. A canary group (#701) is named
-/// as such, but the fleet still runs behind the read-only transport until
-/// the canary gate lands — the line says so rather than promising writes.
+/// The policy as the fleet intro states it. A canary group (#705) writes in
+/// two stages, each confirmed on its own; reads work as in a read-only group.
 fn fleet_policy_label(policy: filar_core::HostGroupPolicy) -> &'static str {
     match policy {
         filar_core::HostGroupPolicy::ReadOnly => "read-only",
-        filar_core::HostGroupPolicy::Canary => "canary (writes not enabled yet, read-only)",
+        filar_core::HostGroupPolicy::Canary => {
+            "canary (a change runs on the canary host first, then on the rest — each stage confirmed)"
+        }
     }
 }
 
@@ -8900,14 +9071,104 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+    // ── Canary stage window (#705) ────────────────────────────────────
+
+    fn stage_window(
+        app: &mut App,
+        hosts: &[&str],
+    ) -> tokio::sync::oneshot::Receiver<Option<Vec<String>>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let sid = app.sessions[app.active].id;
+        app.handle_agent_event(TuiEvent::StageConfirmationRequest {
+            session_id: sid,
+            command: "systemctl restart nginx".into(),
+            explanation: "Canary write, stage 2 of 2".into(),
+            destructive: false,
+            hosts: hosts.iter().map(|h| h.to_string()).collect(),
+            respond_to: tx,
+        });
+        rx
+    }
+
+    fn press_key(app: &mut App, code: crossterm::event::KeyCode) {
+        app.handle_key(crossterm::event::KeyEvent::new(
+            code,
+            crossterm::event::KeyModifiers::empty(),
+        ));
+    }
+
     #[test]
-    fn fleet_policy_label_does_not_promise_canary_writes() {
-        // #701: the canary policy exists in the config, but the fleet still
-        // runs behind the read-only transport — the intro must say so.
+    fn a_stage_window_lists_its_hosts_and_lets_the_user_leave_some_out() {
+        use crossterm::event::KeyCode;
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        let mut rx = stage_window(&mut app, &["web-1", "web-3", "web-4"]);
+        assert_eq!(app.mode, AppMode::Confirming);
+        let p = app.pending_confirm.as_ref().unwrap();
+        assert_eq!(p.radius, ["web-1", "web-3", "web-4"], "the stage's own hosts, not the fleet");
+        assert!(p.radius_expanded, "the list is shown from the start");
+        press_key(&mut app, KeyCode::Down);
+        press_key(&mut app, KeyCode::Char(' '));
+        let stage = app.pending_confirm.as_ref().unwrap().stage.clone().unwrap();
+        assert_eq!(stage.excluded, [false, true, false]);
+        assert_eq!(stage.included(), 2);
+        press_key(&mut app, KeyCode::Char('y'));
+        assert_ne!(app.mode, AppMode::Confirming);
+        assert_eq!(rx.try_recv().unwrap(), Some(vec!["web-1".to_string(), "web-4".into()]));
+    }
+
+    #[test]
+    fn the_stage_picker_wins_over_an_open_side_panel() {
+        // #773 review: with the panel open, ↓ + Space still picks the host.
+        use crossterm::event::KeyCode;
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        app.side_panel.open = true;
+        let mut rx = stage_window(&mut app, &["web-1", "web-2"]);
+        press_key(&mut app, KeyCode::Down);
+        press_key(&mut app, KeyCode::Char(' '));
+        press_key(&mut app, KeyCode::Char('y'));
+        assert_eq!(rx.try_recv().unwrap(), Some(vec!["web-1".to_string()]));
+    }
+
+    #[test]
+    fn approving_a_stage_with_every_host_left_out_is_a_denial() {
+        // #773 review: nothing would run, so the agent and the journal
+        // both get a no.
+        use crossterm::event::KeyCode;
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        let mut rx = stage_window(&mut app, &["web-1", "web-2"]);
+        press_key(&mut app, KeyCode::Char(' '));
+        press_key(&mut app, KeyCode::Down);
+        press_key(&mut app, KeyCode::Char(' '));
+        press_key(&mut app, KeyCode::Char('y'));
+        assert_eq!(rx.try_recv().unwrap(), None);
+    }
+
+    #[test]
+    fn a_denied_stage_window_answers_none() {
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        let mut rx = stage_window(&mut app, &["web-2"]);
+        press_key(&mut app, crossterm::event::KeyCode::Char('n'));
+        assert_eq!(rx.try_recv().unwrap(), None);
+    }
+
+    #[test]
+    fn a_one_host_stage_has_no_exclusion_keys() {
+        use crossterm::event::KeyCode;
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        let mut rx = stage_window(&mut app, &["web-2"]);
+        press_key(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.pending_confirm.as_ref().unwrap().stage.as_ref().unwrap().included(), 1);
+        press_key(&mut app, KeyCode::Char('y'));
+        assert_eq!(rx.try_recv().unwrap(), Some(vec!["web-2".to_string()]));
+    }
+
+    #[test]
+    fn fleet_policy_label_names_the_staged_write() {
+        // #705: a canary group writes in two confirmed stages.
         assert_eq!(fleet_policy_label(filar_core::HostGroupPolicy::ReadOnly), "read-only");
         let canary = fleet_policy_label(filar_core::HostGroupPolicy::Canary);
         assert!(canary.starts_with("canary"), "{canary}");
-        assert!(canary.contains("read-only"), "{canary}");
+        assert!(canary.contains("each stage confirmed"), "{canary}");
     }
 
     #[test]
@@ -17450,6 +17711,27 @@ mod tests {
             "host output is not part of the summary"
         );
 
+        // A canary write (#705): the canary's verdict above the table and
+        // in its row, not "skipped"; no host output.
+        let mut canary_view = view.clone();
+        canary_view.canary = Some(filar_agent::fleet_canary::CanaryReport {
+            host: "app-1".into(),
+            command: "uname -r".into(),
+            stdout: "SAMPLE-OUTPUT".into(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            before: None,
+            after: None,
+            expected_after: None,
+            diff: None,
+            snapshot_matched: None,
+            verdict: filar_agent::fleet_canary::CanaryVerdict::Passed,
+        });
+        let md = fleet_summary_markdown("web", &members, &skipped, &[], Some(&canary_view), None);
+        assert!(md.contains("Canary write: Canary app-1: passed (exit 0)."), "{md}");
+        assert!(md.contains("| app-1 | canary, passed (exit 0) |"), "{md}");
+        assert!(!md.contains("SAMPLE-OUTPUT"), "{md}");
+
         // Before any operation every host is still listed.
         let md = fleet_summary_markdown("web", &members, &skipped, &[], None, None);
         assert!(md.contains("No command has been run"), "{md}");
@@ -17473,6 +17755,7 @@ mod tests {
             answering: 1,
             total: 3,
             running,
+            canary: false,
         };
         let md = |view: Option<&filar_agent::fleet_view::FleetView>, status: FleetStatus| {
             fleet_summary_markdown("web", &members, &[], &[], view, Some(&status))

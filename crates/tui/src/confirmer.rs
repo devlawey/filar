@@ -57,4 +57,31 @@ impl CommandConfirmer for TuiConfirmer {
             CoreError::Other("confirmation response channel closed".into())
         })
     }
+
+    /// A canary stage window (#705): the hosts are listed and the user may
+    /// leave some out.
+    async fn confirm_hosts(
+        &self,
+        command: &str,
+        explanation: &str,
+        destructive: bool,
+        hosts: &[String],
+    ) -> Result<Option<Vec<String>>> {
+        let (respond_tx, respond_rx) = oneshot::channel();
+        self.event_tx
+            .send(TuiEvent::StageConfirmationRequest {
+                session_id: self.session_id,
+                command: command.to_string(),
+                explanation: explanation.to_string(),
+                destructive,
+                hosts: hosts.to_vec(),
+                respond_to: respond_tx,
+            })
+            .map_err(|_| {
+                CoreError::Other("failed to send confirmation request to TUI".into())
+            })?;
+        respond_rx.await.map_err(|_| {
+            CoreError::Other("confirmation response channel closed".into())
+        })
+    }
 }

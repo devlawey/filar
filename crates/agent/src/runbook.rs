@@ -70,6 +70,10 @@ Write the procedure for the group, not for one machine:
   differences are expected) and what a problem looks like (which hosts differ, how).
 - Hosts that did not answer, were skipped or did not apply are an outcome to handle,
   not a failure of the procedure.
+- A change made as a canary write (\"Изменение во флоте: этап 1 / этап 2\" in the
+  transcript) is a step of its own: run it on one host of the group first, check the
+  canary's verdict (exit code, state snapshot), and only then on the rest; say which
+  canary result stops the procedure, and that nothing is rolled back automatically.
 Host names, addresses and accounts have already been replaced with <host> and <user>;
 refer to hosts as <host>, to the group as \"the group\", and never name a host.";
 
@@ -385,6 +389,9 @@ mod tests {
         assert!(p.contains("for the group, not for one machine"));
         assert!(p.contains("what counts as a divergence"));
         assert!(p.contains("never name a host"));
+        // #705: a canary write is a staged step of the procedure.
+        assert!(p.contains("canary write"));
+        assert!(p.contains("only then on the rest"));
     }
 
     /// Echoes the prompt and the transcript back, so a test sees exactly
