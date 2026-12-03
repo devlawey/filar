@@ -4732,7 +4732,7 @@ fn spawn_agent(
                 *held_for_sink.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg.clone());
                 return;
             }
-            if matches!(event, filar_agent::AgentEvent::FleetChanged { .. }) {
+            if marks_fleet_write(&event) {
                 fleet_wrote_in_sink.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             let _ = tx_for_sink.send(TuiEvent::Agent {
@@ -4815,7 +4815,7 @@ fn spawn_agent(
             let outcome = agent.run(&user_input, &history).await;
 
             let overflow = matches!(outcome, Err(CoreError::ContextOverflow(_)));
-            if overflow && fleet_wrote.load(std::sync::atomic::Ordering::SeqCst) {
+            if blocked_by_fleet_write(overflow, fleet_wrote.load(std::sync::atomic::Ordering::SeqCst)) {
                 let _ = tx.send(TuiEvent::Notice {
                     session_id: sid,
                     text: "The context window overflowed after a fleet write that may have reached \
@@ -5129,6 +5129,19 @@ fn spawn_kube_agent(
 ///   after the user had been told the history cannot be reduced further
 ///   (review of #390). Checked here rather than at the compaction itself so
 ///   the retry notice is not emitted either.
+/// Whether `event` says a canary fleet write stage was sent (#705): its
+/// trace is emitted before the stage runs, so a stage whose connection then
+/// failed counts too — the conservative side.
+fn marks_fleet_write(event: &filar_agent::AgentEvent) -> bool {
+    matches!(event, filar_agent::AgentEvent::FleetChanged { .. })
+}
+
+/// An overflow after a fleet write is not retried (#773 review): the retry
+/// rebuilds the history without the write and could propose it again.
+fn blocked_by_fleet_write(overflowed: bool, fleet_wrote: bool) -> bool {
+    overflowed && fleet_wrote
+}
+
 fn should_retry_after_overflow(
     overflowed: bool,
     already_retried: bool,
@@ -5321,6 +5334,21 @@ mod tests {
             1,
             "the stale executor is dropped with its connections"
         );
+    }
+
+    #[test]
+    fn an_overflow_after_a_fleet_write_is_never_retried() {
+        // #773 review: the stage trace marks the run before the stage runs,
+        // so both a completed write and one whose connection failed block
+        // the retry; a run without one keeps it.
+        let trace = filar_agent::AgentEvent::FleetChanged {
+            trace: "Изменение во флоте: этап 1 (канарейка) — `x` на web-2".into(),
+        };
+        assert!(marks_fleet_write(&trace));
+        assert!(!marks_fleet_write(&filar_agent::AgentEvent::Started));
+        assert!(blocked_by_fleet_write(true, true));
+        assert!(!blocked_by_fleet_write(true, false), "no write, the usual retry");
+        assert!(!blocked_by_fleet_write(false, true), "no overflow, nothing to block");
     }
 
     #[test]

@@ -63,6 +63,10 @@ const MAX_EXPANDED_SAMPLE_LINES: usize = 200;
 /// review); the rest is counted, not drawn.
 const MAX_CANARY_PANEL_ROWS: usize = 8;
 
+/// Rows of the comparison the canary block always leaves free (#773
+/// review), when the panel has them at all.
+const MIN_COMPARISON_ROWS: usize = 2;
+
 fn render_fleet_summary(f: &mut Frame, app: &App, area: Rect, glyphs: &Glyphs) {
     use filar_agent::fleet_view::GroupRole;
     if area.width == 0 || area.height == 0 {
@@ -88,43 +92,24 @@ fn render_fleet_summary(f: &mut Frame, app: &App, area: Rect, glyphs: &Glyphs) {
     let sep = glyphs.separator.repeat(width / glyphs.separator.width().max(1));
     // The canary stage of a write (#705): its verdict, snapshot diff and
     // output, above the comparison of the other hosts. Host text is
-    // sanitised like a sample.
-    if let Some(canary) = &view.canary {
-        head.push(Line::from(Span::styled(sep.clone(), app.theme.muted())));
+    // sanitised like a sample. Placed once the hint's height is known, so
+    // its size can leave the comparison room (#773 review).
+    let canary_rows: Option<(Style, Vec<String>)> = view.canary.as_ref().map(|canary| {
         let style = if canary.passed() {
             app.theme.success_fg()
         } else {
             Style::default().fg(app.theme.danger)
         };
-        // Bounded (#773 review): the header does not scroll, so host
-        // output must never crowd out the comparison below. The verdict
-        // comes first and is always kept.
-        let mut rows: Vec<(String, bool)> = Vec::new();
-        for (i, line) in canary.view_lines().iter().enumerate() {
-            let clean = sanitize_output(line).replace('\t', "    ");
-            for w in wrap_text(&clean, width.saturating_sub(2).max(1)) {
-                rows.push((w, i == 0));
-            }
-        }
-        // At most a third of the panel, so the comparison keeps the rest
-        // even on a short terminal (#773 review).
-        let budget = MAX_CANARY_PANEL_ROWS.min(area.height as usize / 3).max(1);
-        let hidden = rows.len().saturating_sub(budget);
-        rows.truncate(budget);
-        for (w, verdict) in rows {
-            head.push(Line::from(Span::styled(
-                format!(" {w}"),
-                if verdict { style } else { app.theme.dim() },
-            )));
-        }
-        if hidden > 0 {
-            head.push(Line::from(Span::styled(
-                format!(" … {hidden} more line(s) of the canary's output"),
-                app.theme.muted(),
-            )));
-        }
-    }
-    head.push(Line::from(Span::styled(sep.clone(), app.theme.muted())));
+        let rows = canary
+            .view_lines()
+            .iter()
+            .flat_map(|line| {
+                let clean = sanitize_output(line).replace('\t', "    ");
+                wrap_text(&clean, width.saturating_sub(2).max(1))
+            })
+            .collect();
+        (style, rows)
+    });
 
     // Body: one block of lines per selectable row, remembering where each
     // row starts so the selection can be scrolled into view.
@@ -250,6 +235,33 @@ fn render_fleet_summary(f: &mut Frame, app: &App, area: Rect, glyphs: &Glyphs) {
     .into_iter()
     .map(|row| Line::from(Span::styled(format!(" {row}"), app.theme.muted())))
     .collect();
+
+    // The canary block (#705): the verdict always; its details only as far
+    // as they leave the comparison at least `MIN_COMPARISON_ROWS` rows, and
+    // never more than `MAX_CANARY_PANEL_ROWS` (#773 review).
+    if let Some((style, rows)) = canary_rows {
+        head.push(Line::from(Span::styled(sep.clone(), app.theme.muted())));
+        // Fixed rows besides the details: the verdict, the "more" line and
+        // the closing separator.
+        let fixed = head.len() + 3 + hint.len() + MIN_COMPARISON_ROWS;
+        let room = (area.height as usize).saturating_sub(fixed);
+        let details = rows.len().saturating_sub(1);
+        let shown = details.min(room).min(MAX_CANARY_PANEL_ROWS.saturating_sub(1));
+        for (k, w) in rows.iter().take(1 + shown).enumerate() {
+            head.push(Line::from(Span::styled(
+                format!(" {w}"),
+                if k == 0 { style } else { app.theme.dim() },
+            )));
+        }
+        let hidden = details - shown;
+        if hidden > 0 {
+            head.push(Line::from(Span::styled(
+                format!(" … {hidden} more line(s) of the canary's report"),
+                app.theme.muted(),
+            )));
+        }
+    }
+    head.push(Line::from(Span::styled(sep.clone(), app.theme.muted())));
 
     // Scroll the body so the selected row's first line stays visible, then
     // by `PgUp`/`PgDn` on top — so an expanded answer taller than the panel
@@ -791,7 +803,7 @@ mod tests {
         let app = crate::app::test_fleet_app(view);
         let text = render(&app, 72, 24, Glyphs::detect());
         assert!(text.contains("Canary web-9: passed"), "the verdict stays: {text}");
-        assert!(text.contains("more line(s) of the canary"), "{text}");
+        assert!(text.contains("more line(s) of the canary's report"), "{text}");
         assert!(!text.contains("out-80"), "{text}");
         assert!(text.contains("web-1, web-2"), "the comparison is still drawn: {text}");
 
@@ -800,6 +812,11 @@ mod tests {
         let text = render(&app, 72, 14, Glyphs::detect());
         assert!(text.contains("Canary web-9: passed"), "{text}");
         assert!(text.contains("web-1, web-2"), "the comparison survives a short panel: {text}");
+
+        // Narrower and shorter still: a 56×12 panel (#773 review).
+        let text = render(&app, 56, 12, Glyphs::detect());
+        assert!(text.contains("Canary web-9: passed"), "{text}");
+        assert!(text.contains("web-1, web-2"), "the comparison survives 56×12: {text}");
     }
 
     #[test]
