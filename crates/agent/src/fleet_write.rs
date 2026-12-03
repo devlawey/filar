@@ -153,6 +153,18 @@ impl FleetWritePlan {
         })
     }
 
+    /// The same plan with `excluded` hosts dropped from stage 2 (#704):
+    /// the user may leave hosts out in the stage-2 window. The canary host
+    /// cannot be excluded — it already ran.
+    pub fn excluding(&self, excluded: &[String]) -> Result<Self> {
+        if excluded.contains(&self.canary_host) {
+            return Err(plan_error("the canary host cannot be excluded from its own plan".into()));
+        }
+        let mut plan = self.clone();
+        plan.rest.retain(|h| !excluded.contains(h));
+        Ok(plan)
+    }
+
     /// The command both stages run.
     pub fn command(&self) -> &str {
         &self.command
@@ -335,6 +347,15 @@ mod tests {
         let cmd = "echo x > /tmp/filar-name\\ ";
         let plan = FleetWritePlan::new(cmd, &group(None), &members(), None).unwrap();
         assert_eq!(plan.command(), cmd, "an escaped trailing space must survive");
+    }
+
+    #[test]
+    fn excluding_drops_hosts_from_stage_two_only() {
+        let plan = FleetWritePlan::new("rm -f /tmp/x", &group(None), &members(), None).unwrap();
+        let narrowed = plan.excluding(&["web-3".into(), "ghost".into()]).unwrap();
+        assert_eq!(narrowed.rest(), ["web-1"]);
+        assert_eq!(narrowed.canary_host(), "web-2");
+        assert!(plan.excluding(&["web-2".into()]).is_err(), "the canary cannot be excluded");
     }
 
     #[test]
