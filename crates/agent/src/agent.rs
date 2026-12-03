@@ -925,12 +925,15 @@ impl Agent {
             conversation,
             tool_name,
             &target_desc,
+            self.confirm_mode,
         )
         .await
     }
 
     /// [`run_command_audit`](Self::run_command_audit) with an explicit
-    /// target — a canary stage names its own hosts (#704).
+    /// target and effective mode — a canary stage names its own hosts and
+    /// runs under the tag-tightened fleet mode (#704).
+    #[allow(clippy::too_many_arguments)]
     async fn run_command_audit_for(
         &self,
         command: &str,
@@ -939,8 +942,9 @@ impl Agent {
         conversation: &[ChatMessage],
         tool_name: &str,
         target_desc: &str,
+        mode: CommandConfirmMode,
     ) -> Option<arbiter::AuditResult> {
-        if !self.arbiter_enabled || self.confirm_mode == CommandConfirmMode::Never {
+        if !self.arbiter_enabled || mode == CommandConfirmMode::Never {
             return None;
         }
         let Some(ref arbiter_llm) = self.arbiter_llm else {
@@ -4827,6 +4831,102 @@ mod tests {
             .await;
             assert!(r.asked.iter().all(|(_, _, destructive)| *destructive));
             assert!(proposals(&r.events).iter().all(|(_, _, d)| *d));
+        }
+
+        #[tokio::test]
+        async fn a_tag_tightened_never_runs_both_stages_under_the_tightened_mode() {
+            // #772 review: the tab is in `never`, a `prod` member lifts the
+            // fleet to `always`; the audits and proposals use that mode.
+            let prod = TagPolicy { tag: "prod".into(), confirm_mode: CommandConfirmMode::Always };
+            let r = run(
+                "systemctl restart nginx",
+                CommandConfirmMode::Never,
+                vec![Some(vec!["web-2"]), Some(vec!["web-1", "web-3"])],
+                vec![prod],
+            )
+            .await;
+            assert_eq!(r.asked.len(), 2);
+            let modes: Vec<CommandConfirmMode> = r
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    AgentEvent::CommandProposed { confirm_mode, .. } => Some(*confirm_mode),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(modes, [CommandConfirmMode::Always, CommandConfirmMode::Always]);
+            let audited = r
+                .events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::CommandAudited { .. }))
+                .count();
+            assert_eq!(audited, 2, "the arbiter audits under the tightened mode");
+        }
+
+        #[tokio::test]
+        async fn a_long_wait_is_refused_before_any_window() {
+            let r = run("sleep 600", CommandConfirmMode::Always, vec![], Vec::new()).await;
+            assert!(r.asked.is_empty());
+            assert!(r.hosts.is_empty());
+            assert!(!r.reply.is_empty() && !r.reply.contains("Canary"), "{}", r.reply);
+        }
+
+        #[test]
+        fn an_empty_expected_snapshot_is_kept() {
+            let spec = canary::snapshot_from_for_tests(&serde_json::json!({
+                "command": "x",
+                "snapshot_command": "ls /tmp/lock",
+                "expected_snapshot": "",
+            }))
+            .unwrap();
+            assert_eq!(spec.expected_after.as_deref(), Some(""));
+        }
+
+        #[tokio::test]
+        async fn an_expired_window_is_a_timeout_not_a_user_denial() {
+            struct Hanging;
+            #[async_trait::async_trait]
+            impl CommandConfirmer for Hanging {
+                async fn confirm(&self, _: &str, _: &str, _: bool) -> Result<bool> {
+                    std::future::pending().await
+                }
+            }
+            let log: Log = Arc::default();
+            let events: Arc<StdMutex<Vec<AgentEvent>>> = Arc::default();
+            let ev = Arc::clone(&events);
+            let agent = Agent::builder()
+                .llm(Arc::new(MockLlm::new(vec![
+                    ChatResponse::tool_calls("", vec![ToolCall {
+                        id: "call_1".into(),
+                        name: "run_command".into(),
+                        arguments: serde_json::json!({ "command": "systemctl restart nginx" }),
+                    }]),
+                    ChatResponse::text("Done."),
+                ])))
+                .executor(Arc::new(MockExecutor { last_command: StdMutex::new(String::new()) }))
+                .confirmer(Arc::new(Hanging))
+                .confirm_timeout(Duration::from_millis(20))
+                .event_sink(Arc::new(move |e| ev.lock().unwrap().push(e)))
+                .canary_fleet(canary_fleet(&log, Vec::new()))
+                .build()
+                .unwrap();
+            agent.run("go", &[]).await.unwrap();
+            let events = events.lock().unwrap();
+            assert!(events.iter().any(|e| matches!(e,
+                AgentEvent::CommandFinished { denied: true, output, .. } if output == "Confirmation timed out")));
+            assert!(log.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn a_canary_fleet_needs_the_executor_of_the_same_composition() {
+            let log: Log = Arc::default();
+            let built = canary_fleet(&log, Vec::new());
+            let other = fleet();
+            let err = match CanaryFleet::new(Arc::clone(&built.executor_for_tests()), &other, Vec::new()) {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("a foreign executor must be refused"),
+            };
+            assert!(err.contains("another composition"), "{err}");
         }
 
         #[test]

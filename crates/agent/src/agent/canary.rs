@@ -70,6 +70,13 @@ impl CanaryFleet {
                 fleet.group_name()
             )));
         }
+        // The windows describe `fleet`; the connections are the executor's
+        // own frozen composition — they must be the same operation.
+        if executor.built_from() != fleet.id() {
+            return Err(CoreError::Other(
+                "the fleet executor was built from another composition".into(),
+            ));
+        }
         Ok(Self {
             executor,
             group: fleet.group().clone(),
@@ -93,6 +100,11 @@ impl CanaryFleet {
                 self.member_tags.iter().map(Vec::as_slice),
             ),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn executor_for_tests(&self) -> Arc<FleetExecutor> {
+        Arc::clone(&self.executor)
     }
 
     fn canary_host(&self) -> &str {
@@ -171,12 +183,16 @@ fn snapshot_from(args: &serde_json::Value) -> Option<SnapshotSpec> {
     let expected_after = args
         .get(ARG_EXPECTED)
         .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .filter(|s| !s.trim().is_empty());
+        .map(str::to_string);
     Some(SnapshotSpec {
         command: command.to_string(),
         expected_after,
     })
+}
+
+#[cfg(test)]
+pub(super) fn snapshot_from_for_tests(args: &serde_json::Value) -> Option<SnapshotSpec> {
+    snapshot_from(args)
 }
 
 /// The time stamp of a trace line.
@@ -244,16 +260,29 @@ fn stage_two_explanation(
     text
 }
 
+/// The user's answer to a stage window.
+enum StageAnswer {
+    /// These hosts (a non-empty subset of the offered ones, in order).
+    Approved(Vec<String>),
+    /// The user said no.
+    Denied,
+    /// The window expired without an answer.
+    TimedOut,
+}
+
+/// The finish output and tool text of an expired stage window.
+const CONFIRM_TIMED_OUT: &str = "Confirmation timed out";
+
 impl Agent {
     /// Ask `confirmer` about one stage, under the confirmation timeout and
-    /// the turn's cancellation. `None` = denied (or timed out).
+    /// the turn's cancellation.
     async fn confirm_stage(
         &self,
         command: &str,
         explanation: &str,
         destructive: bool,
         hosts: &[String],
-    ) -> Result<Option<Vec<String>>> {
+    ) -> Result<StageAnswer> {
         let ask = self
             .confirmer
             .confirm_hosts(command, explanation, destructive, hosts);
@@ -263,21 +292,21 @@ impl Agent {
                     .await
                 {
                     Ok(answer) => answer?,
-                    Err(_) => None,
+                    Err(_) => return Ok(StageAnswer::TimedOut),
                 }
             }
             None => with_cancellation(self.cancellation.as_ref(), ask).await?,
         };
         // Only hosts that were offered, in their order; an empty list is a no.
-        Ok(answer
-            .map(|picked| {
-                hosts
-                    .iter()
-                    .filter(|h| picked.contains(h))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .filter(|picked| !picked.is_empty()))
+        let picked: Vec<String> = match answer {
+            Some(picked) => hosts.iter().filter(|h| picked.contains(h)).cloned().collect(),
+            None => Vec::new(),
+        };
+        Ok(if picked.is_empty() {
+            StageAnswer::Denied
+        } else {
+            StageAnswer::Approved(picked)
+        })
     }
 
     /// Run `fut` (a stage on the fleet executor) to its end. On the turn's
@@ -313,6 +342,7 @@ impl Agent {
         command: &str,
         explanation: &str,
         destructive: bool,
+        mode: CommandConfirmMode,
     ) {
         self.emit(AgentEvent::CommandProposed {
             proposal_id,
@@ -323,7 +353,7 @@ impl Agent {
                 name: tc.name.clone(),
                 arguments: tc.arguments.clone(),
             },
-            confirm_mode: self.confirm_mode,
+            confirm_mode: mode,
         });
     }
 
@@ -336,6 +366,48 @@ impl Agent {
             exit_code: exit,
             duration_ms: None,
         });
+    }
+
+    /// Stage 2 was not approved — denied or expired. The canary already
+    /// ran and stays changed; the trace and the tool text say so.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_two_refused(
+        &self,
+        tc: &ToolCall,
+        proposal_id: u64,
+        display_command: &str,
+        plan: &FleetWritePlan,
+        group: &str,
+        headline: &str,
+        timed_out: bool,
+        audit: Option<&arbiter::AuditResult>,
+    ) -> ChatMessage {
+        let command = plan.command();
+        info!(command, timed_out, "canary stage 2 not approved");
+        let output = if timed_out { CONFIRM_TIMED_OUT.to_string() } else { String::new() };
+        self.finish(proposal_id, display_command, output, true, None);
+        let how = if timed_out { "не подтверждён (истекло время)" } else { "отклонён" };
+        self.emit(AgentEvent::FleetChanged {
+            trace: format!(
+                "Изменение во флоте: этап 2 {how} — `{command}` выполнена только на канарейке {}, \
+                 остальные {} хост(ов) её не получили (группа {group}, {})",
+                plan.canary_host(),
+                plan.rest().len(),
+                now()
+            ),
+        });
+        let base = format!(
+            "{}: the command ran on the canary {} only and was not rolled back; the other hosts \
+             received nothing. {headline}",
+            if timed_out {
+                "Stage 2 confirmation timed out, treated as denied"
+            } else {
+                "Stage 2 denied by user"
+            },
+            plan.canary_host()
+        );
+        let text = if timed_out { base } else { arbiter::denial_message(&base, audit) };
+        ChatMessage::tool(&tc.id, text)
     }
 
     /// Both stages of a canary write (#704). See the module docs.
@@ -353,10 +425,20 @@ impl Agent {
         let command = parsed.command.as_str();
         let group = canary.group.name.clone();
         let destructive = crate::security::is_destructive(command);
+        // The tag-tightened fleet mode (#414) the gate let through — always
+        // or explain — is the mode of both stages, their audits included.
+        let mode = canary.gate_context(self.confirm_mode).confirm_mode;
 
         // ── Stage 1: the canary ──────────────────────────────────────
         let first = crate::agent::next_proposal_id();
         scores.note_proposal(first);
+        // A long wait is refused before any window, as on the ordinary
+        // path (#323): it would only burn the canary's deadline.
+        if let Some(msg) = crate::long_wait::reject_long_wait(command) {
+            self.propose(tc, first, &display_command, &parsed.explanation, destructive, mode);
+            self.finish(first, &display_command, msg.clone(), false, None);
+            return Ok(ChatMessage::tool(&tc.id, msg));
+        }
         let plan = match FleetWritePlan::new(
             command,
             &canary.group,
@@ -366,7 +448,7 @@ impl Agent {
             Ok(plan) => plan,
             Err(e) => {
                 // Nothing to ask about: the plan itself is refused.
-                self.propose(tc, first, &display_command, &parsed.explanation, destructive);
+                self.propose(tc, first, &display_command, &parsed.explanation, destructive, mode);
                 let reason = e.to_string();
                 self.emit(AgentEvent::CommandRefused {
                     proposal_id: first,
@@ -380,26 +462,37 @@ impl Agent {
         };
         let canary_target = vec![plan.canary_host().to_string()];
         let explanation = stage_one_explanation(&parsed.explanation, &plan, &group);
-        self.propose(tc, first, &display_command, &explanation, destructive);
+        self.propose(tc, first, &display_command, &explanation, destructive, mode);
         let target = format!("canary host {} of fleet group {group}", plan.canary_host());
         self.spawn_risk_score_for(scores, first, command, &explanation, target.clone());
         let audit = self
-            .run_command_audit_for(command, &explanation, destructive, conversation, &tc.name, &target)
+            .run_command_audit_for(
+                command, &explanation, destructive, conversation, &tc.name, &target, mode,
+            )
             .await;
-        if self
+        match self
             .confirm_stage(&display_command, &explanation, destructive, &canary_target)
             .await?
-            .is_none()
         {
-            info!(command, "canary stage 1 denied");
-            self.finish(first, &display_command, String::new(), true, None);
-            return Ok(ChatMessage::tool(
-                &tc.id,
-                arbiter::denial_message(
-                    "Stage 1 (canary) denied by user: nothing ran on any host. Try a different approach.",
-                    audit.as_ref(),
-                ),
-            ));
+            StageAnswer::Approved(_) => {}
+            StageAnswer::Denied => {
+                info!(command, "canary stage 1 denied");
+                self.finish(first, &display_command, String::new(), true, None);
+                return Ok(ChatMessage::tool(
+                    &tc.id,
+                    arbiter::denial_message(
+                        "Stage 1 (canary) denied by user: nothing ran on any host. Try a different approach.",
+                        audit.as_ref(),
+                    ),
+                ));
+            }
+            StageAnswer::TimedOut => {
+                self.finish(first, &display_command, CONFIRM_TIMED_OUT.into(), true, None);
+                return Ok(ChatMessage::tool(
+                    &tc.id,
+                    "Stage 1 (canary) confirmation timed out. Treating as denied: nothing ran on any host.",
+                ));
+            }
         }
         self.emit(AgentEvent::FleetChanged {
             trace: format!(
@@ -430,7 +523,7 @@ impl Agent {
         let second = crate::agent::next_proposal_id();
         scores.note_proposal(second);
         let explanation = stage_two_explanation(&parsed.explanation, &plan, &report, &group);
-        self.propose(tc, second, &display_command, &explanation, destructive);
+        self.propose(tc, second, &display_command, &explanation, destructive, mode);
         let target = format!(
             "fleet group {group}, {} host(s): {}",
             plan.rest().len(),
@@ -438,34 +531,19 @@ impl Agent {
         );
         self.spawn_risk_score_for(scores, second, command, &explanation, target.clone());
         let audit = self
-            .run_command_audit_for(command, &explanation, destructive, conversation, &tc.name, &target)
+            .run_command_audit_for(
+                command, &explanation, destructive, conversation, &tc.name, &target, mode,
+            )
             .await;
-        let Some(approved) = self
+        let answer = self
             .confirm_stage(&display_command, &explanation, destructive, plan.rest())
-            .await?
-        else {
-            info!(command, "canary stage 2 denied");
-            self.finish(second, &display_command, String::new(), true, None);
-            self.emit(AgentEvent::FleetChanged {
-                trace: format!(
-                    "Изменение во флоте: этап 2 отклонён — `{command}` выполнена только на канарейке {}, \
-                     остальные {} хост(ов) её не получили (группа {group}, {})",
-                    plan.canary_host(),
-                    plan.rest().len(),
-                    now()
-                ),
-            });
-            return Ok(ChatMessage::tool(
-                &tc.id,
-                arbiter::denial_message(
-                    &format!(
-                        "Stage 2 denied by user: the command ran on the canary {} only and was not \
-                         rolled back; the other hosts received nothing. {headline}",
-                        plan.canary_host()
-                    ),
-                    audit.as_ref(),
-                ),
-            ));
+            .await?;
+        let approved = match answer {
+            StageAnswer::Approved(hosts) => hosts,
+            denied_or_expired => {
+                let timed_out = matches!(denied_or_expired, StageAnswer::TimedOut);
+                return Ok(self.stage_two_refused(tc, second, &display_command, &plan, &group, &headline, timed_out, audit.as_ref()));
+            }
         };
         let excluded: Vec<String> = plan
             .rest()

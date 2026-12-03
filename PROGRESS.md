@@ -14860,3 +14860,11 @@ read-only группа не несла их в файле). Дефолт ост�
 Контракты: `CommandConfirmer` получил default-метод, `AgentEvent` — вариант `FleetChanged`
 (ENGINE_API). `CommandExecutor`/`LlmClient` не менялись.
 
+Ревью CodeRabbit (PR #772), все приняты: режим обоих этапов — ужесточённый тегами режим флота
+(в `CommandProposed` и в аудите арбитра; `run_command_audit_for` получил параметр режима);
+long-wait отклоняется до окна этапа 1; `CanaryFleet::new` проверяет `executor.built_from()`
+против операции; пустой `expected_snapshot` сохраняется; истёкшее окно этапа — «Confirmation
+timed out» (Cancelled/Policy в журнале), а не отказ пользователя, для этапа 2 — с trace;
+записи аудита этапов канарейки идут через `hold_or_emit` и ждут свой рейтинг; CHANGELOG
+уточнён: рейтинг и аудит — когда настроены.
+

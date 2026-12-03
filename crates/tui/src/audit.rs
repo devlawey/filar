@@ -1280,6 +1280,12 @@ impl AuditCollector {
                     };
                     record(&d.host, dec, src, exit, Some(note));
                 }
+                // A canary stage is rated like a single command (#704): its
+                // records wait for a rating still in flight. Read-only fleet
+                // runs are not rated and go out at once.
+                if view.canary.is_some() {
+                    return out.into_iter().flat_map(|rec| self.hold_or_emit(rec)).collect();
+                }
                 out
             }
         }
@@ -1911,6 +1917,43 @@ mod tests {
         assert!(records.iter().all(|r| r.proposal_id == Some(11)), "{records:?}");
         assert!(records.iter().all(|r| r.decision == AuditDecision::Approved));
         let _ = names;
+    }
+
+    /// A canary stage's records wait for the stage's rating (#772 review).
+    #[test]
+    fn a_canary_stage_record_waits_for_its_rating() {
+        use filar_agent::fleet_canary::{CanaryReport, CanaryVerdict};
+        let mut c = AuditCollector::with_scoring(true);
+        let group = filar_core::HostGroup {
+            name: "web".into(),
+            match_tags: vec!["web".into()],
+            ..Default::default()
+        };
+        let op = filar_core::FleetOperation::open(&group, &Vec::<filar_core::SshTarget>::new());
+        c.handle(proposed_fleet("1", 20, "systemctl restart nginx", op.id().as_u64()));
+        let report = CanaryReport {
+            host: "web-2".into(),
+            command: "systemctl restart nginx".into(),
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            before: None,
+            after: None,
+            expected_after: None,
+            diff: None,
+            snapshot_matched: None,
+            verdict: CanaryVerdict::Passed,
+        };
+        let held = c.handle(AuditInput::Fleet {
+            session_id: "1".into(),
+            view: FleetView::canary_only(op.reopen().id(), op.id(), report),
+            hosts: HashMap::new(),
+            confirm_mode: CommandConfirmMode::Always,
+        });
+        assert!(held.is_empty(), "held for the rating: {held:?}");
+        let released = c.handle(AuditInput::Scored { proposal_id: 20, safety_pct: Some(35) });
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].risk_score, Some(35));
     }
 
     /// A fleet view becomes one record per host: group members exited 0,
