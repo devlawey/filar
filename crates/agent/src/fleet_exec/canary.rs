@@ -255,6 +255,23 @@ impl FleetExecutor {
         let limit = op.max_parallel().max(1) as usize;
         let handles: Vec<_> = op.handles().collect();
 
+        // Stage 2's count includes the canary, which already answered; it is
+        // published before the hosts are connected, so a slow connection
+        // never leaves the bar on the finished canary stage (#773 review).
+        let operation = op.id();
+        let total = op.len();
+        let emit = |answering: usize, running: bool| {
+            if let Some(status) = &self.status {
+                status(crate::fleet_view::FleetStatus {
+                    operation,
+                    answering,
+                    total,
+                    running,
+                    canary: false,
+                });
+            }
+        };
+        emit(1, true);
         let wanted: Vec<(usize, filar_core::fleet_op::FleetTarget)> = op
             .members()
             .iter()
@@ -298,22 +315,7 @@ impl FleetExecutor {
                 None => not_asked.push((*handle, NotAsked::Skipped)),
             }
         }
-        // Stage 2's count includes the canary, which already answered.
-        let operation = op.id();
-        let total = op.len();
-        let emit = |answering: usize, running: bool| {
-            if let Some(status) = &self.status {
-                status(crate::fleet_view::FleetStatus {
-                    operation,
-                    answering,
-                    total,
-                    running,
-                    canary: false,
-                });
-            }
-        };
         let mut answering = 1;
-        emit(answering, true);
         let report = run_on_fleet_observed(&mut op, tasks.clone(), &cancel, &mut |_, run| {
             if matches!(run, crate::fleet_run::HostRun::Answered(_)) {
                 answering += 1;

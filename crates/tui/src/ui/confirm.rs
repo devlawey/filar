@@ -398,21 +398,33 @@ pub(crate) fn stage_lines(radius: &[String], stage: &crate::app::StagePick) -> (
     } else {
         format!("Runs on {n} host")
     };
-    let list = radius
-        .iter()
-        .enumerate()
-        .map(|(i, host)| {
-            let cursor = if n > 1 && i == stage.cursor { "› " } else { "" };
-            if stage.excluded.get(i).copied().unwrap_or(false) {
-                format!("{cursor}{host} (left out)")
-            } else {
-                format!("{cursor}{host}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    (header, Some(list))
+    // A window of hosts that follows the cursor (#773 review): the header
+    // has a few rows only, so a long list never hides the host Space acts on.
+    let start = stage
+        .cursor
+        .saturating_sub(STAGE_LIST_WINDOW / 2)
+        .min(n.saturating_sub(STAGE_LIST_WINDOW));
+    let end = (start + STAGE_LIST_WINDOW).min(n);
+    let mut parts: Vec<String> = Vec::new();
+    if start > 0 {
+        parts.push(format!("… {start} before"));
+    }
+    for (i, host) in radius.iter().enumerate().take(end).skip(start) {
+        let cursor = if n > 1 && i == stage.cursor { "› " } else { "" };
+        parts.push(if stage.excluded.get(i).copied().unwrap_or(false) {
+            format!("{cursor}{host} (left out)")
+        } else {
+            format!("{cursor}{host}")
+        });
+    }
+    if end < n {
+        parts.push(format!("{} more …", n - end));
+    }
+    (header, Some(parts.join(", ")))
 }
+
+/// Hosts a stage window lists at once around the cursor (#705).
+const STAGE_LIST_WINDOW: usize = 8;
 
 /// Rows the header above the command may wrap to: the fleet radius line or
 /// a pod tab's target line (`context … · namespace … · pod … · container …`),
@@ -1705,6 +1717,20 @@ mod tests {
         let text = dialog_text(&screen);
         assert!(text.contains("Runs on 2 of 3 hosts"), "{text}");
         assert!(text.contains("› web-3 (left out)"), "{text}");
+    }
+
+    #[test]
+    fn a_long_stage_list_follows_the_cursor() {
+        // #773 review: with 200 hosts, the host under the cursor is shown.
+        let hosts: Vec<String> = (1..=200).map(|i| format!("web-{i:03}")).collect();
+        let mut stage = crate::app::StagePick::new(200);
+        stage.cursor = 150;
+        let (_, list) = stage_lines(&hosts, &stage);
+        let list = list.unwrap();
+        assert!(list.contains("› web-151"), "{list}");
+        assert!(list.starts_with("… 146 before"), "{list}");
+        assert!(list.ends_with("46 more …"), "{list}");
+        assert!(!list.contains("web-001"), "{list}");
     }
 
     #[test]

@@ -4722,10 +4722,18 @@ fn spawn_agent(
 
         let tx_for_sink = tx.clone();
         let held_for_sink = Arc::clone(&held_error);
+        // A canary fleet write reached hosts in this run (#705 review): an
+        // overflow retry rebuilds the history without it and could offer
+        // the same change again as new work — so there is no retry then.
+        let fleet_wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fleet_wrote_in_sink = Arc::clone(&fleet_wrote);
         let sink: filar_agent::EventSink = Arc::new(move |event: filar_agent::AgentEvent| {
             if let filar_agent::AgentEvent::Error(msg) = &event {
                 *held_for_sink.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg.clone());
                 return;
+            }
+            if matches!(event, filar_agent::AgentEvent::FleetChanged { .. }) {
+                fleet_wrote_in_sink.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             let _ = tx_for_sink.send(TuiEvent::Agent {
                 session_id: sid,
@@ -4807,6 +4815,16 @@ fn spawn_agent(
             let outcome = agent.run(&user_input, &history).await;
 
             let overflow = matches!(outcome, Err(CoreError::ContextOverflow(_)));
+            if overflow && fleet_wrote.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = tx.send(TuiEvent::Notice {
+                    session_id: sid,
+                    text: "The context window overflowed after a fleet write reached hosts. Not \
+                           retrying, so the same change is not proposed again: see the \
+                           «Изменение во флоте» lines above, compact the history and continue."
+                        .to_string(),
+                });
+                break;
+            }
             if !should_retry_after_overflow(
                 overflow,
                 already_compacted,

@@ -59,6 +59,10 @@ const MAX_EXPANDED_SAMPLE_LINES: usize = 200;
 /// no value (`no contact`, `n/a`, `cancelled`, …) in a block of its own,
 /// so none of them is lost among the groups. Every mark comes with a word,
 /// and the ASCII glyph set draws the same table.
+/// Rows of the canary's report kept in the panel's fixed header (#773
+/// review); the rest is counted, not drawn.
+const MAX_CANARY_PANEL_ROWS: usize = 8;
+
 fn render_fleet_summary(f: &mut Frame, app: &App, area: Rect, glyphs: &Glyphs) {
     use filar_agent::fleet_view::GroupRole;
     if area.width == 0 || area.height == 0 {
@@ -92,14 +96,29 @@ fn render_fleet_summary(f: &mut Frame, app: &App, area: Rect, glyphs: &Glyphs) {
         } else {
             Style::default().fg(app.theme.danger)
         };
+        // Bounded (#773 review): the header does not scroll, so host
+        // output must never crowd out the comparison below. The verdict
+        // comes first and is always kept.
+        let mut rows: Vec<(String, bool)> = Vec::new();
         for (i, line) in canary.view_lines().iter().enumerate() {
             let clean = sanitize_output(line).replace('\t', "    ");
             for w in wrap_text(&clean, width.saturating_sub(2).max(1)) {
-                head.push(Line::from(Span::styled(
-                    format!(" {w}"),
-                    if i == 0 { style } else { app.theme.dim() },
-                )));
+                rows.push((w, i == 0));
             }
+        }
+        let hidden = rows.len().saturating_sub(MAX_CANARY_PANEL_ROWS);
+        rows.truncate(MAX_CANARY_PANEL_ROWS);
+        for (w, verdict) in rows {
+            head.push(Line::from(Span::styled(
+                format!(" {w}"),
+                if verdict { style } else { app.theme.dim() },
+            )));
+        }
+        if hidden > 0 {
+            head.push(Line::from(Span::styled(
+                format!(" … {hidden} more line(s) of the canary's output"),
+                app.theme.muted(),
+            )));
         }
     }
     head.push(Line::from(Span::styled(sep.clone(), app.theme.muted())));
@@ -746,6 +765,32 @@ mod tests {
         assert!(!text.contains("\u{1b}"), "host escapes are sanitised");
         assert!(text.contains("not compared:"), "the header survives the filtered canary: {text}");
         assert_eq!(text.matches("web-9").count(), 1, "the canary is listed once: {text}");
+    }
+
+    #[test]
+    fn a_long_canary_output_never_hides_the_comparison() {
+        // #773 review: the header is bounded; the rows below stay drawn.
+        use filar_agent::fleet_canary::{CanaryReport, CanaryVerdict};
+        let mut view = crate::app::test_fleet_view();
+        view.canary = Some(CanaryReport {
+            host: "web-9".into(),
+            command: "make install".into(),
+            stdout: (1..=80).map(|i| format!("out-{i}")).collect::<Vec<_>>().join("\n"),
+            stderr: String::new(),
+            exit_code: Some(0),
+            before: None,
+            after: None,
+            expected_after: None,
+            diff: None,
+            snapshot_matched: None,
+            verdict: CanaryVerdict::Passed,
+        });
+        let app = crate::app::test_fleet_app(view);
+        let text = render(&app, 72, 24, Glyphs::detect());
+        assert!(text.contains("Canary web-9: passed"), "the verdict stays: {text}");
+        assert!(text.contains("more line(s) of the canary"), "{text}");
+        assert!(!text.contains("out-80"), "{text}");
+        assert!(text.contains("web-1, web-2"), "the comparison is still drawn: {text}");
     }
 
     #[test]

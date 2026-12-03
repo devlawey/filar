@@ -5249,8 +5249,18 @@ impl App {
         }
 
         // Side panel (#431): ^J, and Esc/Up/Down while it is open. After
-        // the overlays, so an overlay's Esc stays the overlay's.
-        if self.handle_side_panel_key(&key) {
+        // the overlays, so an overlay's Esc stays the overlay's. A canary
+        // stage window's host picker comes first (#705 review).
+        let stage_pick_key = self.mode == AppMode::Confirming
+            && matches!(
+                key.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::Char(' ') | KeyCode::Char('x') | KeyCode::Char('ч')
+            )
+            && self
+                .pending_confirm
+                .as_ref()
+                .is_some_and(|p| p.stage.as_ref().is_some_and(|s| s.excluded.len() > 1));
+        if !stage_pick_key && self.handle_side_panel_key(&key) {
             return;
         }
 
@@ -6856,6 +6866,14 @@ impl App {
 
     /// Respond to a pending confirmation request.
     fn respond_to_confirmation(&mut self, approved: bool) {
+        // A stage window with every host left out (#705 review): approving
+        // it runs nothing, so it is a denial — to the agent and the journal.
+        let approved = approved
+            && !self
+                .pending_confirm
+                .as_ref()
+                .and_then(|p| p.stage.as_ref())
+                .is_some_and(|s| s.included() == 0);
         if let Some(mut confirm) = self.pending_confirm.take() {
             confirm.reply(approved);
             let tool = self
@@ -9096,6 +9114,33 @@ mod tests {
         press_key(&mut app, KeyCode::Char('y'));
         assert_ne!(app.mode, AppMode::Confirming);
         assert_eq!(rx.try_recv().unwrap(), Some(vec!["web-1".to_string(), "web-4".into()]));
+    }
+
+    #[test]
+    fn the_stage_picker_wins_over_an_open_side_panel() {
+        // #773 review: with the panel open, ↓ + Space still picks the host.
+        use crossterm::event::KeyCode;
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        app.side_panel.open = true;
+        let mut rx = stage_window(&mut app, &["web-1", "web-2"]);
+        press_key(&mut app, KeyCode::Down);
+        press_key(&mut app, KeyCode::Char(' '));
+        press_key(&mut app, KeyCode::Char('y'));
+        assert_eq!(rx.try_recv().unwrap(), Some(vec!["web-1".to_string()]));
+    }
+
+    #[test]
+    fn approving_a_stage_with_every_host_left_out_is_a_denial() {
+        // #773 review: nothing would run, so the agent and the journal
+        // both get a no.
+        use crossterm::event::KeyCode;
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        let mut rx = stage_window(&mut app, &["web-1", "web-2"]);
+        press_key(&mut app, KeyCode::Char(' '));
+        press_key(&mut app, KeyCode::Down);
+        press_key(&mut app, KeyCode::Char(' '));
+        press_key(&mut app, KeyCode::Char('y'));
+        assert_eq!(rx.try_recv().unwrap(), None);
     }
 
     #[test]
