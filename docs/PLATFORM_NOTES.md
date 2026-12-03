@@ -708,3 +708,29 @@ machine-local evidence and must not roam with a Windows profile.
 > name date is older than the cutoff; the current day's file and any
 > unparseable name are left untouched on all platforms.
 
+## WinRM / PowerShell remoting defaults (#706)
+
+Research findings for the future `WinrmExecutor`; see `docs/plans/WINRM.md` for
+the architecture and sources.
+
+| Platform | PowerShell remoting default | Setup implication |
+|----------|-----------------------------|-------------------|
+| Windows Server 2016+ | Usually enabled, subject to local policy | Verify the listener and session configuration; HTTPS is not automatically provisioned |
+| Windows 10/11 | Not enabled by default | Run `Enable-PSRemoting` elevated in Windows PowerShell 5.1 and account for firewall/network profile |
+
+- The default Windows PowerShell session configuration is
+  `Microsoft.PowerShell`, resource URI
+  `http://schemas.microsoft.com/powershell/Microsoft.PowerShell`. PowerShell 7
+  endpoints are separate and cannot be assumed to exist.
+- `winrm quickconfig` configures the WinRM service/listener/firewall; it is not
+  a substitute for enabling a disabled PowerShell session endpoint.
+- HTTP uses 5985 and HTTPS uses 5986. Basic and CredSSP are disabled on the
+  service by default. HTTPS requires a suitable trusted server certificate.
+- NTLM message sealing over HTTP protects ongoing communication but does not
+  authenticate server identity. Use Kerberos or verified HTTPS when server
+  identity is required; `TrustedHosts` only suppresses the identity error.
+
+**Pending validation:** these are documentation/source-review findings, not a
+completed interoperability run. Real Windows Server 2016+ and Windows 10/11
+checks for HTTP/HTTPS, auth, streaming, cancellation, timeouts, cwd persistence
+and reconnect remain manual acceptance coverage for #708.

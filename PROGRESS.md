@@ -14915,3 +14915,35 @@ DoD: прогон бинарника против docker-sshd в окружен�
 так же ведёт себя любое окно флота с радиусом (#435/#608), это общий вопрос минимальной
 высоты диалога, не этапа канарейки.
 
+
+## 2026-12-04 — #706: исследование WinRM/PSRP и контракт executor (веха 3.4.0)
+
+Сделано — только документация, production-код не менялся:
+- `docs/plans/WINRM.md` фиксирует source review `winrm-rs` 3.0.0, IronPosh,
+  `rust-winrm-client`/`librust-winrm`, официальные defaults Windows Server
+  2016+ и Windows 10/11, auth/TLS, WSMan Receive и stateful PSRP.
+- Выбран собственный `WinrmExecutor` в transport за feature `winrm`:
+  HTTP(S) → WSMan → PSRP, RunspacePool=1. Актуальные `winrm-rs` требуют Rust
+  новее MSRV 1.85 и не содержат полного PSRP; IronPosh не опубликован и сам
+  заявляет незрелость; GPL CLI-кандидаты не покрывают контракт.
+- Спроектированы `run`/`run_streaming`, stdout/stderr/exit mapping, cancel
+  через независимый Signal вне execution lock, timeout, Windows cwd и
+  внутренний reconnect. После неопределённого in-flight обрыва команда не
+  повторяется; при новом pool явно сообщается о потере SessionState.
+- CredSSP, Basic over HTTP, insecure TLS и автоматический retry in-flight
+  команды отклонены. Порядок #707 → #708 → #709 → #710 → #711 и риски
+  собственной PSRP-реализации записаны в плане.
+
+Контракты: публичный `CommandExecutor` не изменён; reconnect остаётся
+внутренней деталью WinRM. CHANGELOG не обновлён по прямому DoD #706
+(документация). Реальная Windows-матрица — ручная проверка будущего #708,
+не выполнялась в этом исследовании. Дальше — #707 (безопасный конфиг
+`[[winrm_targets]]`) после согласования решения.
+
+Ревью CodeRabbit (PR #774), все четыре замечания приняты: исправлены default
+session configuration `Microsoft.PowerShell` и её resource URI; `winrm
+quickconfig` больше не приравнивается к `Enable-PSRemoting`; NTLM sealing над
+HTTP явно отделён от server authentication (для HTTP+NTLM — предупреждение и
+подтверждение в #711); Server/client defaults внесены в
+`docs/PLATFORM_NOTES.md` с пометкой pending validation до ручной матрицы #708.
+Первый ai-review завершился `cancelled` по таймауту, замечаний не опубликовал.
