@@ -14947,3 +14947,28 @@ HTTP явно отделён от server authentication (для HTTP+NTLM — п
 подтверждение в #711); Server/client defaults внесены в
 `docs/PLATFORM_NOTES.md` с пометкой pending validation до ручной матрицы #708.
 Первый ai-review завершился `cancelled` по таймауту, замечаний не опубликовал.
+
+
+## 2026-12-04 — #707: безопасная конфигурация `[[winrm_targets]]` (веха 3.4.0)
+
+Сделано:
+- В `filar-core` добавлены `WinrmTarget`, `WinrmTransport`, `WinrmAuth`,
+  `WinrmPasswordSource`, `Config::winrm_targets` и `winrm_target(name)`.
+  Минимальная цель использует HTTP 5985, NTLM, keyring и timeout 60 секунд;
+  при `transport = "https"` и незаданном порте автоматически выбирается 5986.
+- Пароль не представлен полем вообще: конфиг хранит только источник `keyring`,
+  `env` или `secret_provider`. Для keyring/chain зафиксировано логическое имя
+  `winrm_target:<name>`, для env — `WINRM_PASSWORD`; TOML `password` отклоняется.
+  Сериализация и `Debug` содержат только selector, не значение секрета.
+- HTTPS не имеет insecure-режима: chain/hostname verification обязательны,
+  `ca_file` только добавляет приватный CA. Basic разрешён только с HTTPS;
+  `ca_file` с HTTP отклоняется. Неизвестные transport/auth/source и неверные
+  значения остальных полей сообщают имя цели и поле при `Config::load`.
+- Имена WinRM входят в общий namespace с SSH/Kubernetes, tags используют общий
+  `tag_policy_floor`. Семь новых тестов покрывают defaults, все поля и их
+  валидацию, pairwise конфликты имён, tag policies, round-trip, отказ от
+  `password`/`accept_invalid_certs`, сериализацию и `Debug`.
+- `CHANGELOG.md` и `docs/ENGINE_API.md` описывают публичный конфигурационный
+  контракт. Риск NTLM over HTTP (sealing не аутентифицирует сервер) явно
+  задокументирован; предупреждение/подтверждение остаётся в #711. Executor,
+  UI и `CommandExecutor` в #707 не меняются.
