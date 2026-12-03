@@ -1914,7 +1914,7 @@ impl KubeCluster {
 /// Reject a WinRM password before serde's `deny_unknown_fields` can produce a
 /// TOML error quoting its source line. This structural check does not depend on
 /// the wording of a serde or `toml` error and never includes the value.
-fn reject_winrm_password_values(value: &toml::Value) -> Result<()> {
+fn reject_winrm_password_values(value: &toml::Value) -> std::result::Result<(), String> {
     let Some(targets) = value.get("winrm_targets").and_then(toml::Value::as_array) else {
         return Ok(());
     };
@@ -1927,11 +1927,14 @@ fn reject_winrm_password_values(value: &toml::Value) -> Result<()> {
                 .get("name")
                 .and_then(toml::Value::as_str)
                 .filter(|name| !name.trim().is_empty())
-                .unwrap_or("<unnamed>");
-            return Err(CoreError::Config(format!(
+                .ok_or_else(|| {
+                    "winrm_targets: name must not be empty (while rejecting password)"
+                        .to_string()
+                })?;
+            return Err(format!(
                 "winrm_targets: \"{name}\": password: values are forbidden; \
                  use password_source = \"keyring\", \"env\" or \"secret_provider\""
-            )));
+            ));
         }
     }
     Ok(())
@@ -1956,7 +1959,12 @@ impl Config {
                 path.display()
             ))
         })?;
-        reject_winrm_password_values(&value)?;
+        reject_winrm_password_values(&value).map_err(|message| {
+            CoreError::Config(format!(
+                "failed to parse config file {}: {message}",
+                path.display()
+            ))
+        })?;
         let mut cfg: Self = toml::from_str(&contents).map_err(|e| {
             CoreError::Config(format!(
                 "failed to parse config file {}: {e}",
@@ -2477,9 +2485,18 @@ confirm_mode = "explain"
     #[test]
     fn winrm_target_rejects_password_values_and_insecure_tls_fields() {
         let err = winrm_err("password = \"do-not-store\"");
+        assert!(err.contains("failed to parse config file"), "{err}");
+        assert!(err.contains("config.toml"), "{err}");
         assert!(err.contains("password"), "{err}");
         assert!(err.contains("password_source"), "{err}");
         assert!(!err.contains("do-not-store"), "{err}");
+
+        let err = winrm_err_raw(
+            "[[winrm_targets]]\nname = \"  \"\nhost = \"win.example.com\"\n\
+             username = \"administrator\"\npassword = \"empty-name-secret\"\n",
+        );
+        assert!(err.contains("name must not be empty"), "{err}");
+        assert!(!err.contains("empty-name-secret"), "{err}");
 
         let err = winrm_err("accept_invalid_certs = true");
         assert!(err.contains("unknown field"), "{err}");
