@@ -838,7 +838,7 @@ struct WinrmTargetFields {
     #[serde(default)]
     host: String,
     #[serde(default)]
-    port: Option<u16>,
+    port: Option<i64>,
     #[serde(default)]
     transport: Option<String>,
     #[serde(default)]
@@ -885,7 +885,14 @@ impl TryFrom<WinrmTargetFields> for WinrmTarget {
                  \"{source_value}\" (expected keyring, env or secret_provider)"
             )
         })?;
-        let port = raw.port.unwrap_or_else(|| transport.default_port());
+        let port = raw
+            .port
+            .unwrap_or_else(|| i64::from(transport.default_port()));
+        let port = u16::try_from(port).map_err(|_| {
+            format!(
+                "winrm_targets: \"{label}\": port: must be between 1 and 65535"
+            )
+        })?;
         Ok(Self {
             name: raw.name,
             host: raw.host,
@@ -1915,8 +1922,19 @@ impl Config {
             ))
         })?;
         let mut cfg: Self = toml::from_str(&contents).map_err(|e| {
+            // TOML's full Display quotes the offending source line. For a
+            // rejected WinRM password that would return the secret value to
+            // logs or a UI, so keep only serde's field-level message. Every
+            // other parse error retains its normal line/column source snippet.
+            let message = if e.message().contains("unknown field `password`")
+                && e.message().contains("`password_source`")
+            {
+                e.message().to_string()
+            } else {
+                e.to_string()
+            };
             CoreError::Config(format!(
-                "failed to parse config file {}: {e}",
+                "failed to parse config file {}: {message}",
                 path.display()
             ))
         })?;
@@ -2399,6 +2417,8 @@ confirm_mode = "explain"
     fn winrm_target_validation_names_target_and_field() {
         let cases = [
             ("port = 0\n", "port"),
+            ("port = -1\n", "port"),
+            ("port = 70000\n", "port"),
             ("timeout_secs = 0\n", "timeout_secs"),
             ("transport = \"ftp\"\n", "transport"),
             ("auth = \"credssp\"\n", "auth"),
@@ -2431,10 +2451,18 @@ confirm_mode = "explain"
 
     #[test]
     fn winrm_target_rejects_password_values_and_insecure_tls_fields() {
-        for field in ["password = \"do-not-store\"", "accept_invalid_certs = true"] {
-            let err = winrm_err(field);
-            assert!(err.contains("unknown field"), "{field}: {err}");
-        }
+        let err = winrm_err("password = \"do-not-store\"");
+        assert!(err.contains("unknown field"), "{err}");
+        assert!(!err.contains("do-not-store"), "{err}");
+
+        let err = winrm_err("accept_invalid_certs = true");
+        assert!(err.contains("unknown field"), "{err}");
+
+        // Only the sensitive unknown-password error loses its source snippet.
+        // Ordinary type errors keep TOML's line and column context.
+        let err = winrm_err("port = \"not-a-port\"");
+        assert!(err.contains("at line"), "{err}");
+        assert!(err.contains("column"), "{err}");
     }
 
     #[test]
