@@ -82,17 +82,41 @@ fn render_fleet_summary(f: &mut Frame, app: &App, area: Rect, glyphs: &Glyphs) {
         head.push(Line::from(Span::styled(format!(" {l}"), app.theme.dim())));
     }
     let sep = glyphs.separator.repeat(width / glyphs.separator.width().max(1));
+    // The canary stage of a write (#705): its verdict, snapshot diff and
+    // output, above the comparison of the other hosts. Host text is
+    // sanitised like a sample.
+    if let Some(canary) = &view.canary {
+        head.push(Line::from(Span::styled(sep.clone(), app.theme.muted())));
+        let style = if canary.passed() {
+            app.theme.success_fg()
+        } else {
+            Style::default().fg(app.theme.danger)
+        };
+        for (i, line) in canary.view_lines().iter().enumerate() {
+            let clean = sanitize_output(line).replace('\t', "    ");
+            for w in wrap_text(&clean, width.saturating_sub(2).max(1)) {
+                head.push(Line::from(Span::styled(
+                    format!(" {w}"),
+                    if i == 0 { style } else { app.theme.dim() },
+                )));
+            }
+        }
+    }
     head.push(Line::from(Span::styled(sep.clone(), app.theme.muted())));
 
     // Body: one block of lines per selectable row, remembering where each
     // row starts so the selection can be scrolled into view.
     let mut body: Vec<Line> = Vec::new();
     let mut starts: Vec<usize> = Vec::with_capacity(rows.len());
-    if view.groups.is_empty() {
+    if view.groups.is_empty() && view.canary.is_none() {
         body.push(Line::from(Span::styled(" no host answered", app.theme.muted())));
     }
     for (i, row) in rows.iter().enumerate() {
-        if let SummaryRow::Dropped(0) = row {
+        // Before the first not-compared host (the canary's stage 2 may
+        // leave `Dropped(0)` out, #705).
+        if matches!(row, SummaryRow::Dropped(_))
+            && !rows[..i].iter().any(|r| matches!(r, SummaryRow::Dropped(_)))
+        {
             body.push(Line::from(Span::styled(" not compared:", app.theme.dim())));
         }
         starts.push(body.len());
@@ -684,6 +708,44 @@ mod tests {
         let text = render(&app, 72, 30, Glyphs::detect());
         assert!(text.contains("VERSION_ID=\"22.04\""), "{text}");
         assert!(text.contains("ID=ubuntu"), "{text}");
+    }
+
+    #[test]
+    fn a_canary_write_shows_the_canary_above_the_rest() {
+        // #705: the canary's verdict, diff and output head the panel; the
+        // canary is not listed again among the hosts not compared.
+        use filar_agent::fleet_canary::{CanaryReport, CanaryVerdict};
+        let mut view = crate::app::test_fleet_view();
+        view.canary = Some(CanaryReport {
+            host: "web-9".into(),
+            command: "systemctl restart nginx".into(),
+            stdout: "restarted\u{1b}[31m".into(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            before: Some("inactive".into()),
+            after: Some("active".into()),
+            expected_after: Some("active".into()),
+            diff: Some("- inactive\n+ active".into()),
+            snapshot_matched: Some(true),
+            verdict: CanaryVerdict::Passed,
+        });
+        view.dropped.insert(
+            0,
+            filar_agent::fleet_view::ViewDropped {
+                host: "web-9".into(),
+                state: filar_agent::fleet_result::HostState::Skipped,
+                exit_code: None,
+                reason: None,
+            },
+        );
+        let app = crate::app::test_fleet_app(view);
+        let text = render(&app, 72, 40, Glyphs::detect());
+        assert!(text.contains("Canary web-9: passed (exit 0, snapshot as expected)."), "{text}");
+        assert!(text.contains("+ active"), "{text}");
+        assert!(text.contains("restarted"), "{text}");
+        assert!(!text.contains("\u{1b}"), "host escapes are sanitised");
+        assert!(text.contains("not compared:"), "the header survives the filtered canary: {text}");
+        assert_eq!(text.matches("web-9").count(), 1, "the canary is listed once: {text}");
     }
 
     #[test]

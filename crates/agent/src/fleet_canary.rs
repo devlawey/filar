@@ -182,6 +182,19 @@ impl CanaryReport {
         }
     }
 
+    /// The canary host's state in one cell, for tables and exports (#705):
+    /// `canary, passed (exit 0)` or `canary, stopped: <reason>`.
+    pub fn state_cell(&self) -> String {
+        match &self.verdict {
+            CanaryVerdict::Passed => format!(
+                "canary, passed ({})",
+                self.exit_code
+                    .map_or_else(|| "no exit code".to_string(), |c| format!("exit {c}"))
+            ),
+            CanaryVerdict::Stopped(stop) => format!("canary, stopped: {}", stop.line()),
+        }
+    }
+
     /// The lines a person reads: the headline, the snapshots' diff and the
     /// command's output. Host text is shown as printed; the UI sanitises it.
     pub fn view_lines(&self) -> Vec<String> {

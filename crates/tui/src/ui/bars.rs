@@ -371,6 +371,8 @@ fn fleet_segment(
     glyphs: &Glyphs,
 ) -> (String, String) {
     let count = match status {
+        // Stage 1 of a canary write (#705): only the canary is asked.
+        Some(st) if st.canary => format!("canary {}/{}", st.answering, st.total),
         Some(st) => format!("{}/{}", st.answering, st.total),
         None => format!("?/{total}"),
     };
@@ -871,6 +873,7 @@ mod tests {
             answering: 8,
             total: 12,
             running: false,
+            canary: false,
         };
         assert_eq!(
             fleet_segment(
@@ -1182,6 +1185,7 @@ mod tests {
             answering,
             total: 3,
             running,
+            canary: false,
         }
     }
 
@@ -1309,6 +1313,28 @@ mod tests {
         );
         assert!(live.is_ascii(), "{live}");
         assert_eq!(live, " - 11/12 live");
+    }
+
+    #[test]
+    fn a_canary_stage_reads_canary_then_fleet() {
+        // #705: `canary 1/12` while stage 1 runs, `12/12` after stage 2.
+        let segment = |answering, canary| {
+            fleet_segment(
+                "web",
+                12,
+                crate::app::FleetRadiusKind::Hosts,
+                Some(filar_agent::fleet_view::FleetStatus {
+                    answering,
+                    total: 12,
+                    canary,
+                    ..fleet_status(0, false)
+                }),
+                &Glyphs::ASCII,
+            )
+            .1
+        };
+        assert_eq!(segment(1, true), " - canary 1/12 live");
+        assert_eq!(segment(12, false), " - 12/12 live");
     }
 
     #[test]

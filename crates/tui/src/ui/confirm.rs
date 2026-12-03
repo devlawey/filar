@@ -88,6 +88,7 @@ pub(crate) fn render_confirm_modal(f: &mut Frame, app: &mut App, area: Rect) {
     let radius_expanded = confirm.radius_expanded;
     let radius_kind = confirm.radius_kind;
     let radius_context = confirm.radius_context.clone();
+    let stage = confirm.stage.clone();
     let kube_fleet = app.in_kube_fleet();
     // Only a cluster tab runs `k8s_*` API tools; a pod tab's commands are
     // shell commands, whatever they are called (#565 review).
@@ -173,12 +174,15 @@ pub(crate) fn render_confirm_modal(f: &mut Frame, app: &mut App, area: Rect) {
     let empty_rows = 1; // separator line before buttons
     // The header line above the command: the fleet radius, or in a pod tab
     // its target. Never truncated away (see `build_modal_lines`).
-    let header = radius_lines(
-        &radius,
-        radius_kind,
-        radius_context.as_deref(),
-        radius_expanded,
-    )
+    let header = stage
+        .as_ref()
+        .map(|stage| stage_lines(&radius, stage))
+        .or_else(|| radius_lines(
+            &radius,
+            radius_kind,
+            radius_context.as_deref(),
+            radius_expanded,
+        ))
     .or_else(|| pod_target.clone().map(|line| (line, None)))
     // A runbook replay step (#669): which step and its rating in the runbook.
     .or_else(|| replay.clone().map(|(line, _)| (line, None)));
@@ -279,10 +283,14 @@ pub(crate) fn render_confirm_modal(f: &mut Frame, app: &mut App, area: Rect) {
     } else if pod_target.is_some() && radius.is_empty() {
         " Confirm command in pod ".to_string()
     } else {
-        match radius.len() {
+        // A canary stage counts the hosts still included (#705).
+        let n = stage.as_ref().map_or(radius.len(), |s| s.included());
+        let what = if stage.is_some() { "canary stage" } else { "command" };
+        match n {
+            0 if stage.is_some() => " Canary stage: every host left out ".to_string(),
             0 => " Confirm command ".to_string(),
-            1 => " Confirm command on 1 host ".to_string(),
-            n => format!(" Confirm command on {n} hosts "),
+            1 => format!(" Confirm {what} on 1 host "),
+            n => format!(" Confirm {what} on {n} hosts "),
         }
     };
 
@@ -375,6 +383,35 @@ fn radius_lines(
         kind.noun(radius.len())
     );
     Some((header, expanded.then(|| radius.join(", "))))
+}
+
+/// The header and host list of a canary stage window (#705): how many of
+/// the listed hosts stay included, and the list with the cursor (`›`) and
+/// the hosts left out marked.
+pub(crate) fn stage_lines(radius: &[String], stage: &crate::app::StagePick) -> (String, Option<String>) {
+    let n = radius.len();
+    let included = stage.included();
+    let header = if n > 1 {
+        format!(
+            "Runs on {included} of {n} hosts — ↑↓ choose, Space: leave out / bring back"
+        )
+    } else {
+        format!("Runs on {n} host")
+    };
+    let list = radius
+        .iter()
+        .enumerate()
+        .map(|(i, host)| {
+            let cursor = if n > 1 && i == stage.cursor { "› " } else { "" };
+            if stage.excluded.get(i).copied().unwrap_or(false) {
+                format!("{cursor}{host} (left out)")
+            } else {
+                format!("{cursor}{host}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    (header, Some(list))
 }
 
 /// Rows the header above the command may wrap to: the fleet radius line or
@@ -1647,6 +1684,27 @@ mod tests {
                 (end > start).then(|| row[start + '│'.len_utf8()..end].trim_end().to_string())
             })
             .collect::<String>()
+    }
+
+    #[test]
+    fn a_stage_window_shows_how_many_hosts_stay_and_who_is_left_out() {
+        // #705: a canary stage lists its hosts; the title counts the ones
+        // still included.
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        let mut p = pending("systemctl restart nginx", false);
+        p.radius = vec!["web-1".into(), "web-3".into(), "web-4".into()];
+        p.radius_expanded = true;
+        let mut stage = crate::app::StagePick::new(3);
+        stage.excluded[1] = true;
+        stage.cursor = 1;
+        p.stage = Some(stage);
+        app.pending_confirm = Some(p);
+        app.mode = AppMode::Confirming;
+        let screen = render_confirm(&mut app, 100, 30);
+        assert!(screen.contains("Confirm canary stage on 2 hosts"), "{screen}");
+        let text = dialog_text(&screen);
+        assert!(text.contains("Runs on 2 of 3 hosts"), "{text}");
+        assert!(text.contains("› web-3 (left out)"), "{text}");
     }
 
     #[test]

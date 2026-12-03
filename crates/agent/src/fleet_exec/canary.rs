@@ -130,11 +130,28 @@ impl FleetExecutor {
             .ok_or_else(|| CoreError::Other("canary host has no credentials".into()))?;
         let (_current, cancel) = self.begin_run();
         let deadline = self.fleet.per_host_timeout();
+        // The status bar (#705): `canary 0/N` while the canary runs, then
+        // `canary 1/N` when it answered — N is the whole fleet.
+        let operation = self.fleet.reopen().id();
+        let total = self.fleet.len();
+        let emit = |answering: usize, running: bool| {
+            if let Some(status) = &self.status {
+                status(crate::fleet_view::FleetStatus {
+                    operation,
+                    answering,
+                    total,
+                    running,
+                    canary: true,
+                });
+            }
+        };
+        emit(0, true);
         let report = self
             .canary_stage(plan, connect, target, deadline, &cancel)
             .await;
+        emit(usize::from(report.exit_code.is_some()), false);
         if let Some(observer) = &self.observer {
-            observer(FleetView::canary_only(self.fleet.reopen().id(), self.source, report.clone()));
+            observer(FleetView::canary_only(operation, self.source, report.clone()));
         }
         Ok(report)
     }
@@ -281,7 +298,31 @@ impl FleetExecutor {
                 None => not_asked.push((*handle, NotAsked::Skipped)),
             }
         }
-        let report = run_on_fleet_observed(&mut op, tasks.clone(), &cancel, &mut |_, _| {}).await?;
+        // Stage 2's count includes the canary, which already answered.
+        let operation = op.id();
+        let total = op.len();
+        let emit = |answering: usize, running: bool| {
+            if let Some(status) = &self.status {
+                status(crate::fleet_view::FleetStatus {
+                    operation,
+                    answering,
+                    total,
+                    running,
+                    canary: false,
+                });
+            }
+        };
+        let mut answering = 1;
+        emit(answering, true);
+        let report = run_on_fleet_observed(&mut op, tasks.clone(), &cancel, &mut |_, run| {
+            if matches!(run, crate::fleet_run::HostRun::Answered(_)) {
+                answering += 1;
+                emit(answering, true);
+            }
+        })
+        .await;
+        emit(answering, false);
+        let report = report?;
         let mut result = OperationResult::build(&op, &report, &not_asked)?;
         let registry = PreprocessorRegistry::with_builtins();
         let table = fold(&check, &tasks, &report, &mut result, &registry)?;

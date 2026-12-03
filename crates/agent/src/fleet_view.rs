@@ -38,6 +38,9 @@ pub struct FleetStatus {
     pub total: usize,
     /// Whether the operation is still running.
     pub running: bool,
+    /// Stage 1 of a canary write (#705): only the canary host is being
+    /// asked; the status bar says `canary` instead of `fleet`.
+    pub canary: bool,
 }
 
 /// Longest sample kept per group, in characters. The panel shows a line

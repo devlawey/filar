@@ -50,9 +50,16 @@ pub enum SummaryRow {
 /// Selectable rows of a fleet summary: every group, then every host that
 /// has no value — listed apart, so "no contact" or "n/a" is never lost.
 pub fn summary_rows(view: &filar_agent::fleet_view::FleetView) -> Vec<SummaryRow> {
+    // A canary's stage 2 (#705) lists the canary as not asked; it has its
+    // own section above, so it is not a row of its own here.
+    let canary = view.canary.as_ref().map(|c| c.host.as_str());
     (0..view.groups.len())
         .map(SummaryRow::Group)
-        .chain((0..view.dropped.len()).map(SummaryRow::Dropped))
+        .chain(
+            (0..view.dropped.len())
+                .filter(|d| Some(view.dropped[*d].host.as_str()) != canary)
+                .map(SummaryRow::Dropped),
+        )
         .collect()
 }
 

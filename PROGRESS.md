@@ -14868,3 +14868,31 @@ timed out» (Cancelled/Policy в журнале), а не отказ польз�
 записи аудита этапов канарейки идут через `hold_or_emit` и ждут свой рейтинг; CHANGELOG
 уточнён: рейтинг и аудит — когда настроены.
 
+## 2026-12-03 — #705: UI канареечного прогона во флоте (веха 3.3.0)
+
+Сделано — путь записи canary-группы включён в продукте:
+- Runner: для флота с `policy = "canary"` `fleet_executor_for` добавляет
+  `fleet_write_connector` (тот же SSH без `ReadOnlyExecutor`; `with_write_connector`
+  отказывает не-canary группе), строит `CanaryFleet::new(exec, fleet, app.tag_policies)` и
+  передаёт в `spawn_agent` → `AgentBuilder::canary_fleet`. Read-only флот не изменился.
+- Окна этапов: `TuiConfirmer::confirm_hosts` → `TuiEvent::StageConfirmationRequest`;
+  `PendingConfirm` получил `respond_to: Option<ConfirmReply>` (Bool / Hosts) и
+  `stage: Option<StagePick>`. Радиус окна — хосты этапа, список раскрыт; при >1 хосте
+  `↑/↓` — курсор, `Space`/`x`/`ч` — исключить/вернуть; заголовок «Confirm canary stage on
+  N hosts» считает включённые; `y` отвечает включёнными, пусто = отказ.
+- Статус-бар: `FleetStatus.canary` — `canary 0/12` → `canary 1/12` на этапе 1, на этапе 2
+  счёт включает уже ответившую канарейку → `12/12`.
+- Side panel: над таблицей — `CanaryReport::view_lines()` (санитизированы), канарейка не
+  дублируется строкой `skipped` среди «not compared».
+- Ctrl+S: «Canary write: <headline>» и состояние канарейки в таблице
+  (`CanaryReport::state_cell`), без вывода хоста. Runbook флота: в `FLEET_RUNBOOK_PROMPT`
+  канареечная запись — отдельный шаг (сначала один хост, проверить вердикт, потом остальные,
+  ничего не откатывается) — изменение промпта, label `needs-eval`.
+- Вступление флота для canary-группы больше не говорит «read-only»: запись — двумя
+  подтверждёнными этапами. Во вкладках члены canary-группы по-прежнему только читают
+  (`is_read_only_target`, #701) — осознанно: запись в такой группе идёт через этапы.
+- USER_GUIDE 4.8: раздел «Канареечная запись». PLATFORM_NOTES — расхождений не найдено.
+
+DoD: прогон бинарника против docker-sshd в окружении агента невозможен (нет docker и
+управления терминалом) — ручной сценарий в PR. Веха 3.3.0 закрыта по коду; дальше релиз.
+

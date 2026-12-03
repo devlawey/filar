@@ -1799,6 +1799,30 @@ fn fleet_connector(command_timeout: Duration) -> filar_agent::fleet_exec::HostCo
     })
 }
 
+/// How a canary group's staged write reaches one host (#705): the same SSH
+/// transport as [`fleet_connector`] **without** the read-only wrapper.
+/// Handed only to a canary group's executor
+/// ([`FleetExecutor::with_write_connector`](filar_agent::fleet_exec::FleetExecutor::with_write_connector)
+/// refuses any other), and used only after a stage was approved.
+fn fleet_write_connector(command_timeout: Duration) -> filar_agent::fleet_exec::HostConnector {
+    Arc::new(move |target: filar_core::FleetTarget| {
+        Box::pin(async move {
+            let filar_core::FleetTarget::Ssh(target) = target else {
+                return Err(CoreError::Other(
+                    "canary writes support SSH fleet members only".into(),
+                ));
+            };
+            let ssh = SshExecutor::connect_with_provider(
+                &target,
+                ssh_transport_config(command_timeout),
+                Arc::new(StaticSecretProvider::new()),
+            )
+            .await?;
+            Ok(Arc::new(ssh) as Arc<dyn CommandExecutor>)
+        })
+    })
+}
+
 /// The group-level executor for the fleet session `sid` (#435).
 ///
 /// Reused only while it was built from this very `fleet` operation: an entry
@@ -1815,6 +1839,8 @@ fn fleet_executor_for(
     fleet: &filar_core::FleetOperation,
     credentials: &filar_agent::fleet_creds::FleetCredentials,
     connector: impl FnOnce() -> filar_agent::fleet_exec::HostConnector,
+    // The writing connector of a canary group (#705); ignored otherwise.
+    write_connector: impl FnOnce() -> filar_agent::fleet_exec::HostConnector,
     observer: impl FnOnce() -> Option<(
         filar_agent::fleet_exec::FleetObserver,
         filar_agent::fleet_exec::FleetStatusObserver,
@@ -1830,6 +1856,9 @@ fn fleet_executor_for(
             )?;
             if let Some((view, status)) = observer() {
                 exec = exec.with_observer(view).with_status(status);
+            }
+            if fleet.policy() == filar_core::HostGroupPolicy::Canary {
+                exec = exec.with_write_connector(write_connector())?;
             }
             let exec = Arc::new(exec);
             map.insert(sid, Arc::clone(&exec));
@@ -2853,6 +2882,7 @@ async fn run_app(
                         let sid = app.sessions[app.active].id;
                         let in_fleet = app.in_fleet();
                         let session = &app.sessions[app.active];
+                        let mut canary: Option<filar_agent::CanaryFleet> = None;
                         let (agent_exec, is_local, ssh_info) = if let (Some(fleet), Some(creds)) =
                             (session.fleet.as_ref(), session.fleet_credentials.as_ref())
                         {
@@ -2865,6 +2895,7 @@ async fn run_app(
                                 fleet,
                                 creds,
                                 || fleet_connector(command_timeout),
+                                || fleet_write_connector(command_timeout),
                                 // The view goes straight to this fleet's panel,
                                 // on the UI's own event — never through the agent.
                                 || {
@@ -2885,6 +2916,23 @@ async fn run_app(
                                     app.push_error(format!("Fleet not ready: {e}"));
                                     continue;
                                 }
+                            };
+                            // A canary group (#705): the agent gets the staged
+                            // write path over this very executor.
+                            canary = if fleet.policy() == filar_core::HostGroupPolicy::Canary {
+                                match filar_agent::CanaryFleet::new(
+                                    Arc::clone(&exec),
+                                    fleet,
+                                    app.tag_policies.clone(),
+                                ) {
+                                    Ok(c) => Some(c),
+                                    Err(e) => {
+                                        app.push_error(format!("Fleet not ready: {e}"));
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                None
                             };
                             let info = format!("fleet {} ({} hosts)", fleet.group_name(), fleet.len());
                             (exec as Arc<dyn CommandExecutor>, false, Some(info))
@@ -2973,6 +3021,7 @@ async fn run_app(
                             app.active_session().compaction_exhausted,
                             pending_compaction,
                             in_fleet,
+                            canary,
                             app.pod_agent_target(),
                             config.log_sources.clone(),
                             app.replay_runs.get(&sid).is_some_and(|r| {
@@ -4647,6 +4696,8 @@ fn spawn_agent(
     // The run is the fleet's (#435): `executor` is the group-level one and
     // the agent gets the fleet tool set, prompt and gate.
     fleet: bool,
+    // A canary group's staged write path (#705); `None` = read-only fleet.
+    canary: Option<filar_agent::CanaryFleet>,
     // A pod tab (#565): `executor` is the pod's shell and the agent gets the
     // pod prompt, arbiter context and safety target.
     pod_target: Option<filar_agent::KubePodTarget>,
@@ -4734,6 +4785,9 @@ fn spawn_agent(
                 .session_id(sid.0.to_string())
                 .fleet(fleet)
                 .runbook_replay(runbook_replay);
+            if let Some(canary) = canary.clone() {
+                builder = builder.canary_fleet(canary);
+            }
 
             let agent = match builder.build() {
                 Ok(a) => a,
@@ -5221,9 +5275,9 @@ mod tests {
         let web = filar_core::FleetOperation::open(&group("web"), &targets);
         let web_creds = creds(&web);
         let first =
-            fleet_executor_for(&mut map, sid, &web, &web_creds, connector, || None).expect("web");
+            fleet_executor_for(&mut map, sid, &web, &web_creds, connector, connector, || None).expect("web");
         let again =
-            fleet_executor_for(&mut map, sid, &web, &web_creds, connector, || None).expect("web");
+            fleet_executor_for(&mut map, sid, &web, &web_creds, connector, connector, || None).expect("web");
         assert!(
             Arc::ptr_eq(&first, &again),
             "same fleet: connections are kept"
@@ -5233,11 +5287,11 @@ mod tests {
         // gets its own executor over its own composition.
         let db = filar_core::FleetOperation::open(&group("db"), &targets);
         assert!(
-            fleet_executor_for(&mut map, sid, &db, &web_creds, connector, || None).is_err(),
+            fleet_executor_for(&mut map, sid, &db, &web_creds, connector, connector, || None).is_err(),
             "another fleet's credentials are refused"
         );
         let swapped =
-            fleet_executor_for(&mut map, sid, &db, &creds(&db), connector, || None).expect("db");
+            fleet_executor_for(&mut map, sid, &db, &creds(&db), connector, connector, || None).expect("db");
         assert!(!Arc::ptr_eq(&first, &swapped));
         assert_eq!(
             swapped.radius(),
