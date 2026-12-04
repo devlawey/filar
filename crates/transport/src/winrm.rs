@@ -123,11 +123,18 @@ impl ActiveCommand {
             retire_session(&self.session);
             return;
         };
-        let stopping = self.session.stopping.clone().try_lock_owned().ok();
+        // Take the lock synchronously when it is free: the spawned task may
+        // not be polled before the next command reaches `ensure_session`.
+        // If another cleanup holds it, queue behind it inside the task — the
+        // Signal never runs without the lock.
+        let held = self.session.stopping.clone().try_lock_owned().ok();
         let session = self.session.clone();
         let command_id = self.command_id;
         runtime.spawn(async move {
-            let _stopping = stopping;
+            let _stopping = match held {
+                Some(guard) => guard,
+                None => session.stopping.clone().lock_owned().await,
+            };
             if let Err(error) = session.client.signal_for(&session.shell_id, command_id).await {
                 warn!(target: "filar_transport::winrm", %error, "WinRM Signal failed; retiring the session");
                 retire_session(&session);
