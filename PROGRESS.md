@@ -15094,3 +15094,45 @@ stable (как в CI).
 
 **Дальше:** дождаться следующего раунда CodeRabbit по PR #776, при approve —
 merge, удаление ветки, затем #709 по порядку вехи.
+
+## 2026-12-04 — #708: разбор ревью PR #776, round 5 (отмена, таймауты, sealing)
+
+**Зачем.** 19 незакрытых замечаний CodeRabbit/ai-review (гонки отмены,
+бюджет, пост-dispatch ошибки, NTLM, разбор XML, мок) — все приняты.
+Сверх ревью найден баг: WSMan отдаёт fault со статусом HTTP 500, auth
+превращал его в ошибку до разбора кода fault, а HTTP-таймаут (60 с) совпадал
+с `OperationTimeout` (60 с) — любая команда, молчащая 60 с, падала.
+
+**Решения.**
+- Отмена: атомики `dispatching`/`cancel_pending` заменены одним
+  `StdMutex<RunPhase>` (`Idle` / `Dispatching{cancel_requested}` /
+  `Active{command}`); все переходы и `cancel()` — под ним. `RunGuard` на
+  каждый запуск возвращает фазу в `Idle`; если футура уронена посреди
+  запроса — Signal + вывод сессии из оборота. `cancel()` не ждёт Signal.
+- Сессия: флаг `retired`; выводится после любой ошибки после dispatch и
+  после брошенного запроса; шелл удаляется best-effort в фоне.
+  `AccessDenied` сохраняет тип, остальное — «indeterminate».
+- Auth: Basic без мьютекса; SSPI — Signal идёт обычным упорядоченным `post`
+  с расшифровкой ответа (выброшенный ответ рассинхронизировал RC4 у NTLM).
+  `post` отдаёт `HttpReply` для 200 и 500; plaintext при незавершённом
+  рукопожатии отвергается.
+- Бюджет: `OperationTimeout` Receive = min(остаток, 20 с), HTTP-таймаут +15 с;
+  Command/Send ограничены тем же дедлайном. PSRP pipeline id теперь один и
+  тот же в CREATE_PIPELINE и в атрибуте CommandId.
+- Протокол: Defragmenter отвергает `Start` для незавершённого объекта;
+  CLIXML/fault без `trim_text` (пробелы у сущностей); `PIPELINE_STATE`
+  фильтруется по pid.
+- Мок: селекторы только из `SelectorSet` заголовка, живые шеллы, pool- и
+  command-Receive различаются, требуется END у CREATE_PIPELINE, инъекция
+  ошибок по операциям; 9 новых сценариев.
+
+**Публичный контракт.** `CommandExecutor` не менялся.
+
+**Тесты.** `cargo build --workspace`, `cargo test --workspace`,
+`cargo test -p filar-transport --features winrm` — зелёные (winrm: 47 passed,
+1 ignored). Живой Windows-хост не прогонялся — ручная проверка.
+
+**Дальше:** проверить на живом Windows (NTLM по HTTP), в т.ч. гипотезу, что
+контекст шифрования привязан к TCP-соединению (`pool_max_idle_per_host(4)`);
+после approve — merge, затем #709.
+

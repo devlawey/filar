@@ -112,10 +112,15 @@ exec.close().await?; // deletes the persistent shell
   downgraded unencrypted response after a sealed session is rejected.
 - **Lifecycle.** One shell per executor; `close()` deletes it. A connection
   loss before a command is dispatched triggers exactly one reconnect with a
-  log event; after dispatch the outcome is reported as indeterminate and
-  never retried. `cancel()` sends a WSMan Signal on an independent
-  fire-and-forget connection so the ordered sealed-response sequence of the
-  running Receive is not disturbed.
+  log event; after dispatch the outcome is reported as indeterminate, never
+  retried, and the session is retired (its shell deleted best-effort; the
+  next command opens a new one). `cancel()` returns at once: during dispatch
+  the cancel is parked and acted on as soon as the command id is known,
+  otherwise a WSMan Signal is sent in the background. On sealed
+  (NTLM/Kerberos) sessions the Signal waits for the in-flight Receive, whose
+  server-side wait is capped at 20 s, so its response is decrypted in
+  sequence. Dropping a running future signals the command and retires the
+  session.
 - **Output.** stdout/stderr and the exit code are captured from PSRP
   messages; a PowerShell invocation wrapper emits a unique-marker status
   record carrying success, exit code and the filesystem cwd, which is

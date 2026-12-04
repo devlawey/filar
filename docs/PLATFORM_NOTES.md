@@ -773,11 +773,25 @@ feature `winrm`); wire formats verified against the `pypsrp` source.
 - **SSPI sealing.** NTLM/Kerberos legs run through the `sspi` crate generator;
   its boxed future is not `Send`, so legs resolve via the synchronous
   `resolve_with_client` inside one poll (KDC sockets have timeouts; NTLM does
-  no network I/O). Sequence numbers are strict: a normal request holds one
-  mutex for the whole round trip, and the cancellation Signal uses a separate
-  fire-and-forget POST so its response never enters the ordered receive
-  sequence. An unencrypted response after sealing is established is rejected
-  as a downgrade.
+  no network I/O). Sequence numbers are strict, and every sealed response —
+  a Signal's included — advances the receive sequence (for NTLM, the RC4
+  keystream), so no sealed response may be discarded undecrypted. Every
+  request, Signal too, therefore holds the context mutex for the full round
+  trip; a Signal on a sealed session waits for the in-flight Receive, whose
+  `OperationTimeout` is capped at 20 s. Basic has no per-session state and
+  sends a Signal concurrently. An unencrypted response to a sealed request,
+  or any 200/500 reply while the handshake is incomplete, is rejected.
+- **Faults are HTTP 500.** WSMan returns SOAP faults with status 500, the
+  benign Receive operation timeout (`2150858793`) included; on sealed
+  sessions the 500 body is encrypted too. The client reads and decrypts 500
+  bodies, retries only that Receive fault, and gives each Receive an
+  `OperationTimeout` of min(remaining budget, 20 s) with a client-side HTTP
+  timeout of that value plus 15 s — equal client and server timeouts would
+  race and turn a quiet command into a lost connection.
+- **Abandoned requests.** Dropping an in-flight request (a dropped run
+  future, a client-side timeout) can leave a sealed session out of step with
+  the server, so such a session is retired: its shell is deleted best-effort
+  and the next command opens a new one.
 - **Status record.** Commands run as an Invoke-Expression wrapper that ends
   with a single line `__FILAR_<uuid>__<base64(ok|exit|cwd)>__END__`; the
   client strips that record from stdout and uses it for cwd/exit semantics.

@@ -11,18 +11,25 @@
 //!   plain HTTP. The package list is pinned per scheme, so Kerberos can
 //!   never silently fall back to NTLM.
 //!
-//! One `AuthSession` carries one SSPI security context. All state is behind
-//! a single async mutex: a normal request holds it for the full round trip,
-//! which keeps the send/receive sequence numbers strictly ordered. A
-//! cancellation Signal uses [`AuthSession::post_without_response`] so its
-//! response never enters the ordered receive sequence — a Signal response
-//! queued behind a long-running Receive would otherwise corrupt it, because
-//! the two requests travel on independent HTTP connections whose response
-//! order is not guaranteed.
+//! One `AuthSession` carries one SSPI security context behind an async
+//! mutex. A sealed request holds it for the full round trip, including the
+//! decryption of the response: every sealed response advances the receive
+//! sequence (for NTLM, the RC4 keystream), so no response — a Signal's
+//! included — may be dropped undecrypted. A cancellation Signal therefore
+//! queues behind an in-flight Receive (the mutex is FIFO); the caller bounds
+//! that wait by giving each Receive a short WSMan `OperationTimeout`.
+//!
+//! Basic carries no per-session state: its requests never take the mutex,
+//! so a Signal over Basic goes out while a Receive is still pending.
+//!
+//! HTTP 500 is not an authentication failure: WSMan reports SOAP faults
+//! (including the benign Receive operation timeout) with status 500, so the
+//! body is returned — decrypted on sealed sessions — for the caller to parse.
 
 use filar_core::{CoreError, Result};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use reqwest::StatusCode;
+use std::time::Duration;
 use sspi::network_client::NetworkProtocol;
 use sspi::negotiate::{Negotiate, NegotiateConfig};
 use sspi::{
@@ -53,18 +60,31 @@ enum AuthScheme {
 /// Authenticated HTTP session for one WinRM target.
 pub(crate) struct AuthSession {
     scheme: AuthScheme,
-    state: tokio::sync::Mutex<AuthState>,
+    /// Basic scheme: the prebuilt `Authorization` header (zeroized on drop).
+    /// Immutable, so Basic requests never contend for `sspi`.
+    basic: Option<Zeroizing<String>>,
+    /// NTLM / Kerberos security context; `None` for Basic.
+    sspi: Option<tokio::sync::Mutex<SspiSession>>,
 }
 
-struct AuthState {
-    /// Basic scheme: username + password, kept only to build the header on
-    /// each request. Both are zeroized on drop.
-    basic: Option<BasicCredentials>,
-    sspi: Option<SspiSession>,
+/// One HTTP reply the WSMan layer must look at: 200 (success) or 500 (SOAP
+/// fault). The body is already decrypted on sealed sessions.
+#[derive(Debug)]
+pub(crate) struct HttpReply {
+    pub(crate) status: StatusCode,
+    pub(crate) body: Vec<u8>,
 }
 
-struct BasicCredentials {
-    header: Zeroizing<String>,
+impl HttpReply {
+    /// True for HTTP 200.
+    pub(crate) fn is_success(&self) -> bool {
+        self.status == StatusCode::OK
+    }
+}
+
+/// Statuses whose body carries a WSMan envelope.
+fn is_envelope_status(status: StatusCode) -> bool {
+    status == StatusCode::OK || status == StatusCode::INTERNAL_SERVER_ERROR
 }
 
 struct SspiSession {
@@ -98,7 +118,7 @@ impl AuthSession {
                 "WinRM Basic authentication requires transport = \"https\"".into(),
             ));
         }
-        let state = match scheme {
+        let (basic, sspi) = match scheme {
             AuthScheme::Basic => {
                 use base64::Engine;
                 let raw = Zeroizing::new(format!("{username}:{}", password.as_str()));
@@ -106,10 +126,7 @@ impl AuthSession {
                     "Basic {}",
                     base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())
                 ));
-                AuthState {
-                    basic: Some(BasicCredentials { header }),
-                    sspi: None,
-                }
+                (Some(header), None)
             }
             AuthScheme::Ntlm | AuthScheme::Kerberos => {
                 let client_computer_name = "filar".to_string();
@@ -152,58 +169,68 @@ impl AuthSession {
                     .map_err(|error| auth_error(format!("cannot acquire SSPI credentials: {error}")))?;
                 let credentials = acquire.credentials_handle;
                 let target_name = format!("HTTP/{target_host}");
-                AuthState {
-                    basic: None,
-                    sspi: Some(SspiSession {
-                        negotiate,
-                        credentials,
-                        target_name,
-                        established: false,
-                        server_token: None,
-                        send_seq: 0,
-                        recv_seq: 0,
-                        security_trailer: 0,
-                    }),
-                }
+                let session = SspiSession {
+                    negotiate,
+                    credentials,
+                    target_name,
+                    established: false,
+                    server_token: None,
+                    send_seq: 0,
+                    recv_seq: 0,
+                    security_trailer: 0,
+                };
+                (None, Some(tokio::sync::Mutex::new(session)))
             }
         };
-        Ok(Self {
-            scheme,
-            state: tokio::sync::Mutex::new(state),
-        })
+        Ok(Self { scheme, basic, sspi })
     }
 
-    /// Execute one authenticated HTTP POST and return the (decrypted)
-    /// response body bytes. Holds the SSPI state lock for the whole exchange
-    /// so send/receive sequence numbers stay strictly ordered.
-    pub(crate) async fn post(&self, http: &reqwest::Client, url: &str, body: String) -> Result<Vec<u8>> {
+    /// Execute one authenticated HTTP POST with a per-request `timeout` and
+    /// return the reply when it carries a WSMan envelope (HTTP 200 or a 500
+    /// SOAP fault, decrypted on sealed sessions). Authentication rejection
+    /// is `AccessDenied`, transport failure `ConnectionLost`.
+    pub(crate) async fn post(
+        &self,
+        http: &reqwest::Client,
+        url: &str,
+        body: String,
+        timeout: Duration,
+    ) -> Result<HttpReply> {
         match self.scheme {
-            AuthScheme::Basic => self.post_basic(http, url, body).await,
-            AuthScheme::Ntlm | AuthScheme::Kerberos => self.post_sspi(http, url, body).await,
+            AuthScheme::Basic => self.post_basic(http, url, body, timeout).await,
+            AuthScheme::Ntlm | AuthScheme::Kerberos => self.post_sspi(http, url, body, timeout).await,
         }
     }
 
-    async fn post_basic(&self, http: &reqwest::Client, url: &str, body: String) -> Result<Vec<u8>> {
-        let state = self.state.lock().await;
-        let credentials = state
+    async fn post_basic(
+        &self,
+        http: &reqwest::Client,
+        url: &str,
+        body: String,
+        timeout: Duration,
+    ) -> Result<HttpReply> {
+        // No lock: the header is immutable, so a Signal never waits behind
+        // a pending Receive on Basic.
+        let header = self
             .basic
             .as_ref()
             .ok_or_else(|| auth_error("Basic credentials are not initialised"))?;
         let response = http
             .post(url)
-            .header(AUTHORIZATION, credentials.header.as_str())
+            .timeout(timeout)
+            .header(AUTHORIZATION, header.as_str())
             .header(CONTENT_TYPE, CONTENT_SOAP)
             .body(body)
             .send()
             .await
-            .map_err(|error| CoreError::ConnectionLost(format!("WinRM HTTP request failed: {}", error.without_url())))?;
+            .map_err(transport_error)?;
         let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| CoreError::Other(format!("WinRM response body error: {error}")))?;
+        let bytes = response.bytes().await.map_err(transport_error)?;
         match status {
-            StatusCode::OK => Ok(bytes.to_vec()),
+            status if is_envelope_status(status) => Ok(HttpReply {
+                status,
+                body: bytes.to_vec(),
+            }),
             StatusCode::UNAUTHORIZED => Err(CoreError::AccessDenied(
                 "WinRM target rejected the credentials (HTTP 401)".into(),
             )),
@@ -214,14 +241,20 @@ impl AuthSession {
         }
     }
 
-    async fn post_sspi(&self, http: &reqwest::Client, url: &str, body: String) -> Result<Vec<u8>> {
-        let mut state = self.state.lock().await;
-        let sspi = state
+    async fn post_sspi(
+        &self,
+        http: &reqwest::Client,
+        url: &str,
+        body: String,
+        timeout: Duration,
+    ) -> Result<HttpReply> {
+        let mut sspi = self
             .sspi
-            .as_mut()
-            .ok_or_else(|| auth_error("SSPI session is not initialised"))?;
+            .as_ref()
+            .ok_or_else(|| auth_error("SSPI session is not initialised"))?
+            .lock()
+            .await;
 
-        let body = body;
         for _leg in 0..MAX_AUTH_LEGS {
             let established_before = sspi.established;
             let (token, sealed_request) = if established_before {
@@ -240,6 +273,7 @@ impl AuthSession {
 
             let mut request = http
                 .post(url)
+                .timeout(timeout)
                 .header(CONTENT_TYPE, content_type)
                 .body(wire_body);
             if !token.is_empty() {
@@ -253,9 +287,7 @@ impl AuthSession {
                 );
             }
 
-            let response = request.send().await.map_err(|error| {
-                CoreError::ConnectionLost(format!("WinRM HTTP request failed: {}", error.without_url()))
-            })?;
+            let response = request.send().await.map_err(transport_error)?;
             let status = response.status();
 
             if status == StatusCode::UNAUTHORIZED {
@@ -275,7 +307,7 @@ impl AuthSession {
                 continue;
             }
 
-            if status != StatusCode::OK {
+            if !is_envelope_status(status) {
                 let text = response
                     .text()
                     .await
@@ -286,7 +318,7 @@ impl AuthSession {
                 )));
             }
 
-            // HTTP 200. A Kerberos AP-REP rides in the WWW-Authenticate
+            // HTTP 200/500. A Kerberos AP-REP rides in the WWW-Authenticate
             // header of the first authenticated response; process it before
             // touching the body so the context is complete for decryption.
             if !sspi.established {
@@ -301,12 +333,15 @@ impl AuthSession {
                 .and_then(|value| value.to_str().ok())
                 .unwrap_or_default()
                 .to_string();
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|error| CoreError::Other(format!("WinRM response body error: {error}")))?;
+            let bytes = response.bytes().await.map_err(transport_error)?;
+            let encrypted = content_type.starts_with("multipart/encrypted");
+            check_response_protection(
+                sealed_request || established_before,
+                sspi.established,
+                encrypted,
+            )?;
 
-            if content_type.starts_with("multipart/encrypted") {
+            if encrypted {
                 let parts = parse_encrypted_body(&content_type, &bytes)?;
                 let mut plain = Vec::new();
                 for part in parts {
@@ -320,97 +355,42 @@ impl AuthSession {
                     }
                     plain.extend_from_slice(&decrypted);
                 }
-                return Ok(plain);
+                return Ok(HttpReply { status, body: plain });
             }
-
-            if sealed_request || established_before {
-                // This request was sealed (the context completed on this leg
-                // or earlier), so the matching response must be sealed too;
-                // an unencrypted one is a downgrade attempt or a broken
-                // middlebox. Refuse to silently continue.
-                return Err(CoreError::Other(
-                    "WinRM server returned an unencrypted response on an encrypted session"
-                        .into(),
-                ));
-            }
-            return Ok(bytes.to_vec());
+            return Ok(HttpReply {
+                status,
+                body: bytes.to_vec(),
+            });
         }
 
         Err(CoreError::AccessDenied(format!(
             "WinRM Negotiate authentication did not complete within {MAX_AUTH_LEGS} round trips"
         )))
     }
+}
 
-    /// Send a Signal (or any fire-and-forget request) without consuming its
-    /// response from the ordered SSPI receive sequence.
-    ///
-    /// Cancellation must never queue behind a long-running Receive: the two
-    /// requests travel on independent HTTP connections and the server's
-    /// responses are not guaranteed to arrive in request order. Sealing
-    /// still happens under the state lock (sequence numbers stay ordered on
-    /// the send side); the response itself is read by a detached task with
-    /// a hard timeout and discarded.
-    pub(crate) async fn post_without_response(
-        &self,
-        http: &reqwest::Client,
-        url: &str,
-        body: String,
-    ) -> Result<()> {
-        match self.scheme {
-            AuthScheme::Basic => {
-                let state = self.state.lock().await;
-                let credentials = state
-                    .basic
-                    .as_ref()
-                    .ok_or_else(|| auth_error("Basic credentials are not initialised"))?;
-                let request = http
-                    .post(url)
-                    .header(AUTHORIZATION, credentials.header.as_str())
-                    .header(CONTENT_TYPE, CONTENT_SOAP)
-                    .body(body)
-                    .build()
-                    .map_err(|error| {
-                        CoreError::Other(format!("failed to build WinRM Signal request: {error}"))
-                    })?;
-                let http = http.clone();
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), http.execute(request))
-                        .await;
-                });
-                Ok(())
-            }
-            AuthScheme::Ntlm | AuthScheme::Kerberos => {
-                let mut state = self.state.lock().await;
-                let sspi = state
-                    .sspi
-                    .as_mut()
-                    .ok_or_else(|| auth_error("SSPI session is not initialised"))?;
-                if !sspi.established {
-                    // A Signal can only race a running command, and a
-                    // running command implies an established context. If it
-                    // is not established, the session is broken anyway.
-                    return Err(CoreError::ConnectionLost(
-                        "WinRM Signal requested before the security context was established".into(),
-                    ));
-                }
-                let sealed = sspi.seal(body.as_bytes())?;
-                let request = http
-                    .post(url)
-                    .header(CONTENT_TYPE, sealed.content_type)
-                    .body(sealed.body)
-                    .build()
-                    .map_err(|error| {
-                        CoreError::Other(format!("failed to build WinRM Signal request: {error}"))
-                    })?;
-                let http = http.clone();
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), http.execute(request))
-                        .await;
-                });
-                Ok(())
-            }
-        }
+/// Decide whether a 200/500 reply may be used given how the request was
+/// protected. A sealed request (or an established session) demands a sealed
+/// response — a cleartext one is a downgrade or a broken middlebox. A reply
+/// that leaves the handshake incomplete (`ContinueNeeded` and no final
+/// Negotiate token) is never handed to the SOAP parser either.
+fn check_response_protection(sealed: bool, established: bool, encrypted: bool) -> Result<()> {
+    if !established {
+        return Err(auth_error(
+            "server answered before the Negotiate handshake completed",
+        ));
     }
+    if sealed && !encrypted {
+        return Err(CoreError::Other(
+            "WinRM server returned an unencrypted response on an encrypted session".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Map a reqwest failure to a typed transport error, never echoing the URL.
+fn transport_error(error: reqwest::Error) -> CoreError {
+    CoreError::ConnectionLost(format!("WinRM HTTP request failed: {}", error.without_url()))
 }
 
 fn snippet(text: &str) -> String {
@@ -799,14 +779,25 @@ mod tests {
             true,
         )
         .expect("basic over tls");
-        let state = session.state.blocking_lock();
-        let header = &state.basic.as_ref().unwrap().header;
+        let header = session.basic.as_ref().unwrap();
         assert!(header.starts_with("Basic "));
         use base64::Engine;
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(header.trim_start_matches("Basic "))
             .unwrap();
         assert_eq!(decoded, b"user:secret");
+    }
+
+    #[test]
+    fn incomplete_handshake_or_cleartext_on_sealed_session_is_refused() {
+        // ContinueNeeded and no final token: never parse the body (T16).
+        assert!(check_response_protection(false, false, false).is_err());
+        assert!(check_response_protection(false, false, true).is_err());
+        // A sealed request demands a sealed response.
+        assert!(check_response_protection(true, true, false).is_err());
+        assert!(check_response_protection(true, true, true).is_ok());
+        // Unsealed first leg completed by the AP-REP (Kerberos).
+        assert!(check_response_protection(false, true, false).is_ok());
     }
 
     #[test]

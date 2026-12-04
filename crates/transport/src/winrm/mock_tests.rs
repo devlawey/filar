@@ -23,8 +23,9 @@ use crate::{CommandExecutor, StreamEvent, WinrmExecutor};
 
 use super::protocol;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Mode {
+    #[default]
     Success,
     AuthFailure,
     Timeout,
@@ -42,9 +43,16 @@ struct Counters {
 }
 
 /// Mutable mock state shared across connections.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Shared {
     mode: Mode,
+    /// Shells created and not yet deleted; operations must address one.
+    shells: Vec<uuid::Uuid>,
+    /// Whether the last CREATE_PIPELINE fragment received carried END: a
+    /// real defragmenter would not start an incomplete pipeline.
+    pipeline_complete: bool,
+    /// Fault injection, settable per test through [`MockServer::configure`].
+    faults: Faults,
     /// Create with `creationXml` arrived: the pool is seeded and the client
     /// waits for RUNSPACEPOOL_STATE Opened.
     opened: bool,
@@ -65,6 +73,30 @@ struct Shared {
     /// Wire violations observed by the mock (selector placement, shell or
     /// command id mismatch). Every test asserts this stays empty.
     violations: Vec<String>,
+}
+
+/// Per-operation fault injection.
+#[derive(Debug, Default, Clone)]
+struct Faults {
+    /// Delay before answering Command (the dispatch window).
+    command_delay_ms: u64,
+    /// Answer Command with a SOAP fault.
+    command_fault: bool,
+    /// Answer Command with 200 but no usable CommandId.
+    omit_command_id: bool,
+    /// Answer Send with a SOAP fault.
+    send_fault: bool,
+    /// Answer Signal with a SOAP fault.
+    signal_fault: bool,
+    /// Answer Delete with a SOAP fault.
+    delete_fault: bool,
+    /// Pool Receive reports the pool Closed instead of Opened.
+    pool_refuses: bool,
+    /// Command Receives answered with the operation-timeout fault (HTTP 500)
+    /// before real output.
+    quiet_receives: usize,
+    /// Command Receive answered with HTTP 401.
+    receive_unauthorized: bool,
 }
 
 struct MockServer {
@@ -103,13 +135,7 @@ impl MockServer {
         let counters = Arc::new(Counters::default());
         let shared = Arc::new(Mutex::new(Shared {
             mode,
-            opened: false,
-            rpid: None,
-            command_id: None,
-            pipeline_pid: None,
-            pipeline_payload: Vec::new(),
-            signalled: false,
-            violations: Vec::new(),
+            ..Shared::default()
         }));
         {
             let counters = Arc::clone(&counters);
@@ -147,6 +173,16 @@ impl MockServer {
             tags: Vec::new(),
             timeout_secs,
         }
+    }
+
+    /// Change fault injection between commands.
+    fn configure(&self, change: impl FnOnce(&mut Faults)) {
+        change(&mut self.shared.lock().unwrap_or_else(|p| p.into_inner()).faults);
+    }
+
+    fn assert_no_violations(&self) {
+        let violations = &self.shared.lock().unwrap_or_else(|p| p.into_inner()).violations;
+        assert!(violations.is_empty(), "wire violations: {violations:?}");
     }
 
     fn executor(&self, auth: WinrmAuth, tls: bool, timeout_secs: u64) -> WinrmExecutor {
@@ -195,38 +231,43 @@ fn b64_decode(encoded: &str) -> Option<Vec<u8>> {
 }
 
 /// Walk every packed PSRP fragment in a decoded byte blob, appending each
-/// fragment's data to `out`. Returns false on a malformed fragment.
-fn append_fragments(data: &[u8], out: &mut Vec<u8>) -> bool {
+/// fragment's data to `out`. Returns the flags of the last fragment, or
+/// `None` on a malformed blob.
+fn append_fragments(data: &[u8], out: &mut Vec<u8>) -> Option<u8> {
     let mut rest = data;
+    let mut flags = None;
     while !rest.is_empty() {
         if rest.len() < 21 {
-            return false;
+            return None;
         }
         let length = u32::from_be_bytes(rest[17..21].try_into().expect("4 bytes")) as usize;
         let end = 21 + length;
         if end > rest.len() {
-            return false;
+            return None;
         }
+        flags = Some(rest[16]);
         out.extend_from_slice(&rest[21..end]);
         rest = &rest[end..];
     }
-    true
+    flags
 }
 
 /// Parse the CommandLine Arguments payload: base64 of packed fragments whose
 /// data holds the CREATE_PIPELINE PSRP message (40-byte header + payload).
-/// Returns (message type, rpid, pid, first payload chunk).
-fn parse_command_line_payload(xml: &str) -> Option<(u32, uuid::Uuid, uuid::Uuid, Vec<u8>)> {
+/// Returns (message type, rpid, pid, first payload chunk, END seen).
+fn parse_command_line_payload(xml: &str) -> Option<(u32, uuid::Uuid, uuid::Uuid, Vec<u8>, bool)> {
     let arguments = element_text(xml, "rsp:Arguments")?;
     let bytes = b64_decode(&arguments)?;
     let mut message = Vec::new();
-    if !append_fragments(&bytes, &mut message) || message.len() < 40 {
+    let flags = append_fragments(&bytes, &mut message)?;
+    if message.len() < 40 {
         return None;
     }
     let message_type = u32::from_le_bytes(message[4..8].try_into().ok()?);
     let rpid = uuid::Uuid::from_bytes_le(message[8..24].try_into().ok()?);
     let pid = uuid::Uuid::from_bytes_le(message[24..40].try_into().ok()?);
-    Some((message_type, rpid, pid, message[40..].to_vec()))
+    let complete = flags & protocol::FRAGMENT_FLAG_END != 0;
+    Some((message_type, rpid, pid, message[40..].to_vec(), complete))
 }
 
 /// Build the base64 the mock puts into one `<rsp:Stream>`: the complete PSRP
@@ -263,6 +304,7 @@ async fn write_response(stream: &mut tokio_rustls::server::TlsStream<TcpStream>,
     let reason = match status {
         200 => "OK",
         401 => "Unauthorized",
+        500 => "Internal Server Error",
         _ => "Error",
     };
     let response = format!(
@@ -332,6 +374,29 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+/// A SOAP fault body; `code` adds a `WSManFault` detail.
+fn fault_body(reason: &str, code: Option<u32>) -> String {
+    let detail = code
+        .map(|code| {
+            format!(
+                "<s:Detail><f:WSManFault xmlns:f=\"http://schemas.microsoft.com/wbem/wsman/1/wsmanfault\" \
+                 Code=\"{code}\" Machine=\"mock\"><f:Message>{reason}</f:Message></f:WSManFault></s:Detail>"
+            )
+        })
+        .unwrap_or_default();
+    soap(&format!(
+        "<s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code>\
+         <s:Reason><s:Text xml:lang=\"en-US\">{reason}</s:Text></s:Reason>{detail}</s:Fault>"
+    ))
+}
+
+/// The `OperationTimeout` of a Receive (`PT1.500S`).
+fn operation_timeout(request: &str) -> Option<std::time::Duration> {
+    let text = element_text(request, "wsman:OperationTimeout")?;
+    let seconds: f64 = text.strip_prefix("PT")?.strip_suffix('S')?.parse().ok()?;
+    Some(std::time::Duration::from_secs_f64(seconds))
+}
+
 async fn handle_connection(
     stream: TcpStream,
     acceptor: TlsAcceptor,
@@ -343,7 +408,10 @@ async fn handle_connection(
         let Some(request) = read_request(&mut stream).await else {
             return Ok(());
         };
-        let mode = shared.lock().unwrap_or_else(|p| p.into_inner()).mode;
+        let (mode, faults) = {
+            let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+            (guard.mode, guard.faults.clone())
+        };
         if mode == Mode::AuthFailure {
             // Count the operation so tests can assert the client reached the
             // endpoint, then reject the credentials on every leg.
@@ -355,8 +423,32 @@ async fn handle_connection(
             write_unauthorized(&mut stream).await;
             continue;
         }
-        if request.contains(protocol::ACTION_CREATE) {
-            counters.create.fetch_add(1, Ordering::SeqCst);
+        let operation = if request.contains(protocol::ACTION_CREATE) {
+            "Create"
+        } else if request.contains("shell/Command") {
+            "Command"
+        } else if request.contains("shell/Send") {
+            "Send"
+        } else if request.contains("shell/Receive") {
+            "Receive"
+        } else if request.contains("shell/Signal") {
+            "Signal"
+        } else if request.contains(protocol::ACTION_DELETE) {
+            "Delete"
+        } else {
+            write_response(&mut stream, 500, &fault_body("unknown action", None)).await;
+            continue;
+        };
+        let counter = match operation {
+            "Create" => &counters.create,
+            "Command" => &counters.command,
+            "Send" => &counters.send,
+            "Receive" => &counters.receive,
+            "Signal" => &counters.signal,
+            _ => &counters.delete,
+        };
+        counter.fetch_add(1, Ordering::SeqCst);
+        if operation == "Create" {
             handle_create(&request, &shared);
             let shell_id = shared
                 .lock()
@@ -365,120 +457,155 @@ async fn handle_connection(
                 .map(|id| id.to_string())
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             write_response(&mut stream, 200, &soap(&format!("<rsp:Shell ShellId=\"{shell_id}\"/>"))).await;
-        } else if request.contains("shell/Command") {
-            counters.command.fetch_add(1, Ordering::SeqCst);
-            let check = { let shared = shared.lock().unwrap_or_else(|p| p.into_inner());
-                validate_operation(&request, &shared, "Command") };
-            if let Err(violation) = check {
-                record_violation(&shared, violation);
-                write_response(&mut stream, 500, &soap("<s:Fault><s:Reason><s:Text>selector mismatch</s:Text></s:Reason></s:Fault>")).await;
-                continue;
+            continue;
+        }
+        let check = {
+            let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+            validate_operation(&request, &guard, operation)
+        };
+        if let Err(violation) = check {
+            record_violation(&shared, violation);
+            write_response(&mut stream, 500, &fault_body("selector mismatch", None)).await;
+            continue;
+        }
+        match operation {
+            "Command" => {
+                if faults.command_delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(faults.command_delay_ms)).await;
+                }
+                if faults.command_fault {
+                    write_response(&mut stream, 500, &fault_body("command refused", None)).await;
+                    continue;
+                }
+                let command_id = handle_command(&request, &shared);
+                let body = if faults.omit_command_id {
+                    "<rsp:CommandResponse><rsp:CommandId>not-a-uuid</rsp:CommandId></rsp:CommandResponse>"
+                        .to_string()
+                } else {
+                    format!("<rsp:CommandResponse><rsp:CommandId>{command_id}</rsp:CommandId></rsp:CommandResponse>")
+                };
+                write_response(&mut stream, 200, &soap(&body)).await;
             }
-            let command_id = handle_command(&request, &shared);
-            write_response(
-                &mut stream,
-                200,
-                &soap(&format!("<rsp:CommandResponse><rsp:CommandId>{command_id}</rsp:CommandId></rsp:CommandResponse>")),
-            )
-            .await;
-        } else if request.contains("shell/Send") {
-            counters.send.fetch_add(1, Ordering::SeqCst);
-            let check = { let shared = shared.lock().unwrap_or_else(|p| p.into_inner());
-                validate_operation(&request, &shared, "Send") };
-            if let Err(violation) = check {
-                record_violation(&shared, violation);
-                write_response(&mut stream, 500, &soap("<s:Fault><s:Reason><s:Text>selector mismatch</s:Text></s:Reason></s:Fault>")).await;
-                continue;
+            "Send" => {
+                if faults.send_fault {
+                    write_response(&mut stream, 500, &fault_body("send refused", None)).await;
+                    continue;
+                }
+                handle_send(&request, &shared);
+                write_response(&mut stream, 200, &soap("<rsp:SendResponse/>")).await;
             }
-            handle_send(&request, &shared);
-            write_response(&mut stream, 200, &soap("<rsp:SendResponse/>")).await;
-        } else if request.contains("shell/Receive") {
-            counters.receive.fetch_add(1, Ordering::SeqCst);
-            let check = { let shared = shared.lock().unwrap_or_else(|p| p.into_inner());
-                validate_operation(&request, &shared, "Receive") };
-            if let Err(violation) = check {
-                record_violation(&shared, violation);
-                write_response(&mut stream, 500, &soap("<s:Fault><s:Reason><s:Text>selector mismatch</s:Text></s:Reason></s:Fault>")).await;
-                continue;
+            "Receive" => {
+                let for_command = request.contains("CommandId=\"");
+                if for_command && faults.receive_unauthorized {
+                    write_unauthorized(&mut stream).await;
+                    continue;
+                }
+                let quiet = for_command && {
+                    let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.faults.quiet_receives > 0 {
+                        guard.faults.quiet_receives -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if for_command && (quiet || mode == Mode::Timeout) {
+                    // A real server holds a quiet Receive for its
+                    // OperationTimeout, then answers with fault 2150858793.
+                    let wait = operation_timeout(&request).unwrap_or_default();
+                    let wait = if quiet { wait.min(std::time::Duration::from_millis(50)) } else { wait };
+                    tokio::time::sleep(wait).await;
+                    write_response(
+                        &mut stream,
+                        500,
+                        &fault_body(
+                            "The WS-Management service cannot complete the operation within the time specified in OperationTimeout.",
+                            Some(protocol::WINRM_RECEIVE_TIMEOUT_FAULT),
+                        ),
+                    )
+                    .await;
+                    continue;
+                }
+                let body = handle_receive(&shared, for_command);
+                write_response(&mut stream, 200, &soap(&body)).await;
             }
-            let body = handle_receive(&shared);
-            write_response(&mut stream, 200, &soap(&body)).await;
-        } else if request.contains("shell/Signal") {
-            counters.signal.fetch_add(1, Ordering::SeqCst);
-            let check = { let shared = shared.lock().unwrap_or_else(|p| p.into_inner());
-                validate_operation(&request, &shared, "Signal") };
-            if let Err(violation) = check {
-                record_violation(&shared, violation);
-                write_response(&mut stream, 500, &soap("<s:Fault><s:Reason><s:Text>selector mismatch</s:Text></s:Reason></s:Fault>")).await;
-                continue;
+            "Signal" => {
+                shared.lock().unwrap_or_else(|p| p.into_inner()).signalled = true;
+                if faults.signal_fault {
+                    write_response(&mut stream, 500, &fault_body("signal refused", None)).await;
+                    continue;
+                }
+                write_response(&mut stream, 200, &soap("<rsp:SignalResponse/>")).await;
             }
-            shared
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .signalled = true;
-            write_response(&mut stream, 200, &soap("<rsp:SignalResponse/>")).await;
-        } else if request.contains(protocol::ACTION_DELETE) {
-            counters.delete.fetch_add(1, Ordering::SeqCst);
-            let check = { let shared = shared.lock().unwrap_or_else(|p| p.into_inner());
-                validate_operation(&request, &shared, "Delete") };
-            if let Err(violation) = check {
-                record_violation(&shared, violation);
-                write_response(&mut stream, 500, &soap("<s:Fault><s:Reason><s:Text>selector mismatch</s:Text></s:Reason></s:Fault>")).await;
-                continue;
+            _ => {
+                if faults.delete_fault {
+                    write_response(&mut stream, 500, &fault_body("delete refused", None)).await;
+                    continue;
+                }
+                if let Some(shell) = header_selector(&request, "ShellId")
+                    .and_then(|value| uuid::Uuid::parse_str(&value).ok())
+                {
+                    shared
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .shells
+                        .retain(|known| *known != shell);
+                }
+                write_response(&mut stream, 200, &soap("<rsp:DeleteResponse/>")).await;
             }
-            write_response(&mut stream, 200, &soap("<rsp:DeleteResponse/>")).await;
-        } else {
-            write_response(&mut stream, 500, &soap("<s:Fault><s:Reason><s:Text>unknown action</s:Text></s:Reason></s:Fault>")).await;
         }
     }
 }
 
 /// Validate an operation envelope the way a real WinRM service would:
-/// the SelectorSet must sit inside `s:Header` and address the shell this
-/// mock created (plus the current pipeline for Send/Signal/receive-with-
-/// id — the ids travel as `CommandId` attributes on the body elements).
+/// the ShellId selector must sit in the `SelectorSet` inside `s:Header` and
+/// address a live shell this mock created; Send/Signal and command Receives
+/// must carry the server-assigned command id (the ids travel as `CommandId`
+/// attributes on the body elements).
 fn validate_operation(request: &str, shared: &Shared, operation: &str) -> Result<(), String> {
-    let header_end = request
-        .find("</s:Header>")
-        .ok_or_else(|| format!("{operation}: missing </s:Header>"))?;
-    let selector = request
-        .find("SelectorSet")
-        .ok_or_else(|| format!("{operation}: missing SelectorSet"))?;
-    if selector > header_end {
-        return Err(format!("{operation}: SelectorSet outside s:Header"));
-    }
-    if let Some(expected) = shared.rpid {
-        let value = selector_value(request, "ShellId")
-            .ok_or_else(|| format!("{operation}: missing ShellId selector"))?;
-        if uuid::Uuid::parse_str(&value).ok() != Some(expected) {
-            return Err(format!("{operation}: ShellId {value} != {expected}"));
-        }
+    let value = header_selector(request, "ShellId")
+        .ok_or_else(|| format!("{operation}: no ShellId selector in the header SelectorSet"))?;
+    let shell = uuid::Uuid::parse_str(&value).map_err(|_| format!("{operation}: bad ShellId {value}"))?;
+    if !shared.shells.contains(&shell) {
+        return Err(format!("{operation}: ShellId {value} is not a live shell"));
     }
     // `Command`'s `CommandId` attribute is the client-chosen PSRP pipeline
     // id, not the server command id, so only the other operations compare
-    // against the stored WSMan command id.
-    if let Some(after) = request.find("CommandId=\"") {
-        let value = &request[after + "CommandId=\"".len()..];
-        let value = value.split('"').next().unwrap_or_default();
-        if operation != "Command" {
-            match shared.command_id {
-                Some(expected) if uuid::Uuid::parse_str(value).ok() != Some(expected) => {
-                    return Err(format!("{operation}: CommandId {value} != {expected}"));
-                }
-                _ => {}
+    // against the stored WSMan command id. A Receive without one is a pool
+    // Receive and stays valid.
+    match body_command_id(request) {
+        Some(value) if operation != "Command" => {
+            if uuid::Uuid::parse_str(&value).ok() != shared.command_id || shared.command_id.is_none() {
+                return Err(format!("{operation}: CommandId {value} != {:?}", shared.command_id));
             }
         }
-    } else if matches!(operation, "Send" | "Signal" | "Command") {
-        return Err(format!("{operation}: missing CommandId attribute"));
+        Some(_) => {}
+        None if matches!(operation, "Send" | "Signal" | "Command") => {
+            return Err(format!("{operation}: missing CommandId attribute"));
+        }
+        None => {}
     }
     Ok(())
 }
 
-fn selector_value(request: &str, name: &str) -> Option<String> {
+/// A selector value, looked up only inside the `SelectorSet` of `s:Header`.
+fn header_selector(request: &str, name: &str) -> Option<String> {
+    let header_end = request.find("</s:Header>")?;
+    let header = &request[..header_end];
+    let set_start = header.find("<wsman:SelectorSet>")?;
+    let set_end = header[set_start..].find("</wsman:SelectorSet>")? + set_start;
+    let set = &header[set_start..set_end];
     let needle = format!("Name=\"{name}\">");
-    let start = request.find(&needle)? + needle.len();
-    let end = request[start..].find("</wsman:Selector>")? + start;
-    Some(request[start..end].trim().to_string())
+    let start = set.find(&needle)? + needle.len();
+    let end = set[start..].find("</wsman:Selector>")? + start;
+    Some(set[start..end].trim().to_string())
+}
+
+/// The `CommandId` attribute of the SOAP body, if any.
+fn body_command_id(request: &str) -> Option<String> {
+    let body = &request[request.find("<s:Body")?..];
+    let after = body.find("CommandId=\"")? + "CommandId=\"".len();
+    Some(body[after..].split('"').next()?.to_string())
 }
 
 fn record_violation(shared: &Arc<Mutex<Shared>>, violation: String) {
@@ -495,7 +622,14 @@ fn handle_create(request: &str, shared: &Arc<Mutex<Shared>>) {
     let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(shell_id) = attribute_after(request, "rsp:Shell", "ShellId") {
         guard.rpid = uuid::Uuid::parse_str(&shell_id).ok();
+        if let Some(rpid) = guard.rpid {
+            guard.shells.push(rpid);
+        }
     }
+    // A fresh shell starts without a pipeline.
+    guard.pipeline_pid = None;
+    guard.command_id = None;
+    guard.signalled = false;
     if request.contains("<creationXml ") {
         guard.opened = true;
     }
@@ -507,10 +641,12 @@ fn handle_command(request: &str, shared: &Arc<Mutex<Shared>>) -> uuid::Uuid {
     let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
     let command_id = uuid::Uuid::new_v4();
     guard.command_id = Some(command_id);
-    if let Some((message_type, _rpid, pid, payload)) = parse_command_line_payload(request) {
+    guard.signalled = false;
+    if let Some((message_type, _rpid, pid, payload, complete)) = parse_command_line_payload(request) {
         if message_type == protocol::MT_CREATE_PIPELINE {
             guard.pipeline_pid = Some(pid);
             guard.pipeline_payload = payload;
+            guard.pipeline_complete = complete;
         }
     }
     command_id
@@ -527,10 +663,10 @@ fn handle_send(request: &str, shared: &Arc<Mutex<Shared>>) {
     };
     let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
     let mut data = Vec::new();
-    if append_fragments(&bytes, &mut data) {
-        // Skip the 40-byte message header if this Send carries a whole new
-        // message (it does not during pipeline dispatch; fragments only).
+    if let Some(flags) = append_fragments(&bytes, &mut data) {
+        // Continuation fragments only: their data extends the payload.
         guard.pipeline_payload.extend_from_slice(&data);
+        guard.pipeline_complete = flags & protocol::FRAGMENT_FLAG_END != 0;
     }
 }
 
@@ -546,15 +682,30 @@ fn marker_from_payload(payload: &[u8]) -> Option<String> {
     Some(tail[..8 + end + 2].to_string())
 }
 
-fn handle_receive(shared: &Arc<Mutex<Shared>>) -> String {
-    let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+fn handle_receive(shared: &Arc<Mutex<Shared>>, for_command: bool) -> String {
+    let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
     let rpid = guard.rpid.unwrap_or_else(uuid::Uuid::nil);
     let command_id = guard.command_id.unwrap_or_else(uuid::Uuid::nil);
     if !guard.opened {
         // The Create carrying `creationXml` has not arrived yet.
         return "<rsp:ReceiveResponse/>".to_string();
     }
-    if guard.pipeline_pid.is_none() {
+    if !for_command {
+        // A pool Receive never carries pipeline output.
+        if guard.pipeline_pid.is_some() {
+            return "<rsp:ReceiveResponse/>".to_string();
+        }
+        if guard.faults.pool_refuses {
+            return format!(
+                "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{}</rsp:Stream></rsp:ReceiveResponse>",
+                psrp_message_for(
+                    rpid,
+                    protocol::MT_RUNSPACEPOOL_STATE,
+                    uuid::Uuid::nil(),
+                    "<Obj RefId=\"0\"><MS><I32 N=\"RunspaceState\">4</I32></MS></Obj>"
+                )
+            );
+        }
         // Pool negotiation: a real server queues SESSION_CAPABILITY and
         // RUNSPACEPOOL_STATE Opened after the Create that seeded the pool
         // (pypsrp RunspacePool.open polls Receive for exactly these).
@@ -579,6 +730,16 @@ fn handle_receive(shared: &Arc<Mutex<Shared>>) -> String {
             )
         );
     }
+    if guard.pipeline_pid.is_none() {
+        guard.violations.push("Receive: command Receive before any pipeline".into());
+        return "<rsp:ReceiveResponse/>".to_string();
+    }
+    if !guard.pipeline_complete {
+        // A real server keeps waiting for the missing END fragment and
+        // never starts the pipeline.
+        guard.violations.push("Receive: CREATE_PIPELINE never received its END fragment".into());
+        return "<rsp:ReceiveResponse/>".to_string();
+    }
     let marker = marker_from_payload(&guard.pipeline_payload);
     match guard.mode {
         Mode::Timeout => "<rsp:ReceiveResponse/>".to_string(),
@@ -591,7 +752,7 @@ fn handle_receive(shared: &Arc<Mutex<Shared>>) -> String {
                     psrp_message_for(
                         rpid,
                         protocol::MT_PIPELINE_STATE,
-                        uuid::Uuid::nil(),
+                        guard.pipeline_pid.unwrap_or_else(uuid::Uuid::nil),
                         "<Obj RefId=\"0\"><MS><I32 N=\"PipelineState\">3</I32></MS></Obj>"
                     )
                 )
@@ -647,9 +808,9 @@ fn handle_receive(shared: &Arc<Mutex<Shared>>) -> String {
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Cancellation Signals are fire-and-forget by design (the Signal response
-/// must not enter the ordered sealed-response sequence), so tests poll the
-/// counter instead of asserting synchronously.
+/// Cancellation Signals and session cleanup run in background tasks
+/// (`cancel()` never waits for them), so tests poll the counter instead of
+/// asserting synchronously.
 async fn wait_for_count(counter: &AtomicUsize, expected: usize) {
     for _ in 0..100 {
         if counter.load(Ordering::SeqCst) >= expected {
@@ -770,6 +931,189 @@ async fn mock_cancel_uses_independent_signal_and_returns_no_exit() {
     assert_eq!(server.counters.signal.load(Ordering::SeqCst), 1);
     let violations = &server.shared.lock().unwrap_or_else(|p| p.into_inner()).violations;
     assert!(violations.is_empty(), "wire violations: {violations:?}");
+}
+
+#[tokio::test]
+async fn mock_timeout_is_bounded_by_the_command_budget() {
+    // The Receive's OperationTimeout follows the remaining budget, so a
+    // quiet command ends close to `timeout_secs`, not after a full HTTP
+    // timeout per request (review T13).
+    let server = MockServer::start(Mode::Timeout).await;
+    let executor = server.executor(WinrmAuth::Basic, true, 2);
+    let started = std::time::Instant::now();
+    let error = executor.run("Start-Sleep 60").await.expect_err("timeout");
+    assert!(error.to_string().contains("timed out"), "{error}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    server.assert_no_violations();
+}
+
+#[tokio::test]
+async fn mock_receive_operation_timeout_fault_is_retried() {
+    // WSMan reports the Receive operation timeout as an HTTP 500 SOAP fault;
+    // polling continues without resending Command (review T22).
+    let server = MockServer::start(Mode::Success).await;
+    server.configure(|faults| faults.quiet_receives = 2);
+    let executor = server.executor(WinrmAuth::Basic, true, 30);
+    let result = executor.run("Get-Item .").await.expect("quiet command completes");
+    assert_eq!(result.exit_code, Some(3));
+    assert_eq!(server.counters.command.load(Ordering::SeqCst), 1);
+    server.assert_no_violations();
+}
+
+#[tokio::test]
+async fn mock_receive_unauthorized_keeps_access_denied() {
+    let server = MockServer::start(Mode::Success).await;
+    server.configure(|faults| faults.receive_unauthorized = true);
+    let executor = server.executor(WinrmAuth::Basic, true, 30);
+    let error = executor.run("whoami").await.expect_err("401 during Receive");
+    assert!(matches!(error, filar_core::CoreError::AccessDenied(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn mock_cancel_during_dispatch_signals_and_does_not_leak() {
+    // A cancel that lands while Command is in flight must signal the
+    // command as soon as its id is known, and must not cancel the next
+    // command (review T12/T31/T32).
+    let server = MockServer::start(Mode::Success).await;
+    server.configure(|faults| faults.command_delay_ms = 600);
+    let executor = server.executor(WinrmAuth::Basic, true, 30);
+    // Open the session first so the cancel lands in Command, not in Create.
+    executor.run("Get-Item .").await.expect("warm-up");
+    let running = {
+        let executor = executor.clone();
+        tokio::spawn(async move { executor.run("Start-Sleep 60").await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    executor.cancel().await.expect("cancel accepted");
+    let error = running.await.unwrap().expect_err("cancelled during dispatch");
+    assert!(error.to_string().contains("cancelled during dispatch"), "{error}");
+    wait_for_count(&server.counters.signal, 1).await;
+
+    server.configure(|faults| faults.command_delay_ms = 0);
+    executor.run("Get-Item .").await.expect("next command is not cancelled");
+    assert_eq!(server.counters.create.load(Ordering::SeqCst), 1, "session kept");
+    server.assert_no_violations();
+}
+
+#[tokio::test]
+async fn mock_cancel_during_failed_dispatch_does_not_cancel_next_command() {
+    // Review T33: a cancel parked while Command fails must be cleared.
+    let server = MockServer::start(Mode::Success).await;
+    server.configure(|faults| {
+        faults.command_delay_ms = 600;
+        faults.command_fault = true;
+    });
+    let executor = server.executor(WinrmAuth::Basic, true, 30);
+    let running = {
+        let executor = executor.clone();
+        tokio::spawn(async move { executor.run("whoami").await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    executor.cancel().await.expect("cancel accepted");
+    let error = running.await.unwrap().expect_err("dispatch failed");
+    assert!(error.to_string().contains("indeterminate"), "{error}");
+
+    server.configure(|faults| *faults = Default::default());
+    executor.run("Get-Item .").await.expect("next command runs");
+    server.assert_no_violations();
+}
+
+#[tokio::test]
+async fn mock_dropped_run_clears_registration_and_retires_session() {
+    // Review T34/T4: dropping the run future mid-dispatch must not leave a
+    // registration behind that a later idle cancel could act on, and the
+    // possibly-desynchronised session is retired.
+    let server = MockServer::start(Mode::Success).await;
+    let executor = server.executor(WinrmAuth::Basic, true, 30);
+    executor.run("Get-Item .").await.expect("warm-up");
+    server.configure(|faults| faults.command_delay_ms = 800);
+    let running = {
+        let executor = executor.clone();
+        tokio::spawn(async move { executor.run("Start-Sleep 60").await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    running.abort();
+    let _ = running.await;
+    executor.cancel().await.expect("idle cancel is a no-op");
+    wait_for_count(&server.counters.delete, 1).await;
+
+    server.configure(|faults| faults.command_delay_ms = 0);
+    executor.run("Get-Item .").await.expect("next command runs on a new session");
+    assert_eq!(server.counters.create.load(Ordering::SeqCst), 2);
+    server.assert_no_violations();
+}
+
+#[tokio::test]
+async fn mock_unreadable_command_id_retires_session() {
+    // Review T20: no usable command id means the pipeline may be running
+    // unaddressed — indeterminate, and the session is not reused.
+    let server = MockServer::start(Mode::Success).await;
+    server.configure(|faults| faults.omit_command_id = true);
+    let executor = server.executor(WinrmAuth::Basic, true, 30);
+    let error = executor.run("whoami").await.expect_err("bad command id");
+    assert!(error.to_string().contains("indeterminate"), "{error}");
+    server.configure(|faults| faults.omit_command_id = false);
+    executor.run("Get-Item .").await.expect("fresh session");
+    assert_eq!(server.counters.create.load(Ordering::SeqCst), 2);
+    server.assert_no_violations();
+}
+
+#[tokio::test]
+async fn mock_send_fault_with_failed_signal_retires_session() {
+    // Review T21: a continuation Send fails, the cleanup Signal fails too —
+    // the session must not be reused.
+    let server = MockServer::start(Mode::Success).await;
+    server.configure(|faults| {
+        faults.send_fault = true;
+        faults.signal_fault = true;
+    });
+    let executor = server.executor(WinrmAuth::Basic, true, 30);
+    let big = format!("Write-Output '{}'", "x".repeat(48 * 1024));
+    let error = executor.run(&big).await.expect_err("send fault");
+    assert!(error.to_string().contains("indeterminate"), "{error}");
+    assert_eq!(server.counters.signal.load(Ordering::SeqCst), 1, "cleanup Signal attempted");
+    server.configure(|faults| *faults = Default::default());
+    executor.run("Get-Item .").await.expect("fresh session");
+    assert_eq!(server.counters.create.load(Ordering::SeqCst), 2);
+    server.assert_no_violations();
+}
+
+#[tokio::test]
+async fn mock_failed_pool_open_deletes_shell_and_keeps_error() {
+    // Review T19: the shell from Create is deleted when the pool refuses to
+    // open, and a failing Delete does not replace the original error.
+    let server = MockServer::start(Mode::Success).await;
+    server.configure(|faults| {
+        faults.pool_refuses = true;
+        faults.delete_fault = true;
+    });
+    let executor = server.executor(WinrmAuth::Basic, true, 30);
+    let error = executor.run("whoami").await.expect_err("pool refused");
+    assert!(error.to_string().contains("refused to open"), "{error}");
+    assert_eq!(server.counters.delete.load(Ordering::SeqCst), 1);
+    assert_eq!(server.counters.command.load(Ordering::SeqCst), 0);
+    server.assert_no_violations();
+}
+
+#[test]
+fn mock_validation_reads_selectors_only_from_the_header() {
+    // Review T23: an empty header SelectorSet with the ShellId elsewhere is
+    // a wire violation.
+    let shell = uuid::Uuid::new_v4();
+    let shared = Shared {
+        shells: vec![shell],
+        ..Shared::default()
+    };
+    let misplaced = format!(
+        "<s:Envelope><s:Header><wsman:SelectorSet></wsman:SelectorSet></s:Header>\
+         <s:Body><wsman:Selector Name=\"ShellId\">{shell}</wsman:Selector><rsp:Receive/></s:Body></s:Envelope>"
+    );
+    assert!(validate_operation(&misplaced, &shared, "Receive").is_err());
+    let proper = format!(
+        "<s:Envelope><s:Header><wsman:SelectorSet><wsman:Selector Name=\"ShellId\">{shell}</wsman:Selector>\
+         </wsman:SelectorSet></s:Header><s:Body><rsp:Receive/></s:Body></s:Envelope>"
+    );
+    assert!(validate_operation(&proper, &shared, "Receive").is_ok());
 }
 
 #[tokio::test]

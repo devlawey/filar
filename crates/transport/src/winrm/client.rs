@@ -17,6 +17,11 @@
 //!
 //! `parse_receive` filters strictly on the runspace pool id and the pipeline
 //! id so concurrent traffic can never leak across pipelines.
+//!
+//! Every request carries its own HTTP timeout. Receive additionally carries
+//! a WSMan `OperationTimeout` no longer than [`MAX_RECEIVE_WAIT`] and the
+//! caller's remaining budget, so the server answers (with fault
+//! `2150858793` when idle) before the client-side timeout fires.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -26,11 +31,39 @@ use base64::Engine;
 use filar_core::{CoreError, Result};
 use uuid::Uuid;
 
-use super::auth::AuthSession;
+use super::auth::{AuthSession, HttpReply};
 use super::protocol;
+
+/// Longest server-side wait of one Receive. Short enough that a Signal
+/// queued behind a quiet Receive on a sealed session goes out promptly.
+pub(crate) const MAX_RECEIVE_WAIT: Duration = Duration::from_secs(20);
+/// Client-side slack over the `OperationTimeout` before a Receive is
+/// treated as a lost connection.
+const RECEIVE_HTTP_GRACE: Duration = Duration::from_secs(15);
+/// Bound for best-effort cleanup requests (Signal, Delete).
+pub(crate) const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Smallest per-request budget: an almost exhausted budget still gets one
+/// real round trip instead of an instant client-side timeout.
+const MIN_REQUEST_BUDGET: Duration = Duration::from_millis(500);
 
 fn soap_error(message: impl Into<String>) -> CoreError {
     CoreError::Other(format!("WinRM request failed: {}", message.into()))
+}
+
+/// Time left until `deadline`, never below [`MIN_REQUEST_BUDGET`].
+fn budget_until(deadline: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .max(MIN_REQUEST_BUDGET)
+}
+
+/// Failure of [`WsmanClient::start_pipeline`]. `command_id` is the
+/// server-assigned id when Command was accepted: the pipeline may exist on
+/// the server even though dispatch failed.
+#[derive(Debug)]
+pub(crate) struct DispatchError {
+    pub(crate) error: CoreError,
+    pub(crate) command_id: Option<Uuid>,
 }
 
 /// A verified WinRM session: one persistent shell carrying one PSRP runspace
@@ -43,6 +76,17 @@ pub(crate) struct Session {
     /// Negotiated PSRP protocol version ("2.2" or "2.3").
     pub(crate) protocol_version: String,
     pub(crate) client: Arc<WsmanClient>,
+    /// Set once the session may be out of sync with the server (a request
+    /// was abandoned mid-flight, or cleanup after a failed dispatch is
+    /// unconfirmed). A retired session is never reused.
+    pub(crate) retired: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Session {
+    /// Whether [`retired`](Self::retired) was set.
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
 }
 
 /// HTTP + authentication configuration for one target.
@@ -161,7 +205,7 @@ impl WsmanClient {
             &creation_b64,
             self.session_id,
         );
-        let response = self.post(create).await?;
+        let response = self.post(create, self.timeout).await?;
         let shell_id = protocol::parse_create_response(&response)?;
 
         // NEGOTIATION_SENT: receive until RUNSPACEPOOL_STATE Opened. The
@@ -175,7 +219,9 @@ impl WsmanClient {
                 if Instant::now() > deadline {
                     return Err(soap_error("WinRM runspace pool open timed out waiting for Opened"));
                 }
-                let data = self.receive_pool(&shell_id, &mut defragmenter, rpid).await?;
+                let data = self
+                    .receive_pool(&shell_id, &mut defragmenter, rpid, deadline)
+                    .await?;
                 if let Some(theirs) = data.protocol_version.as_deref() {
                     if theirs.starts_with("2.2") {
                         protocol_version = "2.2".to_string();
@@ -199,6 +245,8 @@ impl WsmanClient {
         let protocol_version = match negotiation.await {
             Ok(version) => version,
             Err(error) => {
+                // Best effort: a failed Delete must not replace the
+                // negotiation error the caller needs to see.
                 let _ = self.delete_shell(&shell_id).await;
                 return Err(error);
             }
@@ -209,25 +257,35 @@ impl WsmanClient {
             rpid,
             protocol_version,
             client: Arc::clone(self),
+            retired: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
     /// Start one PowerShell pipeline: CREATE_PIPELINE goes to the wire as a
     /// CommandLine whose Arguments carry the first fragment; the remaining
     /// fragments follow over Send (pypsrp `PowerShell._invoke`). Returns the
-    /// (server-assigned WSMan command id, client-chosen PSRP pipeline id)
-    /// pair: the first selects the command on Receive/Signal envelopes, the
-    /// second is the id embedded in PSRP messages of this pipeline.
+    /// server-assigned WSMan command id, which selects the command on
+    /// Send/Receive/Signal envelopes; `pid` is the client-chosen PSRP
+    /// pipeline id embedded in CREATE_PIPELINE.
+    ///
+    /// Every request is bounded by the command's `deadline`. On failure the
+    /// returned [`DispatchError`] carries the command id whenever Command was
+    /// accepted, and a best-effort Signal has already been attempted for it.
     pub(crate) async fn start_pipeline(
         &self,
         session: &Session,
+        pid: Uuid,
         create_pipeline: Vec<u8>,
-    ) -> Result<(Uuid, Uuid)> {
-        let pid = Uuid::new_v4();
+        deadline: Instant,
+    ) -> std::result::Result<Uuid, DispatchError> {
         let fragments = protocol::fragment_message(self.next_object_id(), &create_pipeline);
-        let first = base64::engine::general_purpose::STANDARD.encode(
-            fragments.first().expect("fragment_message always emits at least one fragment"),
-        );
+        let Some(first) = fragments.first() else {
+            return Err(DispatchError {
+                error: soap_error("CREATE_PIPELINE produced no fragments"),
+                command_id: None,
+            });
+        };
+        let first = base64::engine::general_purpose::STANDARD.encode(first);
         let envelope = protocol::command_line_envelope(
             &self.url,
             &session.shell_id,
@@ -235,11 +293,15 @@ impl WsmanClient {
             &first,
             self.session_id,
         );
-        let response = self.post(envelope).await?;
+        let response = self
+            .post(envelope, budget_until(deadline))
+            .await
+            .map_err(|error| DispatchError { error, command_id: None })?;
         // No fallback: without the server-assigned command id, Send/Receive/
         // Signal would target a client-made-up id while the real pipeline
         // runs unaddressed — fail the dispatch instead.
-        let command_id = protocol::parse_command_response(&response)?;
+        let command_id = protocol::parse_command_response(&response)
+            .map_err(|error| DispatchError { error, command_id: None })?;
 
         for packed in fragments.iter().skip(1) {
             let body = base64::engine::general_purpose::STANDARD.encode(packed);
@@ -250,22 +312,19 @@ impl WsmanClient {
                 &body,
                 self.session_id,
             );
-            let response = match self.post(send).await {
-                Ok(response) => response,
-                Err(error) => {
-                    // Command already created this pipeline on the server;
-                    // without the remaining fragments it would dangle —
-                    // stop it before reporting the error.
-                    let _ = self.signal_for(&session.shell_id, command_id).await;
-                    return Err(error);
-                }
-            };
-            if let Some(fault) = protocol::parse_fault(&response) {
+            if let Err(error) = self.post(send, budget_until(deadline)).await {
+                // Command already created this pipeline on the server;
+                // without the remaining fragments it would dangle — try to
+                // stop it. The caller retires the session either way, since
+                // this Signal cannot be confirmed to have landed.
                 let _ = self.signal_for(&session.shell_id, command_id).await;
-                return Err(soap_error(fault));
+                return Err(DispatchError {
+                    error,
+                    command_id: Some(command_id),
+                });
             }
         }
-        Ok((command_id, pid))
+        Ok(command_id)
     }
 
     /// WSMan Receive on the pool, before any pipeline exists (pool open).
@@ -274,53 +333,56 @@ impl WsmanClient {
         shell_id: &str,
         defragmenter: &mut protocol::Defragmenter,
         rpid: Uuid,
+        deadline: Instant,
     ) -> Result<protocol::ReceiveData> {
-        let envelope = protocol::receive_envelope(&self.url, shell_id, None, self.session_id);
-        let response = self.post_receive(envelope).await?;
+        let wait = receive_wait(deadline);
+        let envelope = protocol::receive_envelope(&self.url, shell_id, None, self.session_id, wait);
+        let response = self.post_receive(envelope, wait).await?;
         protocol::parse_receive(&response, defragmenter, rpid, None, None)
     }
 
-    /// POST one Receive envelope. A server-side operation timeout
-    /// (`2150858793` after the 60-second `OperationTimeout`) is not an
-    /// error: a quiet command simply produced nothing, so the caller gets an
-    /// empty `ReceiveData` and polls again while its own budget lasts.
-    async fn post_receive(&self, envelope: String) -> Result<String> {
-        let bytes = self
+    /// POST one Receive envelope whose `OperationTimeout` is `wait`. A
+    /// server-side operation timeout (fault `2150858793`, delivered as HTTP
+    /// 500) is not an error: a quiet command simply produced nothing, so the
+    /// caller gets an empty body and polls again while its own budget lasts.
+    /// Authentication and transport errors propagate unchanged.
+    async fn post_receive(&self, envelope: String, wait: Duration) -> Result<String> {
+        let reply = self
             .auth
-            .post(&self.http, &self.url, envelope)
-            .await
-            .map_err(|error| soap_error(error.to_string()))?;
-        let response = String::from_utf8(bytes)
-            .map_err(|_| CoreError::Other("WinRM response is not valid UTF-8".into()))?;
+            .post(&self.http, &self.url, envelope, wait + RECEIVE_HTTP_GRACE)
+            .await?;
+        let response = reply_text(&reply)?;
         if let Some(code) = protocol::parse_fault_code(&response) {
             if code == protocol::WINRM_RECEIVE_TIMEOUT_FAULT {
                 return Ok(String::new());
             }
-            let reason = protocol::parse_fault(&response)
-                .unwrap_or_else(|| format!("WSMan fault {code}"));
-            return Err(soap_error(reason));
         }
+        check_reply(&reply, &response)?;
         Ok(response)
     }
 
     /// WSMan Receive for one pipeline: the envelope selects the command by
     /// its server-assigned WSMan command id, while the embedded PSRP messages
     /// are filtered by the client-chosen pipeline id (they are independent
-    /// identifiers on the wire).
+    /// identifiers on the wire). The server-side wait never exceeds the time
+    /// left until `deadline`.
     pub(crate) async fn receive(
         &self,
         session: &Session,
         defragmenter: &mut protocol::Defragmenter,
         command_id: Uuid,
         pipeline_pid: Uuid,
+        deadline: Instant,
     ) -> Result<protocol::ReceiveData> {
+        let wait = receive_wait(deadline);
         let envelope = protocol::receive_envelope(
             &self.url,
             &session.shell_id,
             Some(command_id),
             self.session_id,
+            wait,
         );
-        let response = self.post_receive(envelope).await?;
+        let response = self.post_receive(envelope, wait).await?;
         protocol::parse_receive(
             &response,
             defragmenter,
@@ -330,13 +392,13 @@ impl WsmanClient {
         )
     }
 
-    /// WSMan Signal on one pipeline: terminates it while the pool shell
-    /// survives. Fire-and-forget — the response never enters the ordered
-    /// SSPI receive sequence, so a Signal can never corrupt an in-flight
-    /// Receive (see `auth.rs`).
+    /// WSMan Signal (terminate) on one pipeline; the pool shell survives.
+    /// Goes through the ordinary authenticated path so a sealed response is
+    /// decrypted in sequence (see `auth.rs`); on a sealed session it waits
+    /// for an in-flight Receive, which [`MAX_RECEIVE_WAIT`] bounds.
     pub(crate) async fn signal_for(&self, shell_id: &str, command_id: Uuid) -> Result<()> {
         let envelope = protocol::signal_envelope(&self.url, shell_id, command_id, self.session_id);
-        self.post_without_response(envelope).await
+        self.post(envelope, CLEANUP_TIMEOUT).await.map(|_| ())
     }
 
     /// WSMan Delete: close the persistent shell.
@@ -345,27 +407,46 @@ impl WsmanClient {
     }
 
     /// Delete one shell by id (also used for bounded cleanup of shells whose
-    /// pool negotiation failed).
-    async fn delete_shell(&self, shell_id: &str) -> Result<()> {
+    /// pool negotiation failed, and of retired sessions).
+    pub(crate) async fn delete_shell(&self, shell_id: &str) -> Result<()> {
         let envelope = protocol::delete_shell_envelope(&self.url, shell_id, self.session_id);
-        let response = self.post(envelope).await?;
-        if let Some(fault) = protocol::parse_fault(&response) {
-            return Err(soap_error(fault));
-        }
-        Ok(())
+        self.post(envelope, CLEANUP_TIMEOUT).await.map(|_| ())
     }
 
-    async fn post(&self, body: String) -> Result<String> {
-        let bytes = self.auth.post(&self.http, &self.url, body).await?;
-        let response = String::from_utf8(bytes)
-            .map_err(|_| CoreError::Other("WinRM response is not valid UTF-8".into()))?;
-        if let Some(fault) = protocol::parse_fault(&response) {
-            return Err(soap_error(fault));
-        }
+    /// POST one envelope; a SOAP fault (HTTP 500 or a fault body) is an
+    /// error carrying the fault reason.
+    async fn post(&self, body: String, timeout: Duration) -> Result<String> {
+        let reply = self.auth.post(&self.http, &self.url, body, timeout).await?;
+        let response = reply_text(&reply)?;
+        check_reply(&reply, &response)?;
         Ok(response)
     }
+}
 
-    async fn post_without_response(&self, body: String) -> Result<()> {
-        self.auth.post_without_response(&self.http, &self.url, body).await
+/// Server-side wait for the next Receive: the remaining budget, capped.
+fn receive_wait(deadline: Instant) -> Duration {
+    budget_until(deadline).min(MAX_RECEIVE_WAIT)
+}
+
+fn reply_text(reply: &HttpReply) -> Result<String> {
+    String::from_utf8(reply.body.clone())
+        .map_err(|_| CoreError::Other("WinRM response is not valid UTF-8".into()))
+}
+
+/// Turn a fault body or a non-200 status into an error.
+fn check_reply(reply: &HttpReply, response: &str) -> Result<()> {
+    if let Some(fault) = protocol::parse_fault(response) {
+        let fault = match protocol::parse_fault_code(response) {
+            Some(code) => format!("{fault} (WSMan fault {code})"),
+            None => fault,
+        };
+        return Err(soap_error(fault));
     }
+    if !reply.is_success() {
+        return Err(soap_error(format!(
+            "HTTP {} without a SOAP fault body",
+            reply.status
+        )));
+    }
+    Ok(())
 }

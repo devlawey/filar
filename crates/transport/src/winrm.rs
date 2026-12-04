@@ -5,12 +5,19 @@
 //! learns about WinRM. One [`WinrmExecutor`] owns one persistent WinRM shell
 //! carrying one PSRP runspace pool (`MinRunspaces = MaxRunspaces = 1`) — the
 //! pool is seeded through the Create `creationXml`, no separate carrier
-//! command exists. Exactly one pipeline runs at a time;
-//! [`cancel`](CommandExecutor::cancel) sends an independent WSMan Signal that
-//! never queues behind a running Receive, and never touches the execution or
-//! session mutexes.
+//! command exists. Exactly one pipeline runs at a time.
+//!
+//! Cancellation state lives in one small mutex ([`RunPhase`]): every
+//! transition (dispatch starts, command id known, run ends) and every cancel
+//! request happen under it, so a cancel is either parked for the dispatch in
+//! progress or turned into a WSMan Signal for the known command — never lost,
+//! and never left over for the next command. [`cancel`](CommandExecutor::cancel)
+//! does not wait for the Signal and never touches the execution or session
+//! mutexes. A run whose future is dropped mid-flight signals its command and
+//! retires the session, because an abandoned request may leave the sealed
+//! session out of step with the server.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -23,7 +30,7 @@ use uuid::Uuid;
 use crate::{CommandExecutor, CommandResult, StreamEvent};
 
 use self::auth::AuthSession;
-use self::client::{Session, WsmanClient};
+use self::client::{DispatchError, Session, WsmanClient};
 use self::protocol::Defragmenter;
 
 pub(crate) mod auth;
@@ -49,17 +56,33 @@ struct Inner {
     session: tokio::sync::Mutex<Option<Session>>,
     /// Held for the duration of one command: only one pipeline at a time.
     execution: Arc<tokio::sync::Mutex<()>>,
-    /// Snapshot of the in-flight command for cancellation. Never taken
-    /// while the execution permit is held: cancel works without it.
-    active: StdMutex<Option<ActiveCommand>>,
-    /// True only between the start of `drive_pipeline` and the registration
-    /// of the active command: a cancel that finds no `active` in this
-    /// window parks here instead of being lost.
-    dispatching: AtomicBool,
-    /// Cancel that arrived while `dispatching` was true.
-    cancel_pending: AtomicBool,
+    /// Phase of the current run, for cancellation. Held only for short,
+    /// non-async sections; never while awaiting.
+    phase: StdMutex<RunPhase>,
+    /// Source of per-run ids, so a guard only ever clears its own run.
+    next_run: AtomicU64,
     /// Last known working directory, tracked from the status record.
     cwd: StdMutex<Option<String>>,
+}
+
+/// Where the current run is, as seen by [`cancel`](CommandExecutor::cancel).
+enum RunPhase {
+    /// No command in flight: a cancel is a no-op.
+    Idle,
+    /// Session setup or Command/Send in flight; the command id is unknown.
+    /// A cancel is parked here and acted on as soon as the id is known.
+    Dispatching { run: u64, cancel_requested: bool },
+    /// The command runs remotely under a known id: a cancel signals it.
+    Active { run: u64, command: ActiveCommand },
+}
+
+impl RunPhase {
+    fn run(&self) -> Option<u64> {
+        match self {
+            RunPhase::Idle => None,
+            RunPhase::Dispatching { run, .. } | RunPhase::Active { run, .. } => Some(*run),
+        }
+    }
 }
 
 /// Cancellation-safe snapshot of the running command. Clone before
@@ -74,20 +97,74 @@ struct ActiveCommand {
     cancelled: Arc<AtomicBool>,
 }
 
-/// Removes the registered [`ActiveCommand`] when the command finishes.
-struct ActiveGuard<'a> {
-    inner: &'a Inner,
-    cancelled: Arc<AtomicBool>,
+impl ActiveCommand {
+    /// Mark cancelled and send the Signal in the background, once.
+    fn signal_once(&self) {
+        if !self.cancelled.swap(true, Ordering::SeqCst) {
+            spawn_signal(self.client.clone(), self.shell_id.clone(), self.command_id);
+        }
+    }
 }
 
-impl Drop for ActiveGuard<'_> {
+/// Fire a best-effort Signal without making the caller wait for it (on a
+/// sealed session it queues behind the in-flight Receive).
+fn spawn_signal(client: Arc<WsmanClient>, shell_id: String, command_id: Uuid) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        if let Err(error) = client.signal_for(&shell_id, command_id).await {
+            warn!(target: "filar_transport::winrm", %error, "WinRM Signal failed");
+        }
+    });
+}
+
+/// Mark a session unusable and delete its shell in the background. Deleting
+/// the shell also stops any pipeline still running in it.
+fn retire_session(session: &Session) {
+    if session.retired.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let client = session.client.clone();
+    let shell_id = session.shell_id.clone();
+    runtime.spawn(async move {
+        if let Err(error) = client.delete_shell(&shell_id).await {
+            warn!(target: "filar_transport::winrm", %error, "WinRM shell cleanup failed");
+        }
+    });
+}
+
+/// Owns one run's registration in [`RunPhase`]. Dropping it returns the
+/// phase to `Idle` (clearing any parked cancel). If the run did not finish —
+/// its future was dropped mid-flight — the command is signalled and the
+/// session retired.
+struct RunGuard<'a> {
+    inner: &'a Inner,
+    run: u64,
+    session: Option<Session>,
+    finished: bool,
+}
+
+impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
-        let mut active = self.inner.active.lock().unwrap_or_else(|p| p.into_inner());
-        if active
-            .as_ref()
-            .is_some_and(|entry| Arc::ptr_eq(&entry.cancelled, &self.cancelled))
-        {
-            *active = None;
+        let previous = {
+            let mut phase = self.inner.phase.lock().unwrap_or_else(|p| p.into_inner());
+            if phase.run() != Some(self.run) {
+                return;
+            }
+            std::mem::replace(&mut *phase, RunPhase::Idle)
+        };
+        if self.finished {
+            return;
+        }
+        if let RunPhase::Active { command, .. } = previous {
+            command.signal_once();
+        }
+        if let Some(session) = self.session.as_ref() {
+            retire_session(session);
         }
     }
 }
@@ -105,9 +182,8 @@ impl WinrmExecutor {
                 secrets,
                 session: tokio::sync::Mutex::new(None),
                 execution: Arc::new(tokio::sync::Mutex::new(())),
-                active: StdMutex::new(None),
-                dispatching: AtomicBool::new(false),
-                cancel_pending: AtomicBool::new(false),
+                phase: StdMutex::new(RunPhase::Idle),
+                next_run: AtomicU64::new(1),
                 cwd: StdMutex::new(None),
             }),
         })
@@ -119,7 +195,8 @@ impl WinrmExecutor {
     pub async fn close(&self) -> Result<()> {
         let _permit = self.reserve()?;
         let session = self.inner.session.lock().await.take();
-        if let Some(session) = session {
+        // A retired session's shell is already being deleted in the background.
+        if let Some(session) = session.filter(|session| !session.is_retired()) {
             session.client.delete(&session).await?;
         }
         Ok(())
@@ -181,7 +258,10 @@ impl WinrmExecutor {
     async fn ensure_session(&self) -> Result<Session> {
         let mut guard = self.inner.session.lock().await;
         if let Some(session) = guard.as_ref() {
-            return Ok(session.clone());
+            if !session.is_retired() {
+                return Ok(session.clone());
+            }
+            *guard = None;
         }
         let client = self.connect_client().await?;
         let session = match client.open().await {
@@ -205,33 +285,13 @@ impl WinrmExecutor {
         Ok(session)
     }
 
-    /// Drop the cached session so the next command reconnects.
-    async fn invalidate_session(&self) {
-        let mut guard = self.inner.session.lock().await;
-        *guard = None;
-    }
-
-    /// Fire-and-forget Signal for the running pipeline. Safe to call from
-    /// any task: it only snapshots [`ActiveCommand`].
-    async fn request_cancel(&self) {
-        let active = self
-            .inner
-            .active
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        if let Some(active) = active {
-            if !active.cancelled.swap(true, Ordering::SeqCst) {
-                let _ = active
-                    .client
-                    .signal_for(&active.shell_id, active.command_id)
-                    .await;
-            }
-        } else if self.inner.dispatching.load(Ordering::SeqCst) {
-            // The command is between session setup and active registration:
-            // park the cancel so `drive_pipeline` acts on it as soon as the
-            // command id is known.
-            self.inner.cancel_pending.store(true, Ordering::SeqCst);
+    /// Cancel whatever the current run is doing; see [`RunPhase`].
+    fn request_cancel(&self) {
+        let mut phase = self.inner.phase.lock().unwrap_or_else(|p| p.into_inner());
+        match &mut *phase {
+            RunPhase::Idle => {}
+            RunPhase::Dispatching { cancel_requested, .. } => *cancel_requested = true,
+            RunPhase::Active { command, .. } => command.signal_once(),
         }
     }
 
@@ -279,20 +339,46 @@ impl WinrmExecutor {
         command: &str,
         events: Option<mpsc::Sender<StreamEvent>>,
     ) -> Result<CommandResult> {
+        let run = self.inner.next_run.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut phase = self.inner.phase.lock().unwrap_or_else(|p| p.into_inner());
+            *phase = RunPhase::Dispatching {
+                run,
+                cancel_requested: false,
+            };
+        }
+        let mut guard = RunGuard {
+            inner: &self.inner,
+            run,
+            session: None,
+            finished: false,
+        };
+        let result = self.drive_registered(command, events, &mut guard).await;
+        guard.finished = true;
+        result
+    }
+
+    /// Body of [`drive_pipeline`](Self::drive_pipeline) once the run is
+    /// registered in [`RunPhase`].
+    async fn drive_registered(
+        &self,
+        command: &str,
+        events: Option<mpsc::Sender<StreamEvent>>,
+        guard: &mut RunGuard<'_>,
+    ) -> Result<CommandResult> {
+        let run = guard.run;
         let session = self.ensure_session().await?;
+        guard.session = Some(session.clone());
         let client = session.client.clone();
 
         let marker = format!("__FILAR_{}__", Uuid::new_v4());
         let script = Self::invocation_script(command, self.cwd_restore().as_deref(), &marker);
         let pid = Uuid::new_v4();
         let timeout = self.timeout();
-        // The command budget covers dispatch too: Command and the continuation
-        // Sends are HTTP round trips and must not get a fresh timeout each.
+        // The command budget covers dispatch too: Command and the
+        // continuation Sends are bounded by the same deadline as Receive.
         let started = Instant::now();
         let deadline = started + timeout;
-        // Arm the dispatch window: a cancel that lands between here and the
-        // active-command registration below must not be lost.
-        self.inner.dispatching.store(true, Ordering::SeqCst);
 
         // CREATE_PIPELINE goes to the wire as a CommandLine (first fragment
         // in Arguments); no END_OF_PIPELINE_INPUT is sent because the
@@ -303,24 +389,15 @@ impl WinrmExecutor {
             pid,
             &protocol::create_pipeline_payload(&script, &session.protocol_version),
         );
-        if self.inner.cancel_pending.swap(false, Ordering::SeqCst) {
-            self.inner.dispatching.store(false, Ordering::SeqCst);
+        if self.take_parked_cancel(run) {
             return Err(CoreError::Other("WinRM command was cancelled before dispatch".into()));
         }
-        let command_id = match client.start_pipeline(&session, create).await {
-            Ok((command_id, _pipeline_pid)) => command_id,
-            Err(error) => {
-                self.inner.dispatching.store(false, Ordering::SeqCst);
-                let active = ActiveCommand {
-                    client: client.clone(),
-                    shell_id: session.shell_id.clone(),
-                    command_id: pid,
-                    cancelled: Arc::new(AtomicBool::new(false)),
-                };
-                return self.after_dispatch_error(error, &active).await;
+        let command_id = match client.start_pipeline(&session, pid, create, deadline).await {
+            Ok(command_id) => command_id,
+            Err(DispatchError { error, command_id }) => {
+                return Err(self.after_dispatch_error(error, &session, command_id.is_some()));
             }
         };
-        self.inner.dispatching.store(false, Ordering::SeqCst);
 
         let active = ActiveCommand {
             client: client.clone(),
@@ -328,20 +405,25 @@ impl WinrmExecutor {
             command_id,
             cancelled: Arc::new(AtomicBool::new(false)),
         };
-        if self.inner.cancel_pending.swap(false, Ordering::SeqCst) {
-            // The cancel raced the Command dispatch: the pipeline exists on
-            // the server now, so signal it before reporting the error.
-            let _ = client.signal_for(&session.shell_id, command_id).await;
+        // Publish the command id and look at a parked cancel in one step: a
+        // cancel either landed before (parked, handled here) or lands after
+        // (sees `Active` and signals) — there is no window in between.
+        let cancelled_during_dispatch = {
+            let mut phase = self.inner.phase.lock().unwrap_or_else(|p| p.into_inner());
+            let parked = matches!(
+                &*phase,
+                RunPhase::Dispatching { run: current, cancel_requested: true } if *current == run
+            );
+            *phase = RunPhase::Active {
+                run,
+                command: active.clone(),
+            };
+            parked
+        };
+        if cancelled_during_dispatch {
+            active.signal_once();
             return Err(CoreError::Other("WinRM command was cancelled during dispatch".into()));
         }
-        {
-            let mut slot = self.inner.active.lock().unwrap_or_else(|p| p.into_inner());
-            *slot = Some(active.clone());
-        }
-        let _guard = ActiveGuard {
-            inner: &self.inner,
-            cancelled: active.cancelled.clone(),
-        };
 
         let mut defragmenter = Defragmenter::new();
         let mut filter = StatusFilter::new(marker);
@@ -354,16 +436,22 @@ impl WinrmExecutor {
             if active.cancelled.load(Ordering::SeqCst) {
                 return Err(CoreError::Other("WinRM command was cancelled".into()));
             }
-            if Instant::now() > deadline {
-                self.request_cancel().await;
+            if Instant::now() >= deadline {
+                active.signal_once();
                 return Err(CoreError::Other(format!(
                     "WinRM command timed out after {}s",
                     timeout.as_secs()
                 )));
             }
-            let mut data = match client.receive(&session, &mut defragmenter, command_id, pid).await {
+            // Each Receive waits server-side at most until the deadline (see
+            // `client::receive_wait`), so a terminal reply in hand was
+            // produced within the budget.
+            let mut data = match client
+                .receive(&session, &mut defragmenter, command_id, pid, deadline)
+                .await
+            {
                 Ok(data) => data,
-                Err(error) => return self.after_dispatch_error(error, &active).await,
+                Err(error) => return Err(self.after_dispatch_error(error, &session, true)),
             };
             if let Some(exit) = data.exit_code.take() {
                 last_exit = Some(exit);
@@ -430,23 +518,43 @@ impl WinrmExecutor {
         })
     }
 
-    /// Errors after the pipeline was created must never look retryable: the
-    /// command may be running (or have run) remotely. Invalidate the session
-    /// on connection loss so the next command reconnects, but report the
-    /// outcome as indeterminate.
-    async fn after_dispatch_error(
-        &self,
-        error: CoreError,
-        active: &ActiveCommand,
-    ) -> Result<CommandResult> {
-        let _ = active.cancelled;
-        if crate::error::is_connection_lost(&error) {
-            self.invalidate_session().await;
-            return Err(CoreError::Other(format!(
-                "WinRM connection lost after command dispatch; result is indeterminate: {error}"
-            )));
+    /// Consume a cancel parked for `run` while it is still dispatching.
+    fn take_parked_cancel(&self, run: u64) -> bool {
+        let mut phase = self.inner.phase.lock().unwrap_or_else(|p| p.into_inner());
+        match &mut *phase {
+            RunPhase::Dispatching {
+                run: current,
+                cancel_requested,
+            } if *current == run => std::mem::take(cancel_requested),
+            _ => false,
         }
-        Err(error)
+    }
+
+    /// Errors once Command may have reached the server must never look
+    /// retryable: the command may be running (or have run) remotely. The
+    /// session is retired — its shell deleted best-effort, which also stops
+    /// a dangling pipeline — so the next command opens a fresh one, and the
+    /// outcome is reported as indeterminate. A credential rejection keeps
+    /// its type so callers can tell it apart.
+    fn after_dispatch_error(&self, error: CoreError, session: &Session, dispatched: bool) -> CoreError {
+        retire_session(session);
+        if matches!(error, CoreError::AccessDenied(_)) {
+            return error;
+        }
+        let stage = if dispatched {
+            "after command dispatch"
+        } else {
+            "during command dispatch"
+        };
+        if crate::error::is_connection_lost(&error) {
+            CoreError::Other(format!(
+                "WinRM connection lost {stage}; result is indeterminate: {error}"
+            ))
+        } else {
+            CoreError::Other(format!(
+                "WinRM request failed {stage}; result is indeterminate: {error}"
+            ))
+        }
     }
 
     async fn emit(
@@ -469,12 +577,7 @@ impl WinrmExecutor {
         if events.send(event).await.is_err() {
             // The streaming receiver was dropped: stop the pipeline instead
             // of leaving it running on the target.
-            if !active.cancelled.swap(true, Ordering::SeqCst) {
-                let _ = active
-                    .client
-                    .signal_for(&active.shell_id, active.command_id)
-                    .await;
-            }
+            active.signal_once();
             return Err(CoreError::Other(
                 "WinRM streaming receiver was dropped; command cancelled".into(),
             ));
@@ -509,7 +612,7 @@ impl CommandExecutor for WinrmExecutor {
     }
 
     async fn cancel(&self) -> Result<()> {
-        self.request_cancel().await;
+        self.request_cancel();
         Ok(())
     }
 

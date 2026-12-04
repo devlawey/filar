@@ -259,6 +259,14 @@ impl Defragmenter {
         let start = flags & FRAGMENT_FLAG_START != 0;
         let end = flags & FRAGMENT_FLAG_END != 0;
         let fresh = !self.buffers.contains_key(&object_id);
+        if !fresh && start {
+            // A start flag for an object that is still being reassembled
+            // would silently discard the pending bytes: reject it before the
+            // buffer is touched.
+            return Err(protocol_error(format!(
+                "PSRP fragment {fragment_id} restarts object {object_id} before it ended"
+            )));
+        }
         if fresh {
             // The first fragment of an object must carry the start flag: an
             // end-only fragment would fabricate a message out of thin air.
@@ -455,7 +463,11 @@ pub(crate) fn decode_ps_string(value: &str) -> String {
 fn extract_output_text(payload: &str) -> Vec<String> {
     let mut values = Vec::new();
     let mut reader = Reader::from_str(payload);
-    reader.config_mut().trim_text(true);
+    // No trimming: quick-xml trims each Text event separately, and entity
+    // references split a value into several events, so `A &amp; B` would
+    // collapse to `A&B`. Formatting whitespace outside captured elements is
+    // ignored because only captured elements accumulate text.
+    reader.config_mut().trim_text(false);
     let mut stack: Vec<String> = Vec::new();
     // Active capture: (element local name, accumulated text). Values are
     // emitted when the captured element closes, so entity references split
@@ -555,7 +567,8 @@ fn resolve_entity(reference: &[u8]) -> Option<String> {
 /// Extract the exception message from an ERROR_RECORD payload.
 fn extract_error_text(payload: &str) -> String {
     let mut reader = Reader::from_str(payload);
-    reader.config_mut().trim_text(true);
+    // Whitespace inside the message is content (see `extract_output_text`).
+    reader.config_mut().trim_text(false);
     let mut stack: Vec<String> = Vec::new();
     // Accumulate the captured element's text until it closes: entity
     // references arrive as separate `GeneralRef` events in quick-xml 0.38.
@@ -643,7 +656,7 @@ fn read_element_text(reader: &mut Reader<&[u8]>) -> Option<String> {
 /// Extract an `<S N="name">` string value out of a small CLIXML payload.
 fn extract_named_string(payload: &str, wanted_name: &str) -> Option<String> {
     let mut reader = Reader::from_str(payload);
-    reader.config_mut().trim_text(true);
+    reader.config_mut().trim_text(false);
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(element)) => {
@@ -929,6 +942,11 @@ fn handle_psrp_message(
             }
         }
         MT_PIPELINE_STATE => {
+            // A terminal state of another pipeline in the same pool must not
+            // end this run (or mark it failed).
+            if expected_pid.is_some_and(|expected| pid != expected) {
+                return Ok(());
+            }
             if let Some(state) = extract_i32(payload, "PipelineState") {
                 data.pipeline_state = Some(state);
                 if state == PIPELINE_FAILED {
@@ -960,41 +978,45 @@ fn handle_psrp_message(
 /// Extract the fault reason from a WSMan SOAP fault, if this is a fault body.
 pub(crate) fn parse_fault(xml: &str) -> Option<String> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    // Untrimmed: entity references split one value into several events, and
+    // per-event trimming would drop the spaces around them. Each complete
+    // value is trimmed once when its element closes.
+    reader.config_mut().trim_text(false);
     let mut in_reason = false;
-    let mut in_value = false;
-    let mut reason = String::new();
+    let mut current: Option<String> = None;
+    let mut values: Vec<String> = Vec::new();
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(element)) => match element.local_name().as_ref() {
                 b"Reason" => in_reason = true,
-                b"Text" if in_reason => in_value = true,
-                b"Value" if !in_reason => in_value = true,
+                b"Text" if in_reason => current = Some(String::new()),
+                b"Value" if !in_reason => current = Some(String::new()),
                 _ => {}
             },
             Ok(quick_xml::events::Event::Text(text)) => {
-                if in_value {
+                if let Some(value) = current.as_mut() {
                     if let Ok(raw) = text.decode() {
-                        if !reason.is_empty() {
-                            reason.push_str(": ");
-                        }
-                        reason.push_str(&xml_unescape(&raw));
+                        value.push_str(&xml_unescape(&raw));
                     }
                 }
             }
             Ok(quick_xml::events::Event::GeneralRef(reference)) => {
-                if in_value {
+                if let Some(value) = current.as_mut() {
                     if let Some(resolved) = resolve_entity(reference.as_ref()) {
-                        if !reason.is_empty() {
-                            reason.push_str(": ");
-                        }
-                        reason.push_str(&resolved);
+                        value.push_str(&resolved);
                     }
                 }
             }
             Ok(quick_xml::events::Event::End(element)) => match element.local_name().as_ref() {
                 b"Reason" => in_reason = false,
-                b"Text" | b"Value" => in_value = false,
+                b"Text" | b"Value" => {
+                    if let Some(value) = current.take() {
+                        let value = value.trim();
+                        if !value.is_empty() {
+                            values.push(value.to_string());
+                        }
+                    }
+                }
                 _ => {}
             },
             Ok(quick_xml::events::Event::Eof) => break,
@@ -1002,10 +1024,11 @@ pub(crate) fn parse_fault(xml: &str) -> Option<String> {
             _ => {}
         }
     }
-    if reason.is_empty() {
+    if values.is_empty() {
         None
     } else {
-        Some(reason)
+        // Separators only between separate values, never inside one.
+        Some(values.join(": "))
     }
 }
 
@@ -1165,15 +1188,29 @@ pub(crate) fn command_line_envelope(
     wrap_envelope(header, body)
 }
 
+/// `xs:duration` for a WSMan `OperationTimeout` (`PT1.500S`).
+pub(crate) fn xml_duration(duration: std::time::Duration) -> String {
+    format!("PT{}.{:03}S", duration.as_secs(), duration.subsec_millis())
+}
+
 /// WSMan Receive: poll the given pipeline's streams, or the pool when `pid`
 /// is `None` (pypsrp `RunspacePool._receive`).
-pub(crate) fn receive_envelope(url: &str, shell_id: &str, pid: Option<Uuid>, session_id: Uuid) -> String {
+pub(crate) fn receive_envelope(
+    url: &str,
+    shell_id: &str,
+    pid: Option<Uuid>,
+    session_id: Uuid,
+    operation_timeout: std::time::Duration,
+) -> String {
     let header = envelope_header(ACTION_RECEIVE, url, Some(session_id), None);
-    // Bound how long one Receive holds the ordered SSPI lock on a quiet
-    // command: after the operation timeout the server answers with fault
-    // 2150858793, which the client retries while the command budget lasts
-    // (pypsrp uses the same 60-second default).
-    let header = format!("{header}<wsman:OperationTimeout>PT60S</wsman:OperationTimeout>");
+    // Bound how long one Receive waits server-side on a quiet command: after
+    // the operation timeout the server answers with fault 2150858793, which
+    // the client retries while the command budget lasts. The caller derives
+    // the value from the remaining budget, so a Receive never outlives it.
+    let header = format!(
+        "{header}<wsman:OperationTimeout>{}</wsman:OperationTimeout>",
+        xml_duration(operation_timeout)
+    );
     let header = format!("{header}{}", selector_set(shell_id));
     let command_id = pid
         .map(|pid| format!(" CommandId=\"{pid}\""))
@@ -1438,6 +1475,12 @@ mod tests {
         let mut defrag = Defragmenter::new();
         defrag.push(&frag).unwrap();
         let err = defrag.push(&frag).unwrap_err();
+        // A duplicate start fragment is caught as a restart of the pending
+        // object, before its buffer is touched.
+        assert!(err.to_string().contains("restarts object"), "{err}");
+        let middle = pack_fragment(9, 1, b"m", false, false);
+        defrag.push(&middle).unwrap();
+        let err = defrag.push(&middle).unwrap_err();
         assert!(err.to_string().contains("does not match expected"), "{err}");
     }
 
@@ -1706,5 +1749,86 @@ mod tests {
         assert!(envelope.contains("<rsp:Arguments>Zmlyc3Q=</rsp:Arguments>"), "{envelope}");
         assert!(envelope.contains("Name=\"WINRS_SKIP_CMD_SHELL\">FALSE</wsman:Option>"), "{envelope}");
         assert!(envelope.contains(&format!("<wsman:ResourceURI s:mustUnderstand=\"true\">{RESOURCE_POWERSHELL}</wsman:ResourceURI>")), "{envelope}");
+    }
+
+    #[test]
+    fn defrag_rejects_restart_of_pending_object() {
+        // A start fragment arriving for an object that is still being
+        // reassembled must be refused before the buffer changes (review T27).
+        let mut defrag = Defragmenter::new();
+        assert!(defrag.push(&pack_fragment(9, 0, b"abc", true, false)).unwrap().is_none());
+        let restart = pack_fragment(9, 1, b"xyz", true, false);
+        assert!(defrag.push(&restart).is_err());
+
+        let mut defrag = Defragmenter::new();
+        assert!(defrag.push(&pack_fragment(9, 0, b"abc", true, false)).unwrap().is_none());
+        let restart_and_end = pack_fragment(9, 1, b"xyz", true, true);
+        assert!(defrag.push(&restart_and_end).is_err());
+    }
+
+    #[test]
+    fn clixml_values_keep_whitespace_around_entities() {
+        assert_eq!(
+            extract_output_text("<S>A &amp; B</S><S>  padded  </S>"),
+            vec!["A & B".to_string(), "  padded  ".to_string()]
+        );
+        let error = "<Obj RefId=\"0\"><MS><Obj N=\"Exception\" RefId=\"1\"><MS>\
+                     <S N=\"Message\">path C:\\a &amp; b not found</S></MS></Obj></MS></Obj>";
+        assert_eq!(extract_error_text(error), "path C:\\a & b not found");
+        assert_eq!(
+            extract_named_string("<MS><S N=\"protocolversion\"> 2.3 </S></MS>", "protocolversion")
+                .as_deref(),
+            Some(" 2.3 ")
+        );
+    }
+
+    #[test]
+    fn fault_reason_is_not_split_at_entities() {
+        let xml = format!(
+            "<s:Envelope xmlns:s=\"{NS_SOAP}\"><s:Body><s:Fault>\
+               <s:Code><s:Value>s:Receiver</s:Value></s:Code>\
+               <s:Reason><s:Text xml:lang=\"en-US\">A&amp;B failed</s:Text></s:Reason>\
+             </s:Fault></s:Body></s:Envelope>"
+        );
+        assert_eq!(parse_fault(&xml).as_deref(), Some("s:Receiver: A&B failed"));
+    }
+
+    #[test]
+    fn foreign_pipeline_state_does_not_end_the_run() {
+        let rpid = Uuid::new_v4();
+        let mine = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let state = server_message(
+            MT_PIPELINE_STATE,
+            rpid,
+            other,
+            b"<Obj RefId=\"0\"><MS><I32 N=\"PipelineState\">5</I32></MS></Obj>",
+        );
+        let xml = format!(
+            "<s:Envelope xmlns:s=\"{NS_SOAP}\" xmlns:rsp=\"{NS_RSP}\"><s:Body>\
+               <rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{}</rsp:Stream></rsp:ReceiveResponse>\
+             </s:Body></s:Envelope>",
+            base64(&state)
+        );
+        let mut defrag = Defragmenter::new();
+        let data = parse_receive(&xml, &mut defrag, rpid, None, Some(mine)).unwrap();
+        assert!(data.pipeline_state.is_none());
+        assert!(data.failure.is_none());
+        assert!(!data.is_terminal());
+    }
+
+    #[test]
+    fn receive_envelope_carries_operation_timeout() {
+        let envelope = receive_envelope(
+            "https://h:5986/wsman",
+            "SHELL",
+            None,
+            Uuid::nil(),
+            std::time::Duration::from_millis(1500),
+        );
+        assert!(
+            envelope.contains("<wsman:OperationTimeout>PT1.500S</wsman:OperationTimeout>"),
+            "{envelope}"
+        );
     }
 }
