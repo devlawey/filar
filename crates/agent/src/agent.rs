@@ -429,6 +429,12 @@ fn winrm_prompt_parts(info: Option<&str>) -> (String, String) {
          secret to a cmdlet parameter, e.g. `ConvertTo-SecureString $FILAR_SECRET_1 -AsPlainText \
          -Force`, or to a native program through `$env:FILAR_SECRET_1`; never write it to output \
          or to a file. \
+         Where the rules above name POSIX commands, use the PowerShell equivalents: for disk \
+         space `Get-PSDrive -PSProvider FileSystem` or `Get-Volume`, for a directory's size \
+         `Get-ChildItem -Recurse -File | Measure-Object -Property Length -Sum`, to view a file \
+         `Get-Content -Tail 50` instead of less, and to edit one `Set-Content`/`Add-Content` or \
+         `(Get-Content <file>) -replace 'old','new' | Set-Content <file>` instead of sed, tee or \
+         heredocs. \
          Background job tools are NOT available on this target, whatever rule 10 says: run \
          commands directly, keep each within the command timeout, and narrow a long operation \
          (a path, -MaxEvents, -First) instead.";
@@ -3477,6 +3483,10 @@ mod tests {
         assert!(prompt.contains("removed right after it"));
         // Background jobs are not offered.
         assert!(prompt.contains("Background job tools are NOT available"));
+        // The shared rules' POSIX examples get PowerShell equivalents.
+        assert!(prompt.contains("Where the rules above name POSIX commands"));
+        assert!(prompt.contains("Get-PSDrive -PSProvider FileSystem"));
+        assert!(prompt.contains("instead of sed, tee or heredocs"));
         // The shared safety rules are still there.
         assert!(prompt.contains("Never put passwords or secrets directly in commands"));
         // Without host info the transport line still reads naturally.

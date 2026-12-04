@@ -15237,8 +15237,24 @@ WinRM.
 `ArbiterContext` получил поле `winrm`, `OsFamily` — вариант `Windows`
 (ломает литералы и исчерпывающие `match`, описано в ENGINE_API).
 
+**Ревью (CodeRabbit, раунд 1).**
+- Отменённая команда больше не оставляет секреты следующей: после
+  cancel или таймаута сессия выводится из оборота синхронно, затем идут
+  Signal и Delete шелла (`ActiveCommand::stop`, единственный путь
+  остановки).
+- В обёртке очистка `FILAR_SECRET_*` перенесена в `finally` после захвата
+  `$?`. Пойманная ошибка выводится после неё с `-ErrorAction Continue`,
+  чтобы пользовательский `$ErrorActionPreference = 'Stop'` не сделал её
+  прерывающей.
+- В промпт добавлены PowerShell-эквиваленты POSIX-примеров общих правил
+  (`df`/`du`, `sed`/`tee`). В eval появился ассерт `toolsNotCalled`: win-04
+  ловит вызов `start_background_job` по имени инструмента.
+
 **Дальше.** #711: вкладка WinRM в TUI — `winrm_mode`, выбор
 `ReadOnlyExecutor::powershell` и проброс секретов. Вне скоупа:
-`read_file`/`list_dir` строят POSIX-команды (`cat`, `ls -la`); на
-PowerShell они работают через алиасы, кроме путей с `'`.
+`read_file`/`list_dir` строят POSIX-команды (`cat '…'`, `ls -la '…'`). На
+PowerShell это алиасы `Get-Content`/`Get-ChildItem` с POSIX-опциями.
+`ls -la` работает, только если `-la` разбирается как сокращение
+`-LiteralPath`; на живом хосте это не проверено. Пути с `'` ломают
+POSIX-кавычки в любом случае. Нужны PowerShell-формы этих инструментов.
 

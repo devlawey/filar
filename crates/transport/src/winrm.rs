@@ -108,25 +108,26 @@ struct ActiveCommand {
 }
 
 impl ActiveCommand {
-    /// Mark cancelled and stop the pipeline in the background, once.
+    /// Stop the command once: mark it cancelled, retire its session, then —
+    /// in one ordered background task — Signal the pipeline and delete the
+    /// shell.
     ///
-    /// The Signal task holds the session's `stopping` lock, so the next
-    /// command on this session waits until the stop is confirmed; if the
-    /// Signal fails the session is retired instead of being reused while
-    /// the old pipeline may still occupy the single runspace.
-    fn signal_once(&self) {
+    /// The session is retired synchronously, before the task runs, so the
+    /// next command never reuses this runspace: a stopped pipeline skips the
+    /// wrapper's tail, which is where `FILAR_SECRET_*` variables are removed
+    /// (#710), and it may have left half-done state behind. Deleting the
+    /// shell discards both; the next command opens a fresh session.
+    fn stop(&self) {
         if self.cancelled.swap(true, Ordering::SeqCst) {
             return;
         }
         self.wake.notify_one();
+        self.session.retired.store(true, Ordering::SeqCst);
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            retire_session(&self.session);
             return;
         };
-        // Take the lock synchronously when it is free: the spawned task may
-        // not be polled before the next command reaches `ensure_session`.
-        // If another cleanup holds it, queue behind it inside the task — the
-        // Signal never runs without the lock.
+        // Signal before Delete: a Delete racing ahead would make the Signal
+        // address a shell that no longer exists.
         let held = self.session.stopping.clone().try_lock_owned().ok();
         let session = self.session.clone();
         let command_id = self.command_id;
@@ -136,31 +137,7 @@ impl ActiveCommand {
                 None => session.stopping.clone().lock_owned().await,
             };
             if let Err(error) = session.client.signal_for(&session.shell_id, command_id).await {
-                warn!(target: "filar_transport::winrm", %error, "WinRM Signal failed; retiring the session");
-                retire_session(&session);
-            }
-        });
-    }
-
-    /// Stop the command and retire its session in one ordered background
-    /// task: Signal first, then Delete — a Delete racing ahead would make
-    /// the Signal address a shell that no longer exists.
-    fn stop_and_retire(&self) {
-        let first_stop = !self.cancelled.swap(true, Ordering::SeqCst);
-        self.wake.notify_one();
-        if self.session.retired.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let session = self.session.clone();
-        let command_id = self.command_id;
-        runtime.spawn(async move {
-            // Wait for a Signal already in flight, then add ours if needed.
-            let _stopping = session.stopping.lock().await;
-            if first_stop {
-                let _ = session.client.signal_for(&session.shell_id, command_id).await;
+                warn!(target: "filar_transport::winrm", %error, "WinRM Signal failed");
             }
             if let Err(error) = session.client.delete_shell(&session.shell_id).await {
                 warn!(target: "filar_transport::winrm", %error, "WinRM shell cleanup failed");
@@ -216,7 +193,7 @@ impl Drop for RunGuard {
             return;
         }
         if let RunPhase::Active { command, .. } = previous {
-            command.stop_and_retire();
+            command.stop();
         } else if let Some(session) = self.session.as_ref() {
             retire_session(session);
         }
@@ -312,10 +289,8 @@ impl WinrmExecutor {
     async fn ensure_session(&self) -> Result<Session> {
         let mut guard = self.inner.session.lock().await;
         if let Some(session) = guard.as_ref() {
-            // Wait for a Signal still stopping the previous command: the
-            // pool has one runspace, so reuse only after confirmed cleanup
-            // (a failed Signal retires the session).
-            drop(session.stopping.lock().await);
+            // A stopped command retires its session synchronously, so a
+            // live session here never holds a stopped pipeline's state.
             if !session.is_retired() {
                 return Ok(session.clone());
             }
@@ -349,7 +324,7 @@ impl WinrmExecutor {
         match &mut *phase {
             RunPhase::Idle => {}
             RunPhase::Dispatching { cancel_requested, .. } => *cancel_requested = true,
-            RunPhase::Active { command, .. } => command.signal_once(),
+            RunPhase::Active { command, .. } => command.stop(),
         }
     }
 
@@ -362,12 +337,16 @@ impl WinrmExecutor {
     /// `Invoke-Expression`, snapshot `$?` / `$LASTEXITCODE` / the FileSystem
     /// cwd, and emit a unique-marker status record we can strip from stdout.
     ///
-    /// After the snapshot — so it cannot change the command's status — the
-    /// script removes the `FILAR_SECRET_*` variables and environment
-    /// variables the secret layer set for this command (#710): the runspace
-    /// persists between commands, and a secret must not outlive the command
-    /// that used it. A pipeline stopped by a Signal skips this tail; the next
-    /// command's wrapper removes the leftovers.
+    /// A `finally` block — after `$?` is captured, so it cannot change the
+    /// command's status — removes the `FILAR_SECRET_*` variables and
+    /// environment variables the secret layer set for this command (#710):
+    /// the runspace persists between commands, and a secret must not outlive
+    /// the command that used it. The caught error is re-emitted only after
+    /// that, with `-ErrorAction Continue`, so a user's
+    /// `$ErrorActionPreference = 'Stop'` cannot turn the report into a
+    /// terminating error that skips the cleanup or the status record. A
+    /// pipeline stopped by a Signal skips the wrapper entirely; its session
+    /// is retired instead (see `ActiveCommand::stop`).
     ///
     /// A bare `exit N` would tear down the pipeline before the record is
     /// written; the exit code path via `$LASTEXITCODE` does not rely on it.
@@ -375,7 +354,7 @@ impl WinrmExecutor {
         let command = Self::powershell_literal(&format!("{}{}", restore.unwrap_or(""), command));
         let marker_literal = Self::powershell_literal(marker);
         format!(
-            "$global:LASTEXITCODE = 0; try {{ Invoke-Expression -Command {command}; $__filar_ok = $? }} catch {{ $__filar_ok = $false; Write-Error -ErrorRecord $_ }}; if ($__filar_ok) {{ $__filar_exit = [int]$LASTEXITCODE }} elseif ($null -ne $LASTEXITCODE -and [int]$LASTEXITCODE -ne 0) {{ $__filar_exit = [int]$LASTEXITCODE }} else {{ $__filar_exit = 1 }}; $__filar_cwd = (Get-Location -PSProvider FileSystem).ProviderPath; Remove-Variable -Name 'FILAR_SECRET_*' -Scope Global -Force -ErrorAction SilentlyContinue; Remove-Item -Path 'Env:FILAR_SECRET_*' -ErrorAction SilentlyContinue; $__filar_status = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(\"$__filar_ok|$__filar_exit|$__filar_cwd\")); Write-Output ({marker_literal} + $__filar_status + '__END__')"
+            "$global:LASTEXITCODE = 0; $__filar_ok = $false; $__filar_err = $null; try {{ try {{ Invoke-Expression -Command {command}; $__filar_ok = $? }} catch {{ $__filar_ok = $false; $__filar_err = $_ }} }} finally {{ Remove-Variable -Name 'FILAR_SECRET_*' -Scope Global -Force -ErrorAction SilentlyContinue; Remove-Item -Path 'Env:FILAR_SECRET_*' -ErrorAction SilentlyContinue }}; if ($null -ne $__filar_err) {{ Write-Error -ErrorRecord $__filar_err -ErrorAction Continue }}; if ($__filar_ok) {{ $__filar_exit = [int]$LASTEXITCODE }} elseif ($null -ne $LASTEXITCODE -and [int]$LASTEXITCODE -ne 0) {{ $__filar_exit = [int]$LASTEXITCODE }} else {{ $__filar_exit = 1 }}; $__filar_cwd = (Get-Location -PSProvider FileSystem).ProviderPath; $__filar_status = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(\"$__filar_ok|$__filar_exit|$__filar_cwd\")); Write-Output ({marker_literal} + $__filar_status + '__END__')"
         )
     }
 
@@ -488,7 +467,7 @@ impl WinrmExecutor {
             parked
         };
         if cancelled_during_dispatch {
-            active.signal_once();
+            active.stop();
             return Err(CoreError::Other("WinRM command was cancelled during dispatch".into()));
         }
 
@@ -505,11 +484,11 @@ impl WinrmExecutor {
                 return Err(cancelled_error());
             }
             if Instant::now() >= deadline {
-                active.signal_once();
+                active.stop();
                 return Err(budget.timed_out());
             }
             if events.as_ref().is_some_and(|tx| tx.is_closed()) {
-                active.signal_once();
+                active.stop();
                 return Err(receiver_dropped_error());
             }
             // Each Receive waits server-side at most until the deadline (see
@@ -523,7 +502,7 @@ impl WinrmExecutor {
                         // The consumer left during a quiet Receive: abandon
                         // it (the session cannot be trusted afterwards) and
                         // stop the pipeline.
-                        active.stop_and_retire();
+                        active.stop();
                         return Err(receiver_dropped_error());
                     }
                 },
@@ -670,14 +649,14 @@ impl WinrmExecutor {
                     if sent.is_err() {
                         // The streaming receiver was dropped: stop the
                         // pipeline instead of leaving it running.
-                        active.signal_once();
+                        active.stop();
                         return Err(receiver_dropped_error());
                     }
                     return Ok(());
                 }
                 () = active.wake.notified() => {}
                 () = tokio::time::sleep_until(budget.deadline.into()) => {
-                    active.signal_once();
+                    active.stop();
                     return Err(budget.timed_out());
                 }
             }
@@ -930,15 +909,22 @@ mod tests {
     #[test]
     fn invocation_script_removes_secret_variables_before_the_status_record() {
         let script = WinrmExecutor::invocation_script("Get-Item .", None, "__FILAR_m__");
-        let cleanup = script
-            .find("Remove-Variable -Name 'FILAR_SECRET_*' -Scope Global")
-            .expect("secret variables are removed");
-        let env_cleanup = script
-            .find("Remove-Item -Path 'Env:FILAR_SECRET_*'")
-            .expect("secret environment variables are removed");
-        let snapshot = script.find("$__filar_exit = ").expect("exit snapshot");
-        let record = script.find("Write-Output (").expect("status record");
-        assert!(snapshot < cleanup && cleanup < env_cleanup && env_cleanup < record, "{script}");
+        let position = |needle: &str| {
+            script
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} missing from {script}"))
+        };
+        let status = position("$__filar_ok = $?");
+        let finally = position("finally {");
+        let cleanup = position("Remove-Variable -Name 'FILAR_SECRET_*' -Scope Global");
+        let env_cleanup = position("Remove-Item -Path 'Env:FILAR_SECRET_*'");
+        let report = position("Write-Error -ErrorRecord $__filar_err -ErrorAction Continue");
+        let record = position("Write-Output (");
+        assert!(status < finally && finally < cleanup && cleanup < env_cleanup, "{script}");
+        assert!(env_cleanup < report && report < record, "{script}");
+        // The caught error is no longer written from inside the catch block,
+        // where `$ErrorActionPreference = 'Stop'` would make it terminate.
+        assert!(!script.contains("Write-Error -ErrorRecord $_ "), "{script}");
     }
 
     #[test]

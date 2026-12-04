@@ -843,8 +843,14 @@ What the WinRM agent prompt assumes and why:
   so `Invoke-Expression` runs in the global scope and variables/functions
   persist between commands — until the session is reopened after a
   cancel, a timeout or a connection error. The wrapper removes
-  `FILAR_SECRET_*` variables (PowerShell and environment) after each
-  command's status is recorded.
+  `FILAR_SECRET_*` variables (PowerShell and environment) in a `finally`
+  block after each command's `$?` is recorded, and re-emits a caught error
+  only afterwards with `-ErrorAction Continue` — under a user's
+  `$ErrorActionPreference = 'Stop'`, `Write-Error` would otherwise become
+  terminating and skip the cleanup. A pipeline stopped by a Signal skips
+  the wrapper entirely, so a cancelled or timed-out command retires its
+  session (Signal, then shell Delete) instead of leaving its runspace — and
+  possibly its secrets — to the next command.
 - **Server Core / Nano.** Server Core has the same PowerShell 5.1 but no
   GUI tools; Nano Server is unsupported by WinRM PSRP in practice. Not
   probed: the prompt states only what holds across editions.
