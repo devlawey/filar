@@ -837,7 +837,7 @@ fn validate_command(raw: &RawCommand) -> std::result::Result<CommandSpec, String
 
 /// The family a catalog key names. Inverse of [`OsFamily::key`].
 fn family_for_key(key: &str) -> Option<OsFamily> {
-    [OsFamily::Debian, OsFamily::Rhel, OsFamily::Alpine]
+    [OsFamily::Debian, OsFamily::Rhel, OsFamily::Alpine, OsFamily::Windows]
         .into_iter()
         .find(|family: &OsFamily| family.key() == Some(key))
 }

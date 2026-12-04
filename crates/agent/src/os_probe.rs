@@ -92,6 +92,17 @@ impl OsFamilyProbe {
         Self { cached }
     }
 
+    /// A probe for a target whose transport is WinRM/PowerShell (#710).
+    ///
+    /// The transport already says the host is Windows, so no command is
+    /// sent: `/etc/os-release` does not exist there, and an automatic
+    /// probe would raise the confirmation-gate question from the module
+    /// docs for no gain. [`detect`](Self::detect) returns
+    /// [`OsFamily::Windows`] without touching the executor.
+    pub fn for_windows_transport() -> Self {
+        Self::with_known(OsFamily::Windows)
+    }
+
     /// The family, asking the host only the first time.
     ///
     /// Concurrent callers share one probe: `OnceCell` runs the initialiser
@@ -345,6 +356,23 @@ mod tests {
         assert_eq!(probe.cached(), Some(OsFamily::Debian));
         assert_eq!(probe.detect(host.as_ref()).await.unwrap(), OsFamily::Debian);
         assert_eq!(host.calls(), 0);
+    }
+
+    /// #710: a WinRM target is Windows by transport; even a host that would
+    /// answer `cat /etc/os-release` (or fail it) is never asked.
+    #[tokio::test]
+    async fn a_windows_transport_is_known_without_a_command() {
+        for behaviour in [
+            Behaviour::Unreachable,
+            Behaviour::Prints("ID=debian\n"),
+        ] {
+            let host = FakeHost::new(behaviour);
+            let probe = OsFamilyProbe::for_windows_transport();
+            assert_eq!(probe.cached(), Some(OsFamily::Windows));
+            assert_eq!(probe.detect(host.as_ref()).await.unwrap(), OsFamily::Windows);
+            assert_eq!(probe.detect(host.as_ref()).await.unwrap(), OsFamily::Windows);
+            assert_eq!(host.calls(), 0);
+        }
     }
 
     /// The executor a fleet host actually gets is wrapped in

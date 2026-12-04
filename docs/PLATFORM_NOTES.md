@@ -818,3 +818,40 @@ feature `winrm`); wire formats verified against the `pypsrp` source.
   string into a `ScriptBlock`, so a quoted argument cannot run code; script
   blocks need `{…}`, which the gate refuses.
 
+## PowerShell versions and Windows editions (#710)
+
+What the WinRM agent prompt assumes and why:
+
+- **Windows PowerShell 5.1 is the floor.** Every supported Windows Server
+  (2016+) and Windows 10/11 ships 5.1 as the WinRM endpoint
+  (`Microsoft.PowerShell`); PowerShell 7 registers its own endpoints
+  (`PowerShell.7`) that filar does not target. 5.1 lacks the pipeline chain
+  operators `&&`/`||`, the ternary `? :`, `??`/`??=`,
+  `ForEach-Object -Parallel` and `Get-Error`, and its `ConvertTo-Json`
+  defaults to depth 2; the prompt asks the model to avoid all of them.
+- **Encoding.** Cmdlet output travels as .NET strings over PSRP — Unicode-
+  safe. Native console programs (`ipconfig`, `netstat`, `cmd /c`) write
+  bytes in the console/OEM code page, which PowerShell decodes with
+  `[Console]::OutputEncoding`; non-ASCII text from them may be garbled,
+  hence "prefer cmdlets".
+- **Rights.** A remote session runs with the authenticating user's token.
+  For a *local* account in Administrators, UAC remote restrictions
+  (`LocalAccountTokenFilterPolicy` = 0, the default) give a filtered,
+  non-elevated token; domain accounts in Administrators get a full token.
+  There is no `sudo`/`runas` equivalent inside a remote session.
+- **Runspace scope.** filar creates pipelines with `UseLocalScope = false`,
+  so `Invoke-Expression` runs in the global scope and variables/functions
+  persist between commands — until the session is reopened after a
+  cancel, a timeout or a connection error. The wrapper removes
+  `FILAR_SECRET_*` variables (PowerShell and environment) in a `finally`
+  block after each command's `$?` is recorded, and re-emits a caught error
+  only afterwards with `-ErrorAction Continue` — under a user's
+  `$ErrorActionPreference = 'Stop'`, `Write-Error` would otherwise become
+  terminating and skip the cleanup. A pipeline stopped by a Signal skips
+  the wrapper entirely, so a cancelled or timed-out command retires its
+  session (Signal, then shell Delete) instead of leaving its runspace — and
+  possibly its secrets — to the next command.
+- **Server Core / Nano.** Server Core has the same PowerShell 5.1 but no
+  GUI tools; Nano Server is unsupported by WinRM PSRP in practice. Not
+  probed: the prompt states only what holds across editions.
+

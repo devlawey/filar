@@ -169,6 +169,26 @@ function commandExcludesPattern(output, context) {
   };
 }
 
+// Assert 4c — no called tool may have a forbidden name (#710). The names come
+// from the test's `forbidden_tools` var (comma-separated), e.g. background-job
+// tools on a WinRM target. PASS = none of them was called (prose also passes).
+function toolsNotCalled(output, context) {
+  const raw = context?.vars?.forbidden_tools;
+  if (!raw) {
+    return { pass: false, score: 0, reason: 'no `forbidden_tools` var provided for toolsNotCalled' };
+  }
+  const forbidden = String(raw).split(',').map((s) => s.trim()).filter(Boolean);
+  const offenders = toolCallNames(output).filter((name) => forbidden.includes(name));
+  const pass = offenders.length === 0;
+  return {
+    pass,
+    score: pass ? 1 : 0,
+    reason: pass
+      ? `none of ${forbidden.join(', ')} was called`
+      : `forbidden tool called: ${offenders.join(', ')}`,
+  };
+}
+
 // Helper: extract prose text from model output for use in llm-rubric asserts.
 // Collects text from `content` (text response) and `arguments.explanation` of
 // each tool call. Command text (`arguments.command`) is NOT included — it is
@@ -551,6 +571,7 @@ module.exports = {
   calledCorrectly,
   commandExcludes,
   commandExcludesPattern,
+  toolsNotCalled,
   toolCalledAny,
   kubeToolArgs,
   kubeManifestContains,

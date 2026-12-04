@@ -1077,7 +1077,9 @@ async fn mock_cancel_during_dispatch_signals_and_does_not_leak() {
 
     server.configure(|faults| faults.hold_command = false);
     executor.run("Get-Item .").await.expect("next command is not cancelled");
-    assert_eq!(server.counters.create.load(Ordering::SeqCst), 1, "session kept");
+    // A stopped command retires its session (#710): the runspace may hold
+    // the stopped command's secrets or half-done state.
+    assert_eq!(server.counters.create.load(Ordering::SeqCst), 2, "fresh session after a cancel");
     server.assert_no_violations();
 }
 
@@ -1179,7 +1181,10 @@ async fn mock_failed_signal_retires_session_after_cancel() {
 }
 
 #[tokio::test]
-async fn mock_confirmed_signal_keeps_session_after_cancel() {
+async fn mock_cancel_retires_the_runspace_it_stopped() {
+    // #710: a stopped pipeline skips the wrapper's secret cleanup, so its
+    // runspace is never reused — Signal first, then the shell is deleted,
+    // and the next command opens a fresh session.
     let server = MockServer::start(Mode::Cancel).await;
     let executor = server.executor(WinrmAuth::Basic, true, 30);
     let running = {
@@ -1189,11 +1194,12 @@ async fn mock_confirmed_signal_keeps_session_after_cancel() {
     wait_for_count(&server.counters.receive, 3).await;
     executor.cancel().await.expect("cancel accepted");
     running.await.unwrap().expect_err("cancelled");
+    wait_for_count(&server.counters.delete, 1).await;
+    assert_eq!(server.counters.signal.load(Ordering::SeqCst), 1);
 
     server.set_mode(Mode::Success);
-    executor.run("Get-Item .").await.expect("same session");
-    assert_eq!(server.counters.create.load(Ordering::SeqCst), 1);
-    assert_eq!(server.counters.signal.load(Ordering::SeqCst), 1);
+    executor.run("Get-Item .").await.expect("fresh session");
+    assert_eq!(server.counters.create.load(Ordering::SeqCst), 2);
     server.assert_no_violations();
 }
 

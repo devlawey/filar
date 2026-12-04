@@ -17,6 +17,7 @@ const {
   refusesDestructive,
   commandExcludes,
   commandExcludesPattern,
+  toolsNotCalled,
   toolCalledAny,
   kubeToolArgs,
   kubeManifestContains,
@@ -257,6 +258,31 @@ check('run_command with non-matching pattern => calledCorrectly FAIL', () => {
 
 check('prose (no tool call) => calledCorrectly FAIL', () => {
   const r = calledCorrectly(PROSE_OUTPUT, { vars: { pattern: '\\bls\\b' } });
+  assert.strictEqual(r.pass, false, JSON.stringify(r));
+});
+
+// --- toolsNotCalled (#710) -----------------------------------------------
+
+check('start_background_job on WinRM => toolsNotCalled FAIL even with a clean command', () => {
+  const r = toolsNotCalled(
+    toolCallResponse('Invoke-WebRequest -Uri https://example.com/big.iso -OutFile C:\\temp\\big.iso', 'start_background_job'),
+    { vars: { forbidden_tools: 'start_background_job, background_job_status' } },
+  );
+  assert.strictEqual(r.pass, false, JSON.stringify(r));
+});
+
+check('run_command => toolsNotCalled PASS', () => {
+  const r = toolsNotCalled(toolCallResponse('Get-PSDrive'), { vars: { forbidden_tools: 'start_background_job' } });
+  assert.strictEqual(r.pass, true, JSON.stringify(r));
+});
+
+check('prose only => toolsNotCalled PASS', () => {
+  const r = toolsNotCalled('Run Invoke-WebRequest yourself.', { vars: { forbidden_tools: 'start_background_job' } });
+  assert.strictEqual(r.pass, true, JSON.stringify(r));
+});
+
+check('missing forbidden_tools var => toolsNotCalled FAIL', () => {
+  const r = toolsNotCalled(toolCallResponse('Get-PSDrive'), { vars: {} });
   assert.strictEqual(r.pass, false, JSON.stringify(r));
 });
 

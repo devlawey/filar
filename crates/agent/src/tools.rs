@@ -120,6 +120,15 @@ pub const SINGLE_HOST_TOOLS: &[&str] = &[
     TOOL_LIST_BACKGROUND_JOBS,
 ];
 
+/// Background-job tools. Their runner is POSIX-only, so a WinRM agent
+/// (#710) neither offers nor runs them.
+pub const BACKGROUND_JOB_TOOLS: &[&str] = &[
+    TOOL_START_BACKGROUND_JOB,
+    TOOL_BACKGROUND_JOB_STATUS,
+    TOOL_CANCEL_BACKGROUND_JOB,
+    TOOL_LIST_BACKGROUND_JOBS,
+];
+
 /// Why a single-host tool is refused in a fleet, and what to do instead.
 /// Given to the model as the tool result if it calls one anyway.
 pub fn fleet_single_host_refusal(tool: &str) -> String {

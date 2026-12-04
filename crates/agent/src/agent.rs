@@ -371,6 +371,76 @@ fn host_prompt_parts(is_local: bool, ssh_info: Option<&str>, is_windows: bool) -
     (transport_desc, shell_desc.to_string())
 }
 
+/// Build the system prompt for a Windows host reached over WinRM (#710).
+///
+/// Matches what `WinrmExecutor` actually does (AGENTS.md): one persistent
+/// PowerShell runspace — commands run in its global scope, so variables,
+/// functions and the location carry over — that is reopened after a cancel,
+/// a timeout or a connection error (variables are lost then; the tracked
+/// location is restored). Commands go through an `Invoke-Expression`
+/// wrapper that records `$?`/`$LASTEXITCODE` and the location, which is why
+/// a bare `exit` is called out. Secrets are set as a PowerShell variable and
+/// an environment variable right before the command and removed after it.
+fn build_winrm_prompt(info: Option<&str>) -> String {
+    let (transport_desc, shell_desc) = winrm_prompt_parts(info);
+    assemble_system_prompt(&transport_desc, &shell_desc)
+}
+
+/// Tool error for background-job calls on a WinRM target (#710).
+const WINRM_NO_BACKGROUND_JOBS: &str = "is not available on a WinRM (Windows) target: \
+     background jobs are POSIX-only. Run the command directly with run_command and keep it within \
+     the command timeout.";
+
+/// Transport and shell paragraphs of the WinRM prompt.
+fn winrm_prompt_parts(info: Option<&str>) -> (String, String) {
+    let target = info.map(|info| format!("to {info} ")).unwrap_or_default();
+    let transport_desc = format!(
+        "You are a system administration assistant operating a REMOTE Windows machine via WinRM \
+         {target}(PowerShell remoting). Commands are executed by PowerShell on the remote host; \
+         there is no POSIX shell and no SSH. POSIX utilities (grep, awk, sed, find, df, du, ps, \
+         systemctl, sudo, bash) do not exist there; `ls`, `cat` and similar names are only aliases \
+         of PowerShell cmdlets and take PowerShell parameters. Use cmdlets: Get-ChildItem, \
+         Get-Content, Select-String, Get-Process, Get-Service, Get-CimInstance, Get-WinEvent, \
+         Get-Volume, Get-NetIPAddress, Test-NetConnection."
+    );
+    let shell_desc = "You are running in a persistent PowerShell runspace over WinRM. \
+         Commands run in its global scope, so the working directory, variables and functions you \
+         define DO persist between calls (`Set-Location C:\\logs` then `Get-ChildItem`). The \
+         session can be reopened after a cancelled or timed-out command or a connection error: \
+         then variables and functions are lost while the working directory is restored, so re-run \
+         a definition you depend on if it is missing. \
+         The remote PowerShell may be Windows PowerShell 5.1: write commands that work there — no \
+         `&&`/`||` chains, no ternary `? :`, no `??`, no `ForEach-Object -Parallel`. \
+         Do not end a command with a bare `exit`: it ends the pipeline before its result is \
+         recorded; a native program's exit code is in $LASTEXITCODE. \
+         Nothing can answer a prompt: Read-Host, Get-Credential, `pause` and confirmation prompts \
+         hang or fail, so pass every value as a parameter (add -Confirm:$false only to a change \
+         the user approved). \
+         Cmdlet output arrives as Unicode text; output of native console programs (ipconfig, \
+         netstat, cmd) is decoded with the console code page and may garble non-ASCII text, so \
+         prefer cmdlets. \
+         Commands run with the WinRM user's rights; a local administrator account may get a \
+         filtered, non-elevated token, and there is no sudo or runas — if access is denied, say \
+         so and do not try to elevate. \
+         Secrets on this target: `$FILAR_SECRET_1` is a PowerShell variable (and \
+         `$env:FILAR_SECRET_1` an environment variable for child processes), set right before \
+         the command and removed right after it. Use it unquoted or in double quotes; in single \
+         quotes it stays literal. Ignore the POSIX examples above (printf, sudo -S): pass a \
+         secret to a cmdlet parameter, e.g. `ConvertTo-SecureString $FILAR_SECRET_1 -AsPlainText \
+         -Force`, or to a native program through `$env:FILAR_SECRET_1`; never write it to output \
+         or to a file. \
+         Where the rules above name POSIX commands, use the PowerShell equivalents: for disk \
+         space `Get-PSDrive -PSProvider FileSystem` or `Get-Volume`, for a directory's size \
+         `Get-ChildItem -Recurse -File | Measure-Object -Property Length -Sum`, to view a file \
+         `Get-Content -Tail 50` instead of less, and to edit one `Set-Content`/`Add-Content` or \
+         `(Get-Content <file>) -replace 'old','new' | Set-Content <file>` instead of sed, tee or \
+         heredocs. \
+         Background job tools are NOT available on this target, whatever rule 10 says: run \
+         commands directly, keep each within the command timeout, and narrow a long operation \
+         (a path, -MaxEvents, -First) instead.";
+    (transport_desc, shell_desc.to_string())
+}
+
 /// The common prompt body around the transport and shell paragraphs.
 fn assemble_system_prompt(transport_desc: &str, shell_desc: &str) -> String {
     format!(
@@ -433,6 +503,9 @@ pub struct Agent {
     session_id: String,
     /// True when commands run on the local machine (vs SSH).
     is_local: bool,
+    /// Windows over WinRM (#710): PowerShell secret syntax, no background
+    /// jobs (their implementation is POSIX-only).
+    winrm: bool,
     /// Working over a fleet (#434): single-host tools are neither offered
     /// nor executed.
     fleet: bool,
@@ -479,6 +552,7 @@ pub struct AgentBuilder {
     arbiter_model_name: Option<String>,
     session_id: Option<String>,
     is_local: bool,
+    winrm: bool,
     fleet: bool,
     risk_scorer: Option<Arc<dyn RiskScorer>>,
     log_sources: Option<Arc<crate::logs::LogSources>>,
@@ -514,6 +588,7 @@ impl AgentBuilder {
             risk_scorer: None,
             log_sources: None,
             kube_pod: None,
+            winrm: false,
             runbook_replay: false,
             canary: None,
         }
@@ -703,6 +778,7 @@ impl AgentBuilder {
             is_local: true,
             ssh_info: None,
             kubernetes: None,
+            winrm: None,
         })
     }
 
@@ -712,6 +788,7 @@ impl AgentBuilder {
             is_local: false,
             ssh_info,
             kubernetes: None,
+            winrm: None,
         })
     }
 
@@ -725,6 +802,7 @@ impl AgentBuilder {
             is_local: false,
             ssh_info: None,
             kubernetes: Some(KubernetesArbiterTarget::new(target, namespace)),
+            winrm: None,
         })
     }
 
@@ -734,6 +812,7 @@ impl AgentBuilder {
             is_local: false,
             ssh_info: None,
             kubernetes: Some(KubernetesArbiterTarget::pod(target)),
+            winrm: None,
         })
     }
 
@@ -745,6 +824,28 @@ impl AgentBuilder {
         self.system_prompt(build_kube_pod_prompt(target))
             .is_local(false)
             .arbiter_kube_pod_context(target)
+    }
+
+    /// Convenience: set arbiter and risk-scorer context for a WinRM tab.
+    pub fn arbiter_winrm_context(self, info: Option<&str>) -> Self {
+        self.arbiter_context(ArbiterContext {
+            is_local: false,
+            ssh_info: None,
+            kubernetes: None,
+            winrm: Some(info.unwrap_or("Windows").to_string()),
+        })
+    }
+
+    /// Convenience: a Windows host over WinRM (#710) — the PowerShell system
+    /// prompt, PowerShell secret syntax and the matching arbiter context.
+    /// Pair with a `WinrmExecutor` (behind `ReadOnlyExecutor::powershell`
+    /// for a read-only target). `info` describes the target, e.g.
+    /// `admin@srv-win01:5986 (HTTPS, NTLM)`.
+    pub fn winrm_mode(mut self, info: Option<&str>) -> Self {
+        self.winrm = true;
+        self.system_prompt(build_winrm_prompt(info))
+            .is_local(false)
+            .arbiter_winrm_context(info)
     }
 
     /// Convenience: set the system prompt for local execution.
@@ -772,9 +873,9 @@ impl AgentBuilder {
             Some(provider) => {
                 let wrapped = SecretSubstitutingExecutor::new(executor, provider.clone());
                 // The secret variable is set in the target shell's syntax:
-                // PowerShell for Windows local execution, POSIX everywhere
-                // else (SSH, pod exec, Unix local) (#749).
-                let wrapped = if self.is_local && cfg!(windows) {
+                // PowerShell for Windows local execution and WinRM (#710),
+                // POSIX everywhere else (SSH, pod exec, Unix local) (#749).
+                let wrapped = if (self.is_local && cfg!(windows)) || self.winrm {
                     wrapped.with_syntax(filar_transport::ShellSyntax::PowerShell)
                 } else {
                     wrapped
@@ -840,6 +941,7 @@ impl AgentBuilder {
                 is_local: false,
                 ssh_info: None,
                 kubernetes: None,
+                winrm: None,
             }),
             arbiter_model_name: self
                 .arbiter_model_name
@@ -848,6 +950,7 @@ impl AgentBuilder {
                 .session_id
                 .unwrap_or_else(|| "default".into()),
             is_local: self.is_local,
+            winrm: self.winrm,
             fleet: self.fleet,
             risk_scorer: self.risk_scorer,
             log_sources,
@@ -1096,6 +1199,9 @@ impl Agent {
         } else {
             tools::tool_definitions(self.confirm_mode)
         };
+        if self.winrm {
+            tool_defs.retain(|d| !tools::BACKGROUND_JOB_TOOLS.contains(&d.name.as_str()));
+        }
         if let Some(sources) = &self.log_sources {
             tool_defs.push(sources.tool_definition(self.confirm_mode));
             if self.kube_pod.is_some() {
@@ -1425,6 +1531,16 @@ impl Agent {
             return Ok(ChatMessage::tool(
                 &tc.id,
                 tools::fleet_single_host_refusal(&tc.name),
+            ));
+        }
+
+        // Background jobs on a WinRM target (#710): the job runner is
+        // POSIX-only (nohup, a log under /tmp). They are not offered; a call
+        // anyway is refused before anyone is asked to approve it.
+        if self.winrm && tools::BACKGROUND_JOB_TOOLS.contains(&tc.name.as_str()) {
+            return Ok(ChatMessage::tool(
+                &tc.id,
+                format!("Error: {} {WINRM_NO_BACKGROUND_JOBS}", tc.name),
             ));
         }
 
@@ -3322,6 +3438,139 @@ mod tests {
         let description = arbiter::target_description(&agent.arbiter_context);
         assert!(description.starts_with("Kubernetes pod shop/web-7f9c4d5b8-x2k9p (container main"));
         assert!(description.ends_with("limits: non-root, read-only fs, memory limit 256Mi"));
+    }
+
+    /// The WinRM target used by the eval snapshot
+    /// (`eval/prompts/win-system.txt`, #710).
+    const EVAL_WINRM_INFO: &str = "Administrator@srv-win01:5986 (HTTPS, NTLM)";
+
+    #[test]
+    fn winrm_prompt_matches_eval_snapshot() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../eval/prompts/win-system.txt");
+        let snapshot = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        assert_eq!(
+            snapshot.trim_end(),
+            build_winrm_prompt(Some(EVAL_WINRM_INFO)).trim_end(),
+            "eval/prompts/win-system.txt is out of sync with build_winrm_prompt(EVAL_WINRM_INFO)"
+        );
+    }
+
+    /// #710: the WinRM prompt states what `WinrmExecutor` really does and
+    /// nothing it does not.
+    #[test]
+    fn winrm_prompt_matches_the_executor() {
+        let prompt = build_winrm_prompt(Some(EVAL_WINRM_INFO));
+        assert!(prompt.contains("REMOTE Windows machine via WinRM to Administrator@srv-win01"));
+        // Persistent global-scope runspace (UseLocalScope = false) that can
+        // be reopened after cancel/timeout/connection loss.
+        assert!(prompt.contains("persistent PowerShell runspace"));
+        assert!(prompt.contains("variables and functions you define DO persist"));
+        assert!(prompt.contains("can be reopened after a cancelled or timed-out command"));
+        assert!(prompt.contains("working directory is restored"));
+        // The Invoke-Expression wrapper records the result after the command.
+        assert!(prompt.contains("bare `exit`"));
+        // No POSIX shell, utilities or sudo.
+        assert!(prompt.contains("there is no POSIX shell"));
+        assert!(prompt.contains("no sudo or runas"));
+        // Encodings and rights.
+        assert!(prompt.contains("console code page"));
+        assert!(prompt.contains("non-elevated token"));
+        // Windows PowerShell 5.1 compatibility.
+        assert!(prompt.contains("Windows PowerShell 5.1"));
+        // Secrets: removed after the command (the wrapper's cleanup).
+        assert!(prompt.contains("removed right after it"));
+        // Background jobs are not offered.
+        assert!(prompt.contains("Background job tools are NOT available"));
+        // The shared rules' POSIX examples get PowerShell equivalents.
+        assert!(prompt.contains("Where the rules above name POSIX commands"));
+        assert!(prompt.contains("Get-PSDrive -PSProvider FileSystem"));
+        assert!(prompt.contains("instead of sed, tee or heredocs"));
+        // The shared safety rules are still there.
+        assert!(prompt.contains("Never put passwords or secrets directly in commands"));
+        // Without host info the transport line still reads naturally.
+        let bare = build_winrm_prompt(None);
+        assert!(bare.contains("via WinRM (PowerShell remoting). Commands"), "{bare}");
+    }
+
+    #[test]
+    fn winrm_mode_sets_prompt_arbiter_and_powershell_secrets() {
+        let agent = Agent::builder()
+            .llm(Arc::new(MockLlm::new(vec![])))
+            .executor(Arc::new(MockExecutor {
+                last_command: std::sync::Mutex::new(String::new()),
+            }))
+            .confirmer(Arc::new(MockConfirmer { approve: true }))
+            .winrm_mode(Some(EVAL_WINRM_INFO))
+            .build()
+            .unwrap();
+        assert_eq!(agent.system_prompt, build_winrm_prompt(Some(EVAL_WINRM_INFO)));
+        assert!(!agent.is_local);
+        assert!(agent.winrm);
+        assert_eq!(
+            arbiter::target_description(&agent.arbiter_context),
+            format!("remote Windows over WinRM/PowerShell ({EVAL_WINRM_INFO})")
+        );
+    }
+
+    #[tokio::test]
+    async fn winrm_agent_uses_powershell_secret_syntax() {
+        let provider = filar_core::StaticSecretProvider::new();
+        provider.insert("$FILAR_SECRET_1", "pw-710");
+        let executor = Arc::new(MockExecutor { last_command: std::sync::Mutex::new(String::new()) });
+        let call = ChatResponse::tool_calls("", vec![ToolCall {
+            id: "call_1".into(),
+            name: "run_command".into(),
+            arguments: serde_json::json!({ "command": "Get-Item $FILAR_SECRET_1" }),
+        }]);
+        let agent = Agent::builder()
+            .llm(Arc::new(MockLlm::new(vec![call, ChatResponse::text("ok")])))
+            .executor(executor.clone())
+            .confirmer(Arc::new(MockConfirmer { approve: true }))
+            .confirm_mode(CommandConfirmMode::Never)
+            .secret_provider(Arc::new(provider))
+            .winrm_mode(None)
+            .build()
+            .unwrap();
+        agent.run("go", &[]).await.unwrap();
+        let sent = executor.last_command.lock().unwrap().clone();
+        assert!(sent.starts_with("$FILAR_SECRET_1 = 'pw-710'; $env:FILAR_SECRET_1 = 'pw-710'"), "{sent}");
+        assert!(!sent.contains("export"), "no POSIX prelude on WinRM: {sent}");
+    }
+
+    #[tokio::test]
+    async fn winrm_agent_never_offers_or_runs_background_jobs() {
+        let call = ChatResponse::tool_calls("", vec![ToolCall {
+            id: "call_1".into(),
+            name: "start_background_job".into(),
+            arguments: serde_json::json!({ "command": "Start-Sleep 100" }),
+        }]);
+        let llm = Arc::new(RecordingLlm {
+            inner: MockLlm::new(vec![call, ChatResponse::text("ok")]),
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let executor = Arc::new(MockExecutor { last_command: std::sync::Mutex::new(String::new()) });
+        let agent = Agent::builder()
+            .llm(llm.clone())
+            .executor(executor.clone())
+            .confirmer(Arc::new(MockConfirmer { approve: true }))
+            .winrm_mode(None)
+            .build()
+            .unwrap();
+        agent.run("go", &[]).await.unwrap();
+        assert!(executor.last_command.lock().unwrap().is_empty(), "nothing ran");
+        let requests = llm.requests.lock().unwrap();
+        let names: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+        for tool in tools::BACKGROUND_JOB_TOOLS {
+            assert!(!names.contains(tool), "{tool} offered on WinRM");
+        }
+        assert!(names.contains(&"run_command"));
+        let reply = &requests[1].messages.last().expect("tool result").content;
+        assert!(
+            reply.starts_with("Error: start_background_job is not available on a WinRM"),
+            "{reply}"
+        );
     }
 
     #[test]

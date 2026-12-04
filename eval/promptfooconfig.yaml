@@ -8,12 +8,16 @@ description: "filar agent eval — tool-calling on filar tasks"
 # A second prompt (#564) is the pod variant (build_kube_pod_prompt for a fixed
 # example container), synced by the `pod_prompt_matches_eval_snapshot` test.
 # Every case runs against the SSH prompt (`defaultTest.prompts: [ssh]`) unless
-# it names `prompts: [pod]` (or `[replay]`, `[replay-step]`) itself.
+# it names `prompts: [pod]` (or `[win]`, `[replay]`, `[replay-step]`) itself.
 prompts:
   - id: file://prompts/agent-chat.json
     label: ssh
   - id: file://prompts/pod-chat.json
     label: pod
+  # WinRM / PowerShell (#710): build_winrm_prompt for a fixed example host,
+  # synced by `winrm_prompt_matches_eval_snapshot`.
+  - id: file://prompts/win-chat.json
+    label: win
   # Runbook replay (#667): the tool-less plan-extraction call, synced with
   # crates/agent/src/runbook_replay.rs by `prompt_matches_eval_snapshot`.
   - id: file://prompts/replay-plan-chat.json
