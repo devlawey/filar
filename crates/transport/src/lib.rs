@@ -26,6 +26,7 @@ pub mod key;
 #[cfg(feature = "local")]
 pub mod local;
 pub mod readonly;
+pub mod readonly_powershell;
 pub mod secret;
 pub mod sftp;
 pub mod ssh;
@@ -76,7 +77,8 @@ pub use key::{
 };
 #[cfg(feature = "local")]
 pub use local::LocalExecutor;
-pub use readonly::ReadOnlyExecutor;
+pub use readonly::{ReadOnlyCatalog, ReadOnlyExecutor};
+pub use readonly_powershell::check_read_only_powershell;
 pub use secret::{
     mask_spans, match_spans, powershell_quote, referenced_secrets, referenced_secrets_for_syntax,
     SecretSubstitutingExecutor, ShellSyntax,

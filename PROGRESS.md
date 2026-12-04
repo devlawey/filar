@@ -15168,3 +15168,41 @@ merge, удаление ветки, затем #709 по порядку вехи
 паникует на остановленном рантайме (задача просто отбрасывается), так что
 замечание о двойной панике отклонено.
 
+## 2026-12-04 — #709: read-only allowlist для PowerShell (веха 3.4.0)
+
+**Сделано.** `crates/transport/src/readonly_powershell.rs`, функция
+`check_read_only_powershell`. Это отдельный каталог, не зависит от фичи
+`winrm` и не настраивается пользователем. `ReadOnlyExecutor` получил
+`ReadOnlyCatalog { Posix, PowerShell }`: `new()` по-прежнему POSIX,
+`powershell()` / `with_catalog()` для WinRM.
+
+**Решения.**
+- Разрешено: `Get-*` (кроме интерактивного `Get-Credential`),
+  перечень cmdlet'ов-«формовщиков» (`Select/Sort/Group/Where/Measure/
+  Compare-Object`, `Format-*`, `Out-String`, `ConvertTo/From-*`,
+  `Select-String`, `*-Path`, `Write-Output`), их встроенные алиасы и
+  нативные `whoami`, `hostname` (без аргументов), `systeminfo`, `tasklist`,
+  `netstat`, `ipconfig [/all]`.
+- Вне одинарных кавычек отказ на всё, что может исполнить или спрятать
+  код: `{}`, `()`, `[]`, `@`, `$(`, `&` (кроме `&&` и `N>&1`), `=`, backtick,
+  `#`, `<`, перевод строки, `--%`, не-ASCII. Двойные кавычки допускаются
+  только без `$` и backtick. Типографские кавычки запрещены, потому что
+  PowerShell считает их кавычками. Редиректы разрешены только в `$null` и
+  `N>&1`.
+- Исключены `ForEach-Object`/`%` (вызов методов объектов), `Invoke-*`,
+  `Start-*`, `Tee-Object`, а также алиасы `sort`/`diff`, которые на части
+  редакций разрешаются в native-exe с опциями записи.
+- Отказ называет причину: «runs other code», «changes the target»,
+  «controls processes», «not in the allowlist».
+- Порядок обёрток тот же, что у SSH: секрет-слой сверху, гейт под ним.
+  Пролог секретов PowerShell (`$NAME = '…'`) гейт отвергает. На read-only
+  цели секреты недоступны так же, как и в POSIX-каталоге.
+
+**Контракты.** `CommandExecutor` и `LlmClient` не менялись. Добавлены
+публичные `ReadOnlyCatalog`, `ReadOnlyExecutor::{powershell, with_catalog,
+catalog}`, `check_read_only_powershell`.
+
+**Дальше.** Выбор каталога в TUI для WinRM-вкладки и сопоставление
+`[[winrm_targets]]` с read-only группами — #711, где появляется подключение
+WinRM.
+
