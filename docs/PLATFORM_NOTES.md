@@ -734,3 +734,70 @@ the architecture and sources.
 completed interoperability run. Real Windows Server 2016+ and Windows 10/11
 checks for HTTP/HTTPS, auth, streaming, cancellation, timeouts, cwd persistence
 and reconnect remain manual acceptance coverage for #708.
+
+## WinRM executor implementation notes (#708)
+
+Findings from implementing `WinrmExecutor` (`crates/transport/src/winrm/`,
+feature `winrm`); wire formats verified against the `pypsrp` source.
+
+- **PSRP over WSMan shape (aligned with pypsrp 0.9.1).** A runspace pool rides
+  inside one WSMan shell: the client opens the shell (`transfer/Create`) whose
+  `creationXml` carries the packed fragments of PSRP SESSION_CAPABILITY +
+  INIT_RUNSPACEPOOL (pypsrp `Fragmenter.fragment_multiple`, concatenated, one
+  base64 stream); the shell id *is* the pool id. A Receive loop then polls until
+  RUNSPACEPOOL_STATE reports Opened. Each command is a separate WSMan
+  `shell/Command`: the CommandLine Arguments carry the base64 of the first
+  packed CREATE_PIPELINE fragment (`WINRS_SKIP_CMD_SHELL FALSE`), the
+  remaining fragments follow over `shell/Send` (Stream `stdin`), and the
+  server-assigned WSMan command id selects Receive/Signal. It is independent of
+  the PSRP pipeline GUID embedded in messages, which is client-chosen at
+  CREATE_PIPELINE and filters pipeline output/errors.
+- **Message layout.** PSRP message header: 40 bytes — destination u32 LE
+  (1=client, 2=server), message type u32 LE, rpid 16 bytes, pid 16 bytes, both
+  as .NET GUIDs (little-endian byte order, `uuid::Uuid::to_bytes_le`). Each
+  message is one or more fragments: 21-byte big-endian header (object id u64,
+  fragment id u64, flags u8 — 0x01 start, 0x02 end — then length u32); the
+  fragment data is a slice of the *complete* packed message, so fragment 0
+  always begins with the 40-byte message header. One WSMan `Stream` element
+  may carry several concatenated base64 PSRP messages; a fragmented message
+  may span several `Stream` elements; the reassembler is strict about
+  in-order fragment ids per object.
+- **Encrypted multipart.** Under [MS-WSMV] 3.1.4.5 the `application/octet-
+  stream` part is a single binary blob — `u32le(header length)` + security
+  trailer + ciphertext, no base64 — with exactly one CRLF after the part
+  headers.
+- **CLIXML strings.** Escapes are exactly `_xHHHH_` (four hex digits); UTF-16
+  surrogate pairs appear as two consecutive escapes (`_xD83D__xDE00_`, 14
+  chars). Output arrives as `<S>`/`<ToString>` text; errors as ERROR_RECORD
+  with `<S N="Message">`.
+- **SSPI sealing.** NTLM/Kerberos legs run through the `sspi` crate generator;
+  its boxed future is not `Send`, so legs resolve via the synchronous
+  `resolve_with_client` inside one poll (KDC sockets have timeouts; NTLM does
+  no network I/O). Sequence numbers are strict, and every sealed response —
+  a Signal's included — advances the receive sequence (for NTLM, the RC4
+  keystream), so no sealed response may be discarded undecrypted. Every
+  request, Signal too, therefore holds the context mutex for the full round
+  trip; a Signal on a sealed session waits for the in-flight Receive, whose
+  `OperationTimeout` is capped at 20 s. Basic has no per-session state and
+  sends a Signal concurrently. An unencrypted response to a sealed request,
+  or any 200/500 reply while the handshake is incomplete, is rejected.
+- **Faults are HTTP 500.** WSMan returns SOAP faults with status 500, the
+  benign Receive operation timeout (`2150858793`) included; on sealed
+  sessions the 500 body is encrypted too. The client reads and decrypts 500
+  bodies, retries only that Receive fault, and gives each Receive an
+  `OperationTimeout` of min(remaining budget, 20 s) with a client-side HTTP
+  timeout of that value plus 15 s — equal client and server timeouts would
+  race and turn a quiet command into a lost connection.
+- **Abandoned requests.** Dropping an in-flight request (a dropped run
+  future, a client-side timeout) can leave a sealed session out of step with
+  the server, so such a session is retired: its shell is deleted best-effort
+  and the next command opens a new one.
+- **Status record.** Commands run as an Invoke-Expression wrapper that ends
+  with a single line `__FILAR_<uuid>__<base64(ok|exit|cwd)>__END__`; the
+  client strips that record from stdout and uses it for cwd/exit semantics.
+  Output may be split at arbitrary byte boundaries, so the filter is
+  line-based with marker-prefix buffering.
+- **Interop caveat.** The mock server tests cover the wire protocol, but a
+  real Windows matrix (Server 2016+/Windows 10/11, HTTP+NTLM, HTTPS+Basic,
+  Kerberos with a KDC) remains the manual acceptance run — see the ignored
+  `real_windows_winrm_roundtrip` test for the exact procedure.

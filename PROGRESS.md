@@ -14993,3 +14993,178 @@ HTTP явно отделён от server authentication (для HTTP+NTLM — п
 пробельное `name` при запрещённом пароле явно отклоняется как `name must not be
 empty`, а не только помечается `<unnamed>`. Оба случая покрыты тестами, маркеры
 паролей из сообщений отсутствуют.
+
+## 2026-12-04 — #708: WinRM-executor за feature `winrm` (веха 3.4.0)
+
+**Что сделано.** `WinrmExecutor` в `crates/transport/src/winrm.rs` — полный
+`CommandExecutor` для `WinrmTarget` из #707. Модуль за feature `winrm`
+(выключен по умолчанию; deps: reqwest, sspi, quick-xml, base64, picky, zeroize).
+Архитектура (финальная, после доработки по ревью — см. запись ниже):
+один WSMan shell на executor (Create с `creationXml`, несущим PSRP
+SESSION_CAPABILITY + INIT_RUNSPACEPOOL; pool открывается Receive-циклом до
+RUNSPACEPOOL_STATE Opened → каждая команда = CREATE_PIPELINE как WSMan Command
+первый фрагмент в Arguments, остаток через Send, вывод и состояние через
+Receive). Аутентификация: NTLM/Kerberos через sspi с sealing по [MS-WSMV]
+3.1.4.5 (package_list пинится — никакого Kerberos→NTLM fallback), Basic только
+повер HTTPS (двойная проверка). Пароль только через SecretProvider
+(resolve_password → env WINRM_PASSWORD / keyring `winrm_target:<name>` / chain),
+внутренние копии в Zeroizing. Проверка сертификата всегда включена, `ca_file`
+только добавляет корень; unencrypted-ответ после established-сессии = ошибка
+downgrade. Таймауты: deadline на команду, cancel через Signal на отдельном
+fire-and-forget соединении (не трогает recv_seq упорядоченной sealed-последовательности).
+Ровно одно переподключение до dispatch с событием в лог; после dispatch
+connection-lost = indeterminate, без retry. cwd через status record
+(`__FILAR_<uuid>__<b64(ok|exit|cwd)>__END__`), который StatusFilter вырезает из
+stdout; семантика set_cwd/current_cwd как у LocalExecutor.
+`CommandExecutor` не менялся — WinRM-специфика не протекает за трейт.
+
+Wire-форматы сверены с pypsrp: 40-байтовый заголовок (dest/type LE, rpid/pid —
+.NET Guid LE), 21-байтовый фрагментный заголовок BE, CLIXML-escape `_xHHHH_`
+(4 hex, суррогатные пары `_xD83D__xDE00_`), типы сообщений и состояния
+runspace/pipeline. Defragmenter строгий: duplicate/object-mismatch/beyond-end/
+truncation — ошибки, не молчаливая порча; concatenated base64 в одном Stream
+сплитится на отдельные сообщения, drain после каждого. Реальная Windows-матрица
+— ручной ignored-тест `real_windows_winrm_roundtrip` (env FILAR_WINRM_TEST_HOST,
+WINRM_PASSWORD; `cmd /c exit 7`, ожидает exit 7).
+
+**Тесты.** Mock TLS WSMan-сервер (rcgen self-signed + tokio-rustls ring,
+127.0.0.1:0, tempfile CA): success (stdout/stderr/exit/cwd/streaming/close,
+persistent session = 1 Create/1 Delete), auth failure (401 → credentials error,
+без retry-шторма), timeout (deadline → Signal, освобождение execution lock),
+cancel (Signal с независимого соединения, «cancelled», exit нет), invalid
+certificate (reject без ca_file). Unit: defrag (включая порядок «end раньше
+start» — Ok(None) пока нет фрагмента 0), CLIXML/surrogates, concatenated base64,
+create/command responses, encrypted multipart, basic_requires_tls, StatusFilter
+(разрезание маркера по произвольным границам, cwd с `|`, False|0→exit 1).
+`cargo test -p filar-transport --no-default-features --features winrm`: 159
+passed; `--features winrm` (combined): 283 passed.
+
+**Доки.** CHANGELOG (Unreleased/Added), docs/ENGINE_API.md (feature table,
+раздел WinrmExecutor, строка в таблице совместимости), PLATFORM_NOTES.md
+(implementation notes). MSRV: `cargo +1.85.0 check -p filar-transport
+--no-default-features --features winrm` чист (picky зажат `=7.0.0-rc.12`,
+uuid 1.23.3, time 0.3.44, idna_adapter 1.2.0 — blanket `cargo update` ломает
+MSRV, см. #708).
+
+**Дальше:** #709 (агент/планировщик узнаёт про winrm targets) по порядку вехи
+3.4.0: #709 → #710 → #711.
+
+## 2026-12-04 — #708: wire-уровень приведён к эталону pypsrp 0.9.1 (CodeRabbit, round 3)
+
+**Зачем.** Ревью PR #776 (round 3, 7 замечаний: 6 принято, 1 отклонено —
+agent-drop-future: паритет с SSH-executor и скоуп #709+) показало, что первый
+вариант wire-уровня расходился с реальным протоколом, который ведёт pypsrp.
+
+**Что изменено.** Все пять файлов WinRM-стека переписаны по эталону pypsrp
+0.9.1 (powershell.py, shell.py, wsman.py, encryption.py):
+- Pool open без носителя: SESSION_CAPABILITY + INIT_RUNSPACEPOOL через
+  `fragment_multiple` → concatenated packed fragments → b64 → Create
+  `creationXml` (xmlns .../powershell), ShellId = pool id, OptionSet
+  protocolversion=2.3 MustComply; receive-цикл до RunspaceState Opened;
+  никакого пустого Command-носителя и END_OF_PIPELINE_INPUT.
+- Pipeline: CREATE_PIPELINE как CommandLine (CommandId атрибут, пустой Command,
+  Arguments = b64 первого фрагмента, WINRS_SKIP_CMD_SHELL FALSE); ответ
+  CommandId — дочерний элемент (fallback атрибут); остатки фрагментов через Send
+  Stream Name="stdin".
+- Фрагменты: layout `>Q object_id, >Q fragment_id, B flags (0x01 start, 0x02
+  end), >I len, data` (flags до length); data = срез ВСЕГО packed-сообщения
+  (40-байтовый заголовок внутри fragment 0); max 32 KiB на фрагмент;
+  Defragmenter строгий in-order per object id.
+- Sealing [MS-WSMV] 3.1.4.5: octet-stream part = один бинарный блоб
+  `u32le(len(header)) + header + ciphertext` (без base64), ровно один CRLF
+  после строки Content-Type.
+- sspi: результат encrypt/decrypt читается из живых SecurityBufferRef views
+  (write_data сжимает view); AES-CTS и RC4 дают ciphertext == plaintext
+  length — точных буферов достаточно для NTLM и Kerberos.
+- Разведены идентификаторы: WSMan CommandId (серверный, селектор Receive/
+  Signal и фильтр Stream CommandId) ≠ PSRP pipeline id (клиентский, фильтр
+  встроенных pid в сообщениях).
+- post() возвращает bytes (String::from_utf8 строгий на SOAP-слое).
+- Мок-сервер: negotiation-ответ SESSION_CAPABILITY + RUNSPACEPOOL_STATE при
+  первом Receive после Create; Send-накопление payload; marker
+  переизвлекается из payload каждой команды (клиент генерирует новый
+  маркер на run); новый тест mock_large_command_sends_remaining_fragments_over_send.
+
+**Тесты.** `cargo +stable test -p filar-transport --features winrm`: 290
+passed, 0 failed (21 ignored, включая real_windows_winrm_roundtrip).
+`cargo +stable test --workspace --features winrm`: все сьюиты зелёные
+(transport 290, core 368, прочие — без изменений). MSRV-конфликт прежний:
+kube 4.2.0/encoding_rs требуют rustc ≥1.88, Cargo.lock неизменен, сборка на
+stable (как в CI).
+
+**Дальше:** дождаться следующего раунда CodeRabbit по PR #776, при approve —
+merge, удаление ветки, затем #709 по порядку вехи.
+
+## 2026-12-04 — #708: разбор ревью PR #776, round 5 (отмена, таймауты, sealing)
+
+**Зачем.** 19 незакрытых замечаний CodeRabbit/ai-review (гонки отмены,
+бюджет, пост-dispatch ошибки, NTLM, разбор XML, мок) — все приняты.
+Сверх ревью найден баг: WSMan отдаёт fault со статусом HTTP 500, auth
+превращал его в ошибку до разбора кода fault, а HTTP-таймаут (60 с) совпадал
+с `OperationTimeout` (60 с) — любая команда, молчащая 60 с, падала.
+
+**Решения.**
+- Отмена: атомики `dispatching`/`cancel_pending` заменены одним
+  `StdMutex<RunPhase>` (`Idle` / `Dispatching{cancel_requested}` /
+  `Active{command}`); все переходы и `cancel()` — под ним. `RunGuard` на
+  каждый запуск возвращает фазу в `Idle`; если футура уронена посреди
+  запроса — Signal + вывод сессии из оборота. `cancel()` не ждёт Signal.
+- Сессия: флаг `retired`; выводится после любой ошибки после dispatch и
+  после брошенного запроса; шелл удаляется best-effort в фоне.
+  `AccessDenied` сохраняет тип, остальное — «indeterminate».
+- Auth: Basic без мьютекса; SSPI — Signal идёт обычным упорядоченным `post`
+  с расшифровкой ответа (выброшенный ответ рассинхронизировал RC4 у NTLM).
+  `post` отдаёт `HttpReply` для 200 и 500; plaintext при незавершённом
+  рукопожатии отвергается.
+- Бюджет: `OperationTimeout` Receive = min(остаток, 20 с), HTTP-таймаут +15 с;
+  Command/Send ограничены тем же дедлайном. PSRP pipeline id теперь один и
+  тот же в CREATE_PIPELINE и в атрибуте CommandId.
+- Протокол: Defragmenter отвергает `Start` для незавершённого объекта;
+  CLIXML/fault без `trim_text` (пробелы у сущностей); `PIPELINE_STATE`
+  фильтруется по pid.
+- Мок: селекторы только из `SelectorSet` заголовка, живые шеллы, pool- и
+  command-Receive различаются, требуется END у CREATE_PIPELINE, инъекция
+  ошибок по операциям; 9 новых сценариев.
+
+**Публичный контракт.** `CommandExecutor` не менялся.
+
+**Тесты.** `cargo build --workspace`, `cargo test --workspace`,
+`cargo test -p filar-transport --features winrm` — зелёные (winrm: 47 passed,
+1 ignored). Живой Windows-хост не прогонялся — ручная проверка.
+
+**Дальше:** проверить на живом Windows (NTLM по HTTP), в т.ч. гипотезу, что
+контекст шифрования привязан к TCP-соединению (`pool_max_idle_per_host(4)`);
+после approve — merge, затем #709.
+
+## 2026-12-04 — #708: разбор ревью PR #776, round 6
+
+**Итог раунда.** 12 новых замечаний: 10 принято, T40 отклонён (ложное
+срабатывание: `take_parked_cancel` стоит до `start_pipeline`), T48
+(Signal на SSPI ждёт Receive) вынесен в отдельную issue вместе с вопросом
+привязки SSPI-контекста к TCP-соединению.
+
+**Решения.**
+- `RunGuard` владеет `Arc<Inner>`; запуск регистрируется до возврата
+  receiver у `run_streaming` (отмена сразу после него не теряется).
+- `Session::stopping` (tokio-мьютекс): фоновый Signal держит его, следующая
+  команда ждёт подтверждения остановки; неудачный Signal выводит сессию.
+  Вывод сессии с известной командой — одна задача «Signal, затем Delete»
+  (`stop_and_retire`), иначе Delete обгонял Signal.
+- Стриминг: отправка события в гонке с дедлайном и отменой (`Notify`),
+  закрытие receiver замечается и во время Receive; permit отпускается до
+  финального `Exit`.
+- cwd с поколением: `set_cwd` во время команды не перетирается её итогом.
+- `RequestTimeout { Deadline, Fixed }` в auth: дедлайн команды считается
+  после захвата SSPI-лока, истёкший запрос не отправляется.
+- `ShellCleanup` в `open()`: шелл удаляется и при drop футуры во время
+  открытия пула. SESSION_CAPABILITY с nil RPID принимается при открытии
+  пула (сервер 2.2 больше не получает payload 2.3).
+- Мок: рандеву вместо `sleep` (hold Command / pool Receive), повторная
+  проверка шелла после задержки, `try_from_secs_f64`.
+
+**Тесты.** winrm: 57 passed, 1 ignored; набор стабилен на 8 прогонах.
+Доп. раунд: Signal-задача всегда держит `stopping` (захват синхронно, а если
+лок занят — ожидание внутри задачи). `Handle::spawn` в деструкторах не
+паникует на остановленном рантайме (задача просто отбрасывается), так что
+замечание о двойной панике отклонено.
+

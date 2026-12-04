@@ -7,6 +7,8 @@
 //!   with marker-based boundary detection (Stage 2).
 //! - [`LocalExecutor`] — local PTY implementation using `portable-pty` (Stage 3).
 //!   Only available with the `local` feature (enabled by default).
+//! - [`WinrmExecutor`] — WinRM (WSMan/PSRP) implementation for Windows targets
+//!   (#708). Only available with the `winrm` feature (not enabled by default).
 //! - [`FileTransfer`] — filesystem of one side (local disk or SSH host) for the
 //!   file panels and the copy engine; [`LocalFileTransfer`] is the local one,
 //!   [`SftpFileTransfer`] the SSH one.
@@ -28,6 +30,8 @@ pub mod secret;
 pub mod sftp;
 pub mod ssh;
 mod shell_protocol;
+#[cfg(feature = "winrm")]
+pub mod winrm;
 
 use std::time::Duration;
 
@@ -79,6 +83,8 @@ pub use secret::{
 };
 pub use sftp::SftpFileTransfer;
 pub use ssh::{SshExecutor, SshSession, SshTransportConfig};
+#[cfg(feature = "winrm")]
+pub use winrm::WinrmExecutor;
 
 /// Result of executing a command.
 #[derive(Debug, Clone)]
@@ -113,6 +119,8 @@ pub enum StreamEvent {
 /// Implementations:
 /// - [`SshExecutor`] — executes commands on a remote host via a persistent SSH channel.
 /// - [`LocalExecutor`] — executes commands in a local PTY.
+/// - [`WinrmExecutor`] — executes commands on a Windows host over WinRM
+///   (WSMan/PSRP), available with the `winrm` feature.
 #[async_trait::async_trait]
 pub trait CommandExecutor: Send + Sync {
     /// Run a command and wait for it to complete.
