@@ -712,12 +712,54 @@ fn strip_bin_prefix(token: &str) -> &str {
 /// secret layer, which scrubs secret values from error strings. Keep it.
 pub struct ReadOnlyExecutor {
     inner: Arc<dyn CommandExecutor>,
+    catalog: ReadOnlyCatalog,
+}
+
+/// Which built-in allowlist a [`ReadOnlyExecutor`] enforces. Chosen by the
+/// kind of target, never by user configuration (#709).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadOnlyCatalog {
+    /// POSIX shell targets (SSH, local): [`check_read_only`].
+    Posix,
+    /// PowerShell targets (WinRM):
+    /// [`check_read_only_powershell`](crate::readonly_powershell::check_read_only_powershell).
+    PowerShell,
+}
+
+impl ReadOnlyCatalog {
+    /// Validate `command` against this catalog.
+    pub fn check(self, command: &str) -> std::result::Result<(), String> {
+        match self {
+            ReadOnlyCatalog::Posix => check_read_only(command),
+            ReadOnlyCatalog::PowerShell => {
+                crate::readonly_powershell::check_read_only_powershell(command)
+            }
+        }
+    }
 }
 
 impl ReadOnlyExecutor {
-    /// Create a `ReadOnlyExecutor` wrapping `inner`.
+    /// Create a `ReadOnlyExecutor` with the POSIX catalog wrapping `inner`
+    /// (SSH and local targets).
     pub fn new(inner: Arc<dyn CommandExecutor>) -> Self {
-        Self { inner }
+        Self::with_catalog(inner, ReadOnlyCatalog::Posix)
+    }
+
+    /// Create a `ReadOnlyExecutor` with the PowerShell catalog wrapping a
+    /// WinRM executor (#709). Same wrapping contract as [`new`](Self::new):
+    /// the gate sits under the secret layer.
+    pub fn powershell(inner: Arc<dyn CommandExecutor>) -> Self {
+        Self::with_catalog(inner, ReadOnlyCatalog::PowerShell)
+    }
+
+    /// Create a `ReadOnlyExecutor` enforcing `catalog`.
+    pub fn with_catalog(inner: Arc<dyn CommandExecutor>, catalog: ReadOnlyCatalog) -> Self {
+        Self { inner, catalog }
+    }
+
+    /// The catalog this gate enforces.
+    pub fn catalog(&self) -> ReadOnlyCatalog {
+        self.catalog
     }
 }
 
@@ -736,14 +778,18 @@ fn refuse(command: &str, reason: &str) -> CoreError {
 #[async_trait::async_trait]
 impl CommandExecutor for ReadOnlyExecutor {
     async fn run(&self, command: &str) -> Result<CommandResult> {
-        check_read_only(command).map_err(|reason| refuse(command, &reason))?;
+        self.catalog
+            .check(command)
+            .map_err(|reason| refuse(command, &reason))?;
         self.inner.run(command).await
     }
 
     async fn run_streaming(&self, command: &str) -> Result<mpsc::Receiver<StreamEvent>> {
         // Forward to the inner *streaming* path (the trait default would
         // flatten the stream through `run` and lose incremental output).
-        check_read_only(command).map_err(|reason| refuse(command, &reason))?;
+        self.catalog
+            .check(command)
+            .map_err(|reason| refuse(command, &reason))?;
         self.inner.run_streaming(command).await
     }
 
@@ -1440,5 +1486,36 @@ mod tests {
 
         let err = exec.run("rm -rf /tmp/filar-readonly-never").await.unwrap_err();
         assert!(err.to_string().contains("read-only policy"));
+    }
+
+    /// #709: the PowerShell catalog gates a WinRM-style executor; the POSIX
+    /// catalog would refuse Get-ChildItem and accept `ls` by name only.
+    #[tokio::test]
+    async fn powershell_catalog_gates_the_inner_executor() {
+        let inner = Arc::new(CountingExecutor::new());
+        let exec = ReadOnlyExecutor::powershell(inner.clone());
+        assert_eq!(exec.catalog(), ReadOnlyCatalog::PowerShell);
+        exec.run("Get-ChildItem C:\\logs | Select-Object -First 5")
+            .await
+            .expect("read-only PowerShell is forwarded");
+        let mut events = exec.run_streaming("Get-Process").await.expect("streaming forwarded");
+        while events.recv().await.is_some() {}
+        assert_eq!(inner.calls(), 1);
+        assert_eq!(inner.streaming_calls(), 1);
+
+        for command in ["Remove-Item C:\\x", "iex 'x'", "Get-Date; Stop-Service WinRM"] {
+            let err = exec.run(command).await.unwrap_err().to_string();
+            assert!(err.contains("read-only policy"), "{command}: {err}");
+            assert!(err.contains("not allowed"), "the refusal explains why: {err}");
+            let err = exec.run_streaming(command).await.unwrap_err().to_string();
+            assert!(err.contains("read-only policy"), "{command}: {err}");
+        }
+        assert_eq!(inner.calls(), 1, "refused commands never reach the host");
+        assert_eq!(inner.streaming_calls(), 1);
+
+        // The POSIX catalog is still the default for SSH/local targets.
+        let posix = ReadOnlyExecutor::new(inner.clone());
+        assert_eq!(posix.catalog(), ReadOnlyCatalog::Posix);
+        assert!(posix.run("Get-ChildItem").await.is_err());
     }
 }

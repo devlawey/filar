@@ -802,6 +802,22 @@ feature `winrm`); wire formats verified against the `pypsrp` source.
   Kerberos with a KDC) remains the manual acceptance run — see the ignored
   `real_windows_winrm_roundtrip` test for the exact procedure.
 
+## PowerShell read-only gate (#709)
+
+- **Typographic quotes are quotes.** PowerShell's tokenizer treats `‘ ’ ‚ ‛`
+  like `'` and `“ ” „` like `"`, and en/em dashes like `-` for parameters.
+  A gate that only knows ASCII quotes would disagree with the host about
+  where a string ends, so `check_read_only_powershell` refuses these
+  characters outside single quotes and the quote look-alikes inside them.
+- **Aliases differ by edition.** `sort`, `diff`, `curl`, `wget` are
+  PowerShell aliases on Windows PowerShell 5.1 but may resolve to native
+  executables elsewhere (`sort.exe /O` writes a file). The gate admits only
+  aliases that resolve to an allowed cmdlet on every edition; for the rest
+  the cmdlet name is required.
+- **Strings are never script blocks.** Parameter binding does not convert a
+  string into a `ScriptBlock`, so a quoted argument cannot run code; script
+  blocks need `{…}`, which the gate refuses.
+
 ## PowerShell versions and Windows editions (#710)
 
 What the WinRM agent prompt assumes and why:
