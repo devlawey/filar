@@ -2,13 +2,16 @@
 //!
 //! This module is pure parsing/encoding: no I/O, no authentication. It
 //! understands enough of [MS-WSMV] and [MS-PSRP] to drive one persistent
-//! runspace pool over one persistent shell:
+//! runspace pool over one persistent shell, following the wire formats of
+//! the reference pypsrp implementation:
 //!
-//! - WSMan SOAP envelopes for Create / Command / Receive / Signal / Delete.
+//! - WSMan SOAP envelopes for Create (carrying the PSRP `creationXml`),
+//!   CommandLine (pipeline start), Send, Receive, Signal, Delete — all
+//!   addressed to the PowerShell resource URI.
 //! - PSRP message framing (40-byte header, [MS-PSRP] 2.2.1) and fragment
-//!   reassembly (21-byte fragment header, [MS-PSRP] 2.2.2.1) with strict
-//!   duplicate / out-of-order / truncation checks.
-//! - CLIXML text decoding (`_xHHHHHH_` escapes, including surrogate pairs).
+//!   packing/reassembly (21-byte fragment header, [MS-PSRP] 2.2.2.1) with
+//!   strict in-order / duplicate / truncation checks.
+//! - CLIXML text decoding (`_xHHHH_` escapes, including surrogate pairs).
 //!
 //! Identity checks are deliberately strict: every PSRP message is verified
 //! against the runspace pool id (and, for pipeline output, the pipeline id)
@@ -35,7 +38,6 @@ pub(crate) const MT_CREATE_PIPELINE: u32 = 0x0002_1006;
 pub(crate) const MT_RUNSPACEPOOL_STATE: u32 = 0x0002_1005;
 pub(crate) const MT_RUNSPACEPOOL_INIT_DATA: u32 = 0x0002_100B;
 pub(crate) const MT_APPLICATION_PRIVATE_DATA: u32 = 0x0002_1009;
-pub(crate) const MT_END_OF_PIPELINE_INPUT: u32 = 0x0004_1003;
 pub(crate) const MT_PIPELINE_OUTPUT: u32 = 0x0004_1004;
 pub(crate) const MT_ERROR_RECORD: u32 = 0x0004_1005;
 pub(crate) const MT_PIPELINE_STATE: u32 = 0x0004_1006;
@@ -52,12 +54,17 @@ pub(crate) const PIPELINE_FAILED: i32 = 5;
 
 /// Length of the PSRP message header ([MS-PSRP] 2.2.1).
 const PSRP_HEADER_LEN: usize = 40;
-/// Length of the PSRP fragment header ([MS-PSRP] 2.2.2.1).
+/// Length of the PSRP fragment header ([MS-PSRP] 2.2.2.1): object id u64 BE,
+/// fragment id u64 BE, start/end flags u8, data length u32 BE.
 const FRAGMENT_HEADER_LEN: usize = 21;
 
-#[cfg(test)]
-const FRAGMENT_FLAG_START: u8 = 0x01;
-const FRAGMENT_FLAG_END: u8 = 0x02;
+/// Maximum data bytes carried by one outgoing fragment. Deliberately
+/// conservative: well under the default 150 KiB WSMan envelope even after
+/// base64 expansion, so no MaxEnvelopeSize negotiation is required.
+const FRAGMENT_DATA_MAX: usize = 32 * 1024;
+
+pub(crate) const FRAGMENT_FLAG_START: u8 = 0x01;
+pub(crate) const FRAGMENT_FLAG_END: u8 = 0x02;
 
 fn protocol_error(message: impl Into<String>) -> CoreError {
     CoreError::Other(format!("WinRM protocol error: {}", message.into()))
@@ -91,64 +98,142 @@ pub(crate) fn psrp_message(message_type: u32, rpid: Uuid, pid: Uuid, payload: &[
     out
 }
 
-/// Wrap a PSRP message in a single fragment (21-byte fragment header,
-/// [MS-PSRP] 2.2.2.1). Fragment header fields are big-endian.
-#[cfg(test)]
-pub(crate) fn psrp_single_fragment(object_id: u64, message: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(message.len() + FRAGMENT_HEADER_LEN);
+/// Pack one fragment ([MS-PSRP] 2.2.2.1, pypsrp `Fragment.pack`): object id
+/// u64 BE, fragment id u64 BE, start/end flags u8, data length u32 BE, then
+/// the data. The data is a slice of the *complete* packed PSRP message, so
+/// fragment 0 always begins with the 40-byte PSRP message header.
+fn pack_fragment(object_id: u64, fragment_id: u64, data: &[u8], start: bool, end: bool) -> Vec<u8> {
+    let mut flags = 0u8;
+    if start {
+        flags |= FRAGMENT_FLAG_START;
+    }
+    if end {
+        flags |= FRAGMENT_FLAG_END;
+    }
+    let mut out = Vec::with_capacity(FRAGMENT_HEADER_LEN + data.len());
     out.extend_from_slice(&object_id.to_be_bytes());
-    out.extend_from_slice(&0u64.to_be_bytes()); // fragment id 0
-    out.extend_from_slice(&(message.len() as u32).to_be_bytes());
-    out.push(FRAGMENT_FLAG_START | FRAGMENT_FLAG_END);
-    out.extend_from_slice(message);
+    out.extend_from_slice(&fragment_id.to_be_bytes());
+    out.push(flags);
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(data);
     out
 }
 
-/// Reassembles fragmented PSRP messages from WSMan `Stream` chunks.
+/// Fragment one packed PSRP message (pypsrp `Fragmenter.fragment`): the
+/// message is sliced into data chunks of at most [`FRAGMENT_DATA_MAX`] bytes
+/// and each chunk is wrapped in its own fragment.
+pub(crate) fn fragment_message(object_id: u64, message: &[u8]) -> Vec<Vec<u8>> {
+    let mut fragments = Vec::new();
+    let mut fragment_id = 0u64;
+    let mut start = true;
+    let mut offset = 0usize;
+    while offset < message.len() || (message.is_empty() && fragment_id == 0) {
+        let end = (offset + FRAGMENT_DATA_MAX).min(message.len());
+        let last = end >= message.len();
+        fragments.push(pack_fragment(object_id, fragment_id, &message[offset..end], start, last));
+        fragment_id += 1;
+        start = false;
+        offset = end;
+        if message.is_empty() {
+            break;
+        }
+    }
+    fragments
+}
+
+/// Pack several packed PSRP messages into one fragment stream (pypsrp
+/// `Fragmenter.fragment_multiple`): messages share fragment capacity, so the
+/// tail of one fragment can carry the beginning of the next message. The
+/// SESSION_CAPABILITY + INIT_RUNSPACEPOOL pair sent at pool open travels
+/// exactly this way inside the Create `creationXml`.
+pub(crate) fn fragment_messages(object_id: u64, messages: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut fragments: Vec<Vec<u8>> = Vec::new();
+    let mut remaining = FRAGMENT_DATA_MAX;
+    for message in messages {
+        let mut offset = 0usize;
+        let mut fragment_id = 0u64;
+        let mut start = true;
+        // First chunk fits into the previous fragment's leftover capacity.
+        if offset < message.len() && remaining < FRAGMENT_DATA_MAX && remaining > 0 {
+            let take = remaining.min(message.len());
+            let last = take >= message.len();
+            fragments.push(pack_fragment(object_id, fragment_id, &message[..take], true, last));
+            fragment_id += 1;
+            start = false;
+            offset = take;
+        }
+        while offset < message.len() {
+            let end = (offset + FRAGMENT_DATA_MAX).min(message.len());
+            let last = end >= message.len();
+            fragments.push(pack_fragment(object_id, fragment_id, &message[offset..end], start, last));
+            fragment_id += 1;
+            start = false;
+            offset = end;
+        }
+        // pypsrp appends the packed first fragment of the next block to the
+        // packed bytes of the previous one, then re-reads leftover capacity
+        // from the last fragment's data length.
+        remaining = FRAGMENT_DATA_MAX
+            - fragments
+                .last()
+                .map(|packed| {
+                    let len = u32::from_be_bytes(packed[17..21].try_into().expect("4 bytes")) as usize;
+                    len.min(FRAGMENT_DATA_MAX)
+                })
+                .unwrap_or(0);
+    }
+    fragments
+}
+
+/// Wrap a PSRP message in a single start+end fragment. Test helper that
+/// mirrors what a server puts on the wire inside one `Stream` element.
+#[cfg(test)]
+pub(crate) fn psrp_single_fragment(object_id: u64, message: &[u8]) -> Vec<u8> {
+    pack_fragment(object_id, 0, message, true, true)
+}
+
+/// Partially reassembled message for one PSRP object id (pypsrp
+/// `Fragmenter.incoming_buffer`).
+struct ObjectBuffer {
+    data: Vec<u8>,
+    /// Next expected fragment id for this object.
+    next_id: u64,
+    fragments: usize,
+}
+
+/// Reassembles fragmented PSRP messages from decoded WSMan `Stream` bytes.
 ///
-/// Each chunk decodes to one or more complete PSRP messages; a message whose
-/// fragments do not all fit in one chunk is split by the server across
-/// several chunks. Reassembly is strict: duplicate fragments, fragment id
-/// gaps at end-of-message, mixing object ids, or excessive fragment counts
-/// are all protocol errors rather than silent corruption.
+/// A `Stream` element carries base64 of one or more packed fragments;
+/// several fragments (possibly for several messages) can share one element.
+/// Reassembly follows pypsrp's `Fragmenter.defragment`: fragments must arrive
+/// in id order per object, a `start` flag begins a new message for the
+/// object, and the matching `end` flag completes it. Duplicates, gaps, or
+/// excessive sizes are protocol errors rather than silent corruption.
 pub(crate) struct Defragmenter {
-    object_id: Option<u64>,
-    /// 40-byte PSRP message header, identical across the fragments of one
-    /// object; stored from the first fragment and prepended on reassembly.
-    header: Option<[u8; PSRP_HEADER_LEN]>,
-    /// fragment id -> fragment payload (message body bytes after the
-    /// fragment header, i.e. PSRP message slices).
-    fragments: std::collections::BTreeMap<u64, Vec<u8>>,
-    end_fragment: Option<u64>,
-    pushed: usize,
+    buffers: std::collections::BTreeMap<u64, ObjectBuffer>,
 }
 
 impl Defragmenter {
     pub(crate) fn new() -> Self {
         Self {
-            object_id: None,
-            header: None,
-            fragments: std::collections::BTreeMap::new(),
-            end_fragment: None,
-            pushed: 0,
+            buffers: std::collections::BTreeMap::new(),
         }
     }
 
-    /// Feed one decoded PSRP message (header + one fragment).
-    pub(crate) fn push_message(&mut self, message: &[u8]) -> Result<()> {
-        if message.len() < PSRP_HEADER_LEN + FRAGMENT_HEADER_LEN {
+    /// Feed one packed fragment (21-byte header + data). Returns the complete
+    /// reassembled PSRP message when this fragment ended one.
+    pub(crate) fn push(&mut self, fragment: &[u8]) -> Result<Option<Vec<u8>>> {
+        if fragment.len() < FRAGMENT_HEADER_LEN {
             return Err(protocol_error(format!(
-                "PSRP message of {} bytes is shorter than the {}-byte header plus {}-byte fragment header",
-                message.len(),
-                PSRP_HEADER_LEN,
+                "PSRP fragment of {} bytes is shorter than the {}-byte fragment header",
+                fragment.len(),
                 FRAGMENT_HEADER_LEN
             )));
         }
-        let fragment = &message[PSRP_HEADER_LEN..];
         let object_id = u64::from_be_bytes(fragment[0..8].try_into().expect("8 bytes"));
         let fragment_id = u64::from_be_bytes(fragment[8..16].try_into().expect("8 bytes"));
-        let length = u32::from_be_bytes(fragment[16..20].try_into().expect("4 bytes")) as usize;
-        let flags = fragment[20];
+        let flags = fragment[16];
+        let length = u32::from_be_bytes(fragment[17..21].try_into().expect("4 bytes")) as usize;
         let data = &fragment[FRAGMENT_HEADER_LEN..];
         if data.len() != length {
             return Err(protocol_error(format!(
@@ -156,96 +241,45 @@ impl Defragmenter {
                 data.len()
             )));
         }
-        match self.object_id {
-            Some(expected) if expected != object_id => {
-                return Err(protocol_error(format!(
-                    "PSRP fragment object id {object_id} does not match {expected}"
-                )));
-            }
-            None => self.object_id = Some(object_id),
-            _ => {}
-        }
-        let header: [u8; PSRP_HEADER_LEN] = message[..PSRP_HEADER_LEN].try_into().expect("40 bytes");
-        match &self.header {
-            Some(expected) if *expected != header => {
-                return Err(protocol_error("PSRP fragment header does not match earlier fragments"));
-            }
-            Some(_) => {}
-            None => self.header = Some(header),
-        }
-        if self.fragments.contains_key(&fragment_id) {
+
+        let buffer = self.buffers.entry(object_id).or_insert(ObjectBuffer {
+            data: Vec::new(),
+            next_id: 0,
+            fragments: 0,
+        });
+        if fragment_id != buffer.next_id {
             return Err(protocol_error(format!(
-                "duplicate PSRP fragment id {fragment_id}"
+                "PSRP fragment id {fragment_id} does not match expected id {}",
+                buffer.next_id
             )));
         }
-        if let Some(end) = self.end_fragment {
-            if fragment_id > end {
-                return Err(protocol_error(format!(
-                    "PSRP fragment id {fragment_id} exceeds end fragment id {end}"
-                )));
-            }
-        }
-        self.pushed += 1;
-        if self.pushed > MAX_FRAGMENTS {
+        buffer.next_id += 1;
+        buffer.fragments += 1;
+        if buffer.fragments > MAX_FRAGMENTS {
             return Err(protocol_error("PSRP fragment count exceeds limit"));
         }
-        if flags & FRAGMENT_FLAG_END != 0 {
-            match self.end_fragment {
-                Some(end) if end != fragment_id => {
-                    return Err(protocol_error(format!(
-                        "conflicting PSRP end fragments {end} and {fragment_id}"
-                    )));
-                }
-                Some(_) => {}
-                None => self.end_fragment = Some(fragment_id),
-            }
-        }
-        self.fragments.insert(fragment_id, data.to_vec());
-        Ok(())
-    }
-
-    /// Returns the reassembled PSRP message once every fragment up to and
-    /// including the end fragment has arrived.
-    ///
-    /// - `Ok(None)`: message not complete yet. In particular, an end
-    ///   fragment alone cannot prove truncation — fragments arrive in id
-    ///   order on the wire, so a missing first fragment means the message
-    ///   is still in flight, not that it was cut.
-    /// - `Ok(Some(bytes))`: complete message (40-byte header + reassembled
-    ///   payload), consumed.
-    /// - `Err`: the first fragment and the end fragment are both known but
-    ///   a fragment in the middle is missing, or a fragment arrived beyond
-    ///   the end.
-    pub(crate) fn take_complete(&mut self) -> Result<Option<Vec<u8>>> {
-        let end = match self.end_fragment {
-            Some(end) => end,
-            None => return Ok(None),
-        };
-        if !self.fragments.contains_key(&0) {
-            return Ok(None);
-        }
-        let mut out = self.header.take().unwrap_or([0u8; PSRP_HEADER_LEN]).to_vec();
-        for id in 0..=end {
-            match self.fragments.remove(&id) {
-                Some(data) => out.extend_from_slice(&data),
-                None => {
-                    return Err(protocol_error(format!(
-                        "truncated PSRP message: fragment {id} of {end} is missing"
-                    )));
-                }
-            }
-        }
-        if let Some((&beyond, _)) = self.fragments.iter().next() {
-            return Err(protocol_error(format!(
-                "PSRP fragment {beyond} arrived after the end fragment {end}"
-            )));
-        }
-        self.end_fragment = None;
-        self.object_id = None;
-        if out.len() > MAX_PSRP_MESSAGE {
+        let total = buffer.data.len() + data.len();
+        if total > MAX_PSRP_MESSAGE {
             return Err(protocol_error("reassembled PSRP message exceeds 16 MiB limit"));
         }
-        Ok(Some(out))
+
+        let start = flags & FRAGMENT_FLAG_START != 0;
+        let end = flags & FRAGMENT_FLAG_END != 0;
+        if start && end {
+            self.buffers.remove(&object_id);
+            return Ok(Some(data.to_vec()));
+        }
+        if start {
+            buffer.data.clear();
+            buffer.data.extend_from_slice(data);
+            return Ok(None);
+        }
+        buffer.data.extend_from_slice(data);
+        if end {
+            let buffer = self.buffers.remove(&object_id).expect("buffer checked");
+            return Ok(Some(buffer.data));
+        }
+        Ok(None)
     }
 }
 
@@ -255,10 +289,10 @@ impl Default for Defragmenter {
     }
 }
 
-/// Decode a base64 chunk that may contain several concatenated,
-/// individually-padded base64 messages (some servers pack multiple PSRP
-/// fragments into one WSMan `Stream` element, each with its own padding).
-pub(crate) fn decode_base64_stream(encoded: &str) -> Result<Vec<Vec<u8>>> {
+/// Decode a base64 `Stream` payload into raw fragment bytes. Some servers
+/// pack several individually-padded base64 segments into one element; the
+/// decoder tolerates that and returns the concatenated bytes.
+pub(crate) fn decode_base64_stream(encoded: &str) -> Result<Vec<u8>> {
     const BASE64: base64::engine::general_purpose::GeneralPurpose = base64::engine::general_purpose::STANDARD;
     let clean: Vec<u8> = encoded.bytes().filter(|byte| !byte.is_ascii_whitespace()).collect();
     let mut decoded = Vec::with_capacity(clean.len() / 4 * 3);
@@ -292,43 +326,29 @@ pub(crate) fn decode_base64_stream(encoded: &str) -> Result<Vec<Vec<u8>>> {
                 .map_err(|error| protocol_error(format!("invalid stream base64: {error}")))?,
         );
     }
-    // One Stream chunk usually carries exactly one PSRP message; split into
-    // individual messages so each gets its own defragmentation pass.
-    split_psrp_messages(&decoded)
+    Ok(decoded)
 }
 
-/// Split a decoded byte stream into individual PSRP messages. Each message
-/// starts with a 40-byte header whose declared structure we validate by
-/// walking fragment lengths; a trailing partial message is an error.
-fn split_psrp_messages(mut data: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let mut messages = Vec::new();
+/// Split decoded `Stream` bytes into individual packed fragments by walking
+/// 21-byte fragment headers (flags at byte 16, data length at bytes 17..21).
+fn split_fragments(mut data: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let mut fragments = Vec::new();
     while !data.is_empty() {
-        if data.len() < PSRP_HEADER_LEN + FRAGMENT_HEADER_LEN {
+        if data.len() < FRAGMENT_HEADER_LEN {
             return Err(protocol_error(format!(
-                "trailing {} bytes after last PSRP message",
+                "trailing {} bytes after last PSRP fragment",
                 data.len()
             )));
         }
-        let mut message_len = PSRP_HEADER_LEN;
-        loop {
-            let header = &data[message_len..message_len + FRAGMENT_HEADER_LEN];
-            let length = u32::from_be_bytes(header[16..20].try_into().expect("4 bytes")) as usize;
-            let flags = header[20];
-            message_len += FRAGMENT_HEADER_LEN + length;
-            if message_len > data.len() {
-                return Err(protocol_error("PSRP fragment length exceeds available data"));
-            }
-            if flags & FRAGMENT_FLAG_END != 0 {
-                break;
-            }
-            if message_len + FRAGMENT_HEADER_LEN > data.len() {
-                return Err(protocol_error("PSRP message truncated after fragment header"));
-            }
+        let length = u32::from_be_bytes(data[17..21].try_into().expect("4 bytes")) as usize;
+        let end = FRAGMENT_HEADER_LEN + length;
+        if end > data.len() {
+            return Err(protocol_error("PSRP fragment length exceeds available data"));
         }
-        messages.push(data[..message_len].to_vec());
-        data = &data[message_len..];
+        fragments.push(data[..end].to_vec());
+        data = &data[end..];
     }
-    Ok(messages)
+    Ok(fragments)
 }
 
 // ---------------------------------------------------------------------------
@@ -622,10 +642,15 @@ fn attr_value(element: &BytesStart, wanted: &str) -> Option<String> {
 /// against `expected_rpid`; pipeline output is additionally checked against
 /// `expected_pid` (messages for other pipelines in the same runspace pool,
 /// e.g. a racing Signal response, must not leak into this command's output).
+/// `expected_command` filters `Stream` elements by their WSMan `CommandId`
+/// attribute (the server-assigned command id); `expected_pid` filters the
+/// pipeline id embedded in PSRP message headers (client-chosen at
+/// CREATE_PIPELINE). They are independent identifiers on the wire.
 pub(crate) fn parse_receive(
     xml: &str,
     defragmenter: &mut Defragmenter,
     expected_rpid: Uuid,
+    expected_command: Option<Uuid>,
     expected_pid: Option<Uuid>,
 ) -> Result<ReceiveData> {
     if xml.len() > MAX_XML_BYTES {
@@ -654,9 +679,9 @@ pub(crate) fn parse_receive(
                 }
                 match element.local_name().as_ref() {
                     b"Stream" => {
-                        // Stream-level pipeline filter: ignore output
-                        // belonging to a different pipeline.
-                        let foreign = match (expected_pid, attr_value(&element, "CommandId")) {
+                        // Stream-level command filter: ignore output
+                        // belonging to a different WSMan command.
+                        let foreign = match (expected_command, attr_value(&element, "CommandId")) {
                             (Some(expected), Some(command)) => {
                                 Uuid::parse_str(&command).is_ok_and(|id| id != expected)
                             }
@@ -723,11 +748,11 @@ fn handle_stream_chunk(
     expected_pid: Option<Uuid>,
     data: &mut ReceiveData,
 ) -> Result<()> {
-    for message in decode_base64_stream(chunk)? {
-        defragmenter.push_message(&message)?;
-        // Drain after every message: one Stream chunk can carry several
-        // concatenated messages, each a complete object of its own.
-        while let Some(complete) = defragmenter.take_complete()? {
+    let decoded = decode_base64_stream(chunk)?;
+    for fragment in split_fragments(&decoded)? {
+        // One Stream chunk can carry fragments of several messages; each
+        // completed message is attributed immediately.
+        if let Some(complete) = defragmenter.push(&fragment)? {
             handle_psrp_message(&complete, stream_name, expected_rpid, expected_pid, data)?;
         }
     }
@@ -868,12 +893,23 @@ pub(crate) const ACTION_SIGNAL: &str =
     "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Signal";
 pub(crate) const ACTION_SEND: &str =
     "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Send";
-pub(crate) const RESOURCE_SHELL: &str =
-    "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/cmd";
+/// The PowerShell resource URI hosts the whole PSRP session: the shell is
+/// created against it and every follow-up operation (Command, Send, Receive,
+/// Signal, Delete) addresses it (pypsrp `RunspacePool` shell).
+pub(crate) const RESOURCE_POWERSHELL: &str =
+    "http://schemas.microsoft.com/powershell/Microsoft.PowerShell";
+/// Namespace of the PSRP `creationXml` element inside the Create body.
+pub(crate) const NS_PWSH: &str = "http://schemas.microsoft.com/powershell";
+pub(crate) const PS_PROTOCOL_VERSION: &str = "2.3";
 pub(crate) const SIGNAL_TERMINATE: &str =
     "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/signal/terminate";
 
-fn envelope_header(action: &str, to: &str, session_id: Option<Uuid>) -> String {
+fn envelope_header(
+    action: &str,
+    to: &str,
+    session_id: Option<Uuid>,
+    option_set: Option<&str>,
+) -> String {
     let message_id = Uuid::new_v4();
     let mut header = format!(
         "<s:Header>\
@@ -881,15 +917,30 @@ fn envelope_header(action: &str, to: &str, session_id: Option<Uuid>) -> String {
            <wsa:ReplyTo><wsa:Address s:mustUnderstand=\"true\">http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</wsa:Address></wsa:ReplyTo>\
            <wsa:MessageID>urn:uuid:{message_id}</wsa:MessageID>\
            <wsa:Action s:mustUnderstand=\"true\">{action}</wsa:Action>\
-           <wsman:ResourceURI s:mustUnderstand=\"true\">{RESOURCE_SHELL}</wsman:ResourceURI>"
+           <wsman:ResourceURI s:mustUnderstand=\"true\">{RESOURCE_POWERSHELL}</wsman:ResourceURI>"
     );
     if let Some(session_id) = session_id {
         header.push_str(&format!(
             "<wsmv:SessionId s:mustUnderstand=\"false\">urn:uuid:{session_id}</wsmv:SessionId>"
         ));
     }
+    if let Some(option_set) = option_set {
+        header.push_str(option_set);
+    }
     header.push_str("</s:Header>");
     header
+}
+
+fn option_set(options: &[(&str, &str, bool)]) -> String {
+    let mut set = String::from("<wsman:OptionSet>");
+    for (name, value, must_comply) in options {
+        set.push_str(&format!(
+            "<wsman:Option Name=\"{name}\"{must_comply}>{value}</wsman:Option>",
+            must_comply = if *must_comply { " MustComply=\"true\"" } else { "" },
+        ));
+    }
+    set.push_str("</wsman:OptionSet>");
+    set
 }
 
 fn selector_set(shell_id: &str) -> String {
@@ -905,72 +956,107 @@ fn wrap_envelope(header: String, body: String) -> String {
     )
 }
 
-/// WSMan Create: open a persistent shell. Returns the envelope.
-pub(crate) fn create_shell_envelope(url: &str, session_id: Uuid) -> String {
-    let body = "<rsp:Shell><rsp:InputStreams>stdin</rsp:InputStreams>\
-                <rsp:OutputStreams>stdout stderr</rsp:OutputStreams></rsp:Shell>";
-    wrap_envelope(envelope_header(ACTION_CREATE, url, Some(session_id)), body.to_string())
-}
-
-/// WSMan Delete: close the persistent shell.
-pub(crate) fn delete_shell_envelope(url: &str, shell_id: &str, session_id: Uuid) -> String {
-    let mut header = envelope_header(ACTION_DELETE, url, Some(session_id));
-    header.push_str(&selector_set(shell_id));
-    wrap_envelope(header, String::new())
-}
-
-/// WSMan Command: start a pipeline in the shell. Returns the envelope.
-pub(crate) fn command_envelope(url: &str, shell_id: &str, command: &str, session_id: Uuid) -> String {
-    let mut header = envelope_header(ACTION_COMMAND, url, Some(session_id));
-    header.push_str(&selector_set(shell_id));
+/// WSMan Create: open the persistent shell that carries the PSRP runspace
+/// pool. `shell_id` is the client-chosen runspace pool id; `creation_xml_b64`
+/// is the base64 of the packed SESSION_CAPABILITY (+ INIT_RUNSPACEPOOL)
+/// fragment that seeds the pool ([MS-PSRP] 3.1.4.1, pypsrp
+/// `RunspacePool.open`).
+pub(crate) fn create_shell_envelope(
+    url: &str,
+    shell_id: &str,
+    creation_xml_b64: &str,
+    session_id: Uuid,
+) -> String {
+    let options = option_set(&[("protocolversion", PS_PROTOCOL_VERSION, true)]);
+    let header = envelope_header(ACTION_CREATE, url, Some(session_id), Some(&options));
     let body = format!(
-        "<rsp:CommandLine><rsp:Command>{}</rsp:Command></rsp:CommandLine>",
-        xml_escape(command)
+        "<rsp:Shell ShellId=\"{shell_id}\">\
+           <rsp:InputStreams>stdin pr</rsp:InputStreams>\
+           <rsp:OutputStreams>stdout</rsp:OutputStreams>\
+           <creationXml xmlns=\"{NS_PWSH}\">{creation_xml_b64}</creationXml>\
+         </rsp:Shell>"
     );
     wrap_envelope(header, body)
 }
 
-/// WSMan Receive: poll the given pipeline's stdout/stderr streams.
-pub(crate) fn receive_envelope(url: &str, shell_id: &str, pid: Uuid, session_id: Uuid) -> String {
-    let mut header = envelope_header(ACTION_RECEIVE, url, Some(session_id));
-    header.push_str(&selector_set(shell_id));
+/// WSMan Delete: close the persistent shell.
+pub(crate) fn delete_shell_envelope(url: &str, shell_id: &str, session_id: Uuid) -> String {
+    let header = envelope_header(ACTION_DELETE, url, Some(session_id), None);
+    let header = format!("{header}{}", selector_set(shell_id));
+    wrap_envelope(header, String::new())
+}
+
+/// WSMan Command: start one PowerShell pipeline. The first fragment of the
+/// CREATE_PIPELINE message rides in `rsp:Arguments`; the pipeline id is the
+/// `CommandId` attribute (pypsrp `PowerShell._invoke` → `Shell.command`).
+pub(crate) fn command_line_envelope(
+    url: &str,
+    shell_id: &str,
+    pipeline_id: Uuid,
+    first_fragment_b64: &str,
+    session_id: Uuid,
+) -> String {
+    let options = option_set(&[("WINRS_SKIP_CMD_SHELL", "FALSE", false)]);
+    let header = envelope_header(ACTION_COMMAND, url, Some(session_id), Some(&options));
+    let header = format!("{header}{}", selector_set(shell_id));
     let body = format!(
-        "<rsp:Receive><rsp:DesiredStream CommandId=\"{pid}\">stdout stderr</rsp:DesiredStream></rsp:Receive>"
+        "<rsp:CommandLine CommandId=\"{pipeline_id}\">\
+           <rsp:Command></rsp:Command>\
+           <rsp:Arguments>{first_fragment_b64}</rsp:Arguments>\
+         </rsp:CommandLine>"
+    );
+    wrap_envelope(header, body)
+}
+
+/// WSMan Receive: poll the given pipeline's streams, or the pool when `pid`
+/// is `None` (pypsrp `RunspacePool._receive`).
+pub(crate) fn receive_envelope(url: &str, shell_id: &str, pid: Option<Uuid>, session_id: Uuid) -> String {
+    let header = envelope_header(ACTION_RECEIVE, url, Some(session_id), None);
+    let header = format!("{header}{}", selector_set(shell_id));
+    let command_id = pid
+        .map(|pid| format!(" CommandId=\"{pid}\""))
+        .unwrap_or_default();
+    let body = format!(
+        "<rsp:Receive><rsp:DesiredStream{command_id}>stdout</rsp:DesiredStream></rsp:Receive>"
     );
     wrap_envelope(header, body)
 }
 
 /// WSMan Signal: terminate the given pipeline.
 pub(crate) fn signal_envelope(url: &str, shell_id: &str, pid: Uuid, session_id: Uuid) -> String {
-    let mut header = envelope_header(ACTION_SIGNAL, url, Some(session_id));
-    header.push_str(&selector_set(shell_id));
+    let header = envelope_header(ACTION_SIGNAL, url, Some(session_id), None);
+    let header = format!("{header}{}", selector_set(shell_id));
     let body = format!(
         "<rsp:Signal CommandId=\"{pid}\"><rsp:Code>{SIGNAL_TERMINATE}</rsp:Code></rsp:Signal>"
     );
     wrap_envelope(header, body)
 }
 
-/// WSMan Send: write one chunk of PSRP bytes into the pool command's stdin
-/// stream. PSRP client → server traffic rides the shell's stdin stream of
-/// the runspace-pool command ([MS-PSRP] 3.1.4.1).
+/// WSMan Send: write remaining PSRP fragments into the pipeline's stdin
+/// stream (pypsrp `Shell.send`).
 pub(crate) fn send_envelope(url: &str, shell_id: &str, pid: Uuid, base64_payload: &str, session_id: Uuid) -> String {
-    let mut header = envelope_header(ACTION_SEND, url, Some(session_id));
-    header.push_str(&selector_set(shell_id));
+    let header = envelope_header(ACTION_SEND, url, Some(session_id), None);
+    let header = format!("{header}{}", selector_set(shell_id));
     let body = format!(
         "<rsp:Send><rsp:Stream Name=\"stdin\" CommandId=\"{pid}\">{base64_payload}</rsp:Stream></rsp:Send>"
     );
     wrap_envelope(header, body)
 }
 
-/// Parse the ShellId out of a Create response.
+/// Parse the ShellId out of a Create response (attribute, or child element
+/// as some servers return it).
 pub(crate) fn parse_create_response(xml: &str) -> Result<String> {
     find_element_attribute(xml, b"Shell", "ShellId")
+        .or_else(|| find_element_text(xml, b"ShellId"))
         .ok_or_else(|| protocol_error("Create response carries no rsp:Shell ShellId"))
 }
 
-/// Parse the pipeline (Command) id out of a Command response.
+/// Parse the pipeline (Command) id out of a Command response. pypsrp reads
+/// the `rsp:CommandId` child element of `rsp:CommandResponse`; the attribute
+/// form is accepted as a fallback.
 pub(crate) fn parse_command_response(xml: &str) -> Result<Uuid> {
-    let id = find_element_attribute(xml, b"CommandResponse", "CommandId")
+    let id = find_element_text(xml, b"CommandId")
+        .or_else(|| find_element_attribute(xml, b"CommandResponse", "CommandId"))
         .ok_or_else(|| protocol_error("Command response carries no rsp:CommandResponse CommandId"))?;
     Uuid::parse_str(&id).map_err(|_| protocol_error("Command response CommandId is not a UUID"))
 }
@@ -997,15 +1083,39 @@ fn find_element_attribute(xml: &str, element: &[u8], attribute: &str) -> Option<
     }
 }
 
+/// Text of the first child element with the given local name.
+fn find_element_text(xml: &str, element: &[u8]) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut capture = false;
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(start)) => {
+                capture = start.local_name().as_ref() == element;
+            }
+            Ok(quick_xml::events::Event::Text(text)) => {
+                if capture {
+                    return text.decode().ok().map(|value| value.into_owned());
+                }
+            }
+            Ok(quick_xml::events::Event::End(_)) => capture = false,
+            Ok(quick_xml::events::Event::Eof) => return None,
+            Err(_) => return None,
+            _ => {}
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PSRP CLIXML payloads
 // ---------------------------------------------------------------------------
 
-/// CLIXML payload for SESSION_CAPABILITY: advertise protocol 2.3.
+/// CLIXML payload for SESSION_CAPABILITY: advertise protocol 2.3 with the
+/// PS/serialization versions pypsrp sends.
 pub(crate) fn session_capability_payload() -> Vec<u8> {
     b"<Obj RefId=\"0\"><MS>\
         <S N=\"protocolversion\">2.3</S>\
-        <S N=\"PSVersion\">5.1.1</S>\
+        <S N=\"PSVersion\">2.0</S>\
         <S N=\"SerializationVersion\">1.1.0.1</S>\
        </MS></Obj>"
         .to_vec()
@@ -1113,98 +1223,110 @@ mod tests {
         base64::engine::general_purpose::STANDARD.encode(data)
     }
 
-    /// Wrap a PSRP message the way a server would put it on the wire:
-    /// message header + fragment header + payload, base64-encoded.
+    /// Wrap a PSRP message the way a server puts it on the wire: the complete
+    /// packed message (40-byte header with destination CLIENT + payload) is
+    /// the data of one start+end fragment, base64-encoded by the caller.
     fn server_message(message_type: u32, rpid: Uuid, pid: Uuid, payload: &[u8]) -> Vec<u8> {
-        // Server messages use destination CLIENT (1).
-        let mut out = Vec::new();
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(&message_type.to_le_bytes());
-        out.extend_from_slice(&rpid.to_bytes_le());
-        out.extend_from_slice(&pid.to_bytes_le());
-        out.extend_from_slice(&psrp_single_fragment(0, payload));
-        out
+        let mut message = Vec::new();
+        message.extend_from_slice(&1u32.to_le_bytes()); // destination CLIENT
+        message.extend_from_slice(&message_type.to_le_bytes());
+        message.extend_from_slice(&rpid.to_bytes_le());
+        message.extend_from_slice(&pid.to_bytes_le());
+        message.extend_from_slice(payload);
+        psrp_single_fragment(0, &message)
     }
 
     #[test]
     fn defrag_reassembles_fragmented_message() {
-        let rpid = Uuid::new_v4();
         let message = b"fragmented-output-payload";
         let first = &message[..10];
         let second = &message[10..];
-        let mut frag1 = Vec::new();
-        frag1.extend_from_slice(&7u64.to_be_bytes());
-        frag1.extend_from_slice(&0u64.to_be_bytes());
-        frag1.extend_from_slice(&(first.len() as u32).to_be_bytes());
-        frag1.push(FRAGMENT_FLAG_START);
-        frag1.extend_from_slice(first);
-        let mut frag2 = Vec::new();
-        frag2.extend_from_slice(&7u64.to_be_bytes());
-        frag2.extend_from_slice(&1u64.to_be_bytes());
-        frag2.extend_from_slice(&(second.len() as u32).to_be_bytes());
-        frag2.push(FRAGMENT_FLAG_END);
-        frag2.extend_from_slice(second);
-        let msg1 = {
-            let mut m = Vec::new();
-            m.extend_from_slice(&DEST_SERVER.to_le_bytes());
-            m.extend_from_slice(&MT_PIPELINE_OUTPUT.to_le_bytes());
-            m.extend_from_slice(&rpid.to_bytes_le());
-            m.extend_from_slice(&Uuid::nil().to_bytes_le());
-            m.extend_from_slice(&frag1);
-            m
-        };
-        let msg2 = {
-            let mut m = Vec::new();
-            m.extend_from_slice(&DEST_SERVER.to_le_bytes());
-            m.extend_from_slice(&MT_PIPELINE_OUTPUT.to_le_bytes());
-            m.extend_from_slice(&rpid.to_bytes_le());
-            m.extend_from_slice(&Uuid::nil().to_bytes_le());
-            m.extend_from_slice(&frag2);
-            m
-        };
+        let frag1 = pack_fragment(7, 0, first, true, false);
+        let frag2 = pack_fragment(7, 1, second, false, true);
         let mut defrag = Defragmenter::new();
-        defrag.push_message(&msg2).unwrap();
-        assert!(defrag.take_complete().unwrap().is_none());
-        defrag.push_message(&msg1).unwrap();
-        let complete = defrag.take_complete().unwrap().expect("reassembled");
-        assert_eq!(&complete[40..], message);
+        assert!(defrag.push(&frag1).unwrap().is_none());
+        let complete = defrag.push(&frag2).unwrap().expect("reassembled");
+        assert_eq!(complete, message);
+    }
+
+    #[test]
+    fn defrag_single_start_end_fragment_completes_immediately() {
+        let message = b"solo";
+        let frag = pack_fragment(3, 0, message, true, true);
+        let mut defrag = Defragmenter::new();
+        let complete = defrag.push(&frag).unwrap().expect("complete");
+        assert_eq!(complete, message);
+        // The object buffer must not leak.
+        assert!(defrag.push(&frag).unwrap().is_some());
+    }
+
+    #[test]
+    fn defrag_rejects_out_of_order_fragment() {
+        let message = b"abcdef";
+        let frag1 = pack_fragment(7, 0, &message[..3], true, false);
+        let frag2 = pack_fragment(7, 1, &message[3..], false, true);
+        let mut defrag = Defragmenter::new();
+        // End fragment first: its id does not match the expected start id.
+        let err = defrag.push(&frag2).unwrap_err();
+        assert!(err.to_string().contains("does not match expected"), "{err}");
+        let _ = frag1;
     }
 
     #[test]
     fn defrag_rejects_duplicate_fragment() {
-        let rpid = Uuid::new_v4();
-        let message = server_message(MT_PIPELINE_OUTPUT, rpid, Uuid::nil(), b"x");
+        let message = b"xyz";
+        let frag = pack_fragment(9, 0, message, true, false);
         let mut defrag = Defragmenter::new();
-        defrag.push_message(&message).unwrap();
-        let err = defrag.push_message(&message).unwrap_err();
-        assert!(err.to_string().contains("duplicate"), "{err}");
+        defrag.push(&frag).unwrap();
+        let err = defrag.push(&frag).unwrap_err();
+        assert!(err.to_string().contains("does not match expected"), "{err}");
     }
 
     #[test]
     fn defrag_rejects_truncated_message() {
-        let rpid = Uuid::new_v4();
         let payload = b"hello";
-        let mut frag0 = Vec::new();
-        frag0.extend_from_slice(&9u64.to_be_bytes());
-        frag0.extend_from_slice(&0u64.to_be_bytes());
-        frag0.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        frag0.push(FRAGMENT_FLAG_START);
-        frag0.extend_from_slice(payload);
-        let mut msg = psrp_message(MT_PIPELINE_OUTPUT, rpid, Uuid::nil(), &[]);
-        msg.extend_from_slice(&frag0);
-        let mut end = Vec::new();
-        end.extend_from_slice(&9u64.to_be_bytes());
-        end.extend_from_slice(&2u64.to_be_bytes());
-        end.extend_from_slice(&1u32.to_be_bytes());
-        end.push(FRAGMENT_FLAG_END);
-        end.push(b'!');
-        let mut msg2 = psrp_message(MT_PIPELINE_OUTPUT, rpid, Uuid::nil(), &[]);
-        msg2.extend_from_slice(&end);
+        let frag0 = pack_fragment(9, 0, payload, true, false);
+        // Fragment id 2 arrives while id 1 is missing.
+        let frag2 = pack_fragment(9, 2, b"!", false, true);
         let mut defrag = Defragmenter::new();
-        defrag.push_message(&msg).unwrap();
-        defrag.push_message(&msg2).unwrap();
-        let err = defrag.take_complete().unwrap_err();
-        assert!(err.to_string().contains("truncated"), "{err}");
+        defrag.push(&frag0).unwrap();
+        let err = defrag.push(&frag2).unwrap_err();
+        assert!(err.to_string().contains("does not match expected"), "{err}");
+    }
+
+    #[test]
+    fn fragment_message_splits_and_fragment_messages_packs() {
+        let msg = vec![7u8; FRAGMENT_DATA_MAX + 100];
+        let fragments = fragment_message(1, &msg);
+        assert_eq!(fragments.len(), 2);
+        assert_eq!(
+            u32::from_be_bytes(fragments[0][17..21].try_into().unwrap()) as usize,
+            FRAGMENT_DATA_MAX
+        );
+        // Reassemble through the defragmenter.
+        let mut defrag = Defragmenter::new();
+        let mut complete = None;
+        for fragment in &fragments {
+            complete = defrag.push(fragment).unwrap();
+        }
+        assert_eq!(complete.unwrap(), msg);
+
+        // Two small messages share one fragment stream (pool-open shape);
+        // on the wire their packed fragments travel concatenated (the
+        // creationXml payload).
+        let cap = b"capability-bytes".to_vec();
+        let init = b"init-bytes".to_vec();
+        let stream = fragment_messages(1, &[cap.clone(), init.clone()]);
+        let mut wire = Vec::new();
+        for packed in &stream {
+            wire.extend_from_slice(packed);
+        }
+        let fragments = split_fragments(&wire).unwrap();
+        let mut defrag = Defragmenter::new();
+        let first = defrag.push(&fragments[0]).unwrap().expect("first message");
+        assert_eq!(first, cap);
+        let second = defrag.push(&fragments[1]).unwrap().expect("second message");
+        assert_eq!(second, init);
     }
 
     #[test]
@@ -1238,7 +1360,7 @@ mod tests {
             base64(&error),
         );
         let mut defrag = Defragmenter::new();
-        let data = parse_receive(&xml, &mut defrag, rpid, Some(pid)).unwrap();
+        let data = parse_receive(&xml, &mut defrag, rpid, Some(pid), Some(pid)).unwrap();
         assert_eq!(data.stdout, vec!["hello".to_string(), "world".to_string()]);
         assert_eq!(data.stderr, vec!["boom".to_string()]);
         assert_eq!(data.exit_code, Some(7));
@@ -1267,7 +1389,7 @@ mod tests {
             )),
         );
         let mut defrag = Defragmenter::new();
-        let data = parse_receive(&xml, &mut defrag, rpid, Some(mine)).unwrap();
+        let data = parse_receive(&xml, &mut defrag, rpid, Some(mine), Some(mine)).unwrap();
         assert_eq!(data.stdout, vec!["mine".to_string()]);
     }
 
@@ -1290,7 +1412,7 @@ mod tests {
              </s:Body></s:Envelope>"
         );
         let mut defrag = Defragmenter::new();
-        let data = parse_receive(&xml, &mut defrag, rpid, None).unwrap();
+        let data = parse_receive(&xml, &mut defrag, rpid, None, None).unwrap();
         assert_eq!(data.stdout, vec!["a".to_string(), "b".to_string()]);
     }
 
@@ -1304,11 +1426,59 @@ mod tests {
              </s:Body></s:Envelope>"
         );
         assert_eq!(parse_create_response(&create).unwrap(), shell_id.to_string());
+        // Windows answers with a ShellId child element rather than attribute.
+        let create_child = format!(
+            "<s:Envelope xmlns:s=\"{NS_SOAP}\" xmlns:rsp=\"{NS_RSP}\"><s:Body>\
+               <rsp:Shell><rsp:ShellId>{shell_id}</rsp:ShellId></rsp:Shell>\
+             </s:Body></s:Envelope>"
+        );
+        assert_eq!(parse_create_response(&create_child).unwrap(), shell_id.to_string());
+        // pypsrp reads the rsp:CommandId child element of rsp:CommandResponse.
         let command = format!(
+            "<s:Envelope xmlns:s=\"{NS_SOAP}\" xmlns:rsp=\"{NS_RSP}\"><s:Body>\
+               <rsp:CommandResponse><rsp:CommandId>{pid}</rsp:CommandId></rsp:CommandResponse>\
+             </s:Body></s:Envelope>"
+        );
+        assert_eq!(parse_command_response(&command).unwrap(), pid);
+        // The attribute form is accepted as a fallback.
+        let command_attr = format!(
             "<s:Envelope xmlns:s=\"{NS_SOAP}\" xmlns:rsp=\"{NS_RSP}\"><s:Body>\
                <rsp:CommandResponse CommandId=\"{pid}\"/>\
              </s:Body></s:Envelope>"
         );
-        assert_eq!(parse_command_response(&command).unwrap(), pid);
+        assert_eq!(parse_command_response(&command_attr).unwrap(), pid);
+    }
+
+    #[test]
+    fn create_envelope_carries_creation_xml_and_pool_options() {
+        let envelope = create_shell_envelope(
+            "https://host:5986/wsman",
+            "11111111-2222-3333-4444-555555555555",
+            "Y3JlYXRpb24=",
+            Uuid::new_v4(),
+        );
+        assert!(envelope.contains(&format!("<wsman:ResourceURI s:mustUnderstand=\"true\">{RESOURCE_POWERSHELL}</wsman:ResourceURI>")), "{envelope}");
+        assert!(envelope.contains("Name=\"protocolversion\" MustComply=\"true\">2.3</wsman:Option>"), "{envelope}");
+        assert!(envelope.contains("<rsp:Shell ShellId=\"11111111-2222-3333-4444-555555555555\">"), "{envelope}");
+        assert!(envelope.contains("<rsp:InputStreams>stdin pr</rsp:InputStreams>"), "{envelope}");
+        assert!(envelope.contains("<rsp:OutputStreams>stdout</rsp:OutputStreams>"), "{envelope}");
+        assert!(envelope.contains("<creationXml xmlns=\"http://schemas.microsoft.com/powershell\">Y3JlYXRpb24=</creationXml>"), "{envelope}");
+    }
+
+    #[test]
+    fn command_line_envelope_carries_arguments_and_skip_cmd_shell() {
+        let pid = Uuid::new_v4();
+        let envelope = command_line_envelope(
+            "https://host:5986/wsman",
+            "shell-id",
+            pid,
+            "Zmlyc3Q=",
+            Uuid::new_v4(),
+        );
+        assert!(envelope.contains(&format!("<rsp:CommandLine CommandId=\"{pid}\">")), "{envelope}");
+        assert!(envelope.contains("<rsp:Command></rsp:Command>"), "{envelope}");
+        assert!(envelope.contains("<rsp:Arguments>Zmlyc3Q=</rsp:Arguments>"), "{envelope}");
+        assert!(envelope.contains("Name=\"WINRS_SKIP_CMD_SHELL\">FALSE</wsman:Option>"), "{envelope}");
+        assert!(envelope.contains(&format!("<wsman:ResourceURI s:mustUnderstand=\"true\">{RESOURCE_POWERSHELL}</wsman:ResourceURI>")), "{envelope}");
     }
 }

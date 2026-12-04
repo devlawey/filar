@@ -14999,9 +14999,11 @@ empty`, а не только помечается `<unnamed>`. Оба случа
 **Что сделано.** `WinrmExecutor` в `crates/transport/src/winrm.rs` — полный
 `CommandExecutor` для `WinrmTarget` из #707. Модуль за feature `winrm`
 (выключен по умолчанию; deps: reqwest, sspi, quick-xml, base64, picky, zeroize).
-Архитектура: один WSMan shell на executor (Create → пустой Command как носитель
-runspace pool → PSRP SESSION_CAPABILITY/INIT_RUNSPACEPOOL через Send/Receive →
-каждая команда = CREATE_PIPELINE + END_OF_PIPELINE_INPUT, вывод и состояние через
+Архитектура (финальная, после доработки по ревью — см. запись ниже):
+один WSMan shell на executor (Create с `creationXml`, несущим PSRP
+SESSION_CAPABILITY + INIT_RUNSPACEPOOL; pool открывается Receive-циклом до
+RUNSPACEPOOL_STATE Opened → каждая команда = CREATE_PIPELINE как WSMan Command
+первый фрагмент в Arguments, остаток через Send, вывод и состояние через
 Receive). Аутентификация: NTLM/Kerberos через sspi с sealing по [MS-WSMV]
 3.1.4.5 (package_list пинится — никакого Kerberos→NTLM fallback), Basic только
 повер HTTPS (двойная проверка). Пароль только через SecretProvider
@@ -15046,3 +15048,49 @@ MSRV, см. #708).
 
 **Дальше:** #709 (агент/планировщик узнаёт про winrm targets) по порядку вехи
 3.4.0: #709 → #710 → #711.
+
+## 2026-12-04 — #708: wire-уровень приведён к эталону pypsrp 0.9.1 (CodeRabbit, round 3)
+
+**Зачем.** Ревью PR #776 (round 3, 7 замечаний: 6 принято, 1 отклонено —
+agent-drop-future: паритет с SSH-executor и скоуп #709+) показало, что первый
+вариант wire-уровня расходился с реальным протоколом, который ведёт pypsrp.
+
+**Что изменено.** Все пять файлов WinRM-стека переписаны по эталону pypsrp
+0.9.1 (powershell.py, shell.py, wsman.py, encryption.py):
+- Pool open без носителя: SESSION_CAPABILITY + INIT_RUNSPACEPOOL через
+  `fragment_multiple` → concatenated packed fragments → b64 → Create
+  `creationXml` (xmlns .../powershell), ShellId = pool id, OptionSet
+  protocolversion=2.3 MustComply; receive-цикл до RunspaceState Opened;
+  никакого пустого Command-носителя и END_OF_PIPELINE_INPUT.
+- Pipeline: CREATE_PIPELINE как CommandLine (CommandId атрибут, пустой Command,
+  Arguments = b64 первого фрагмента, WINRS_SKIP_CMD_SHELL FALSE); ответ
+  CommandId — дочерний элемент (fallback атрибут); остатки фрагментов через Send
+  Stream Name="stdin".
+- Фрагменты: layout `>Q object_id, >Q fragment_id, B flags (0x01 start, 0x02
+  end), >I len, data` (flags до length); data = срез ВСЕГО packed-сообщения
+  (40-байтовый заголовок внутри fragment 0); max 32 KiB на фрагмент;
+  Defragmenter строгий in-order per object id.
+- Sealing [MS-WSMV] 3.1.4.5: octet-stream part = один бинарный блоб
+  `u32le(len(header)) + header + ciphertext` (без base64), ровно один CRLF
+  после строки Content-Type.
+- sspi: результат encrypt/decrypt читается из живых SecurityBufferRef views
+  (write_data сжимает view); AES-CTS и RC4 дают ciphertext == plaintext
+  length — точных буферов достаточно для NTLM и Kerberos.
+- Разведены идентификаторы: WSMan CommandId (серверный, селектор Receive/
+  Signal и фильтр Stream CommandId) ≠ PSRP pipeline id (клиентский, фильтр
+  встроенных pid в сообщениях).
+- post() возвращает bytes (String::from_utf8 строгий на SOAP-слое).
+- Мок-сервер: negotiation-ответ SESSION_CAPABILITY + RUNSPACEPOOL_STATE при
+  первом Receive после Create; Send-накопление payload; marker
+  переизвлекается из payload каждой команды (клиент генерирует новый
+  маркер на run); новый тест mock_large_command_sends_remaining_fragments_over_send.
+
+**Тесты.** `cargo +stable test -p filar-transport --features winrm`: 290
+passed, 0 failed (21 ignored, включая real_windows_winrm_roundtrip).
+`cargo +stable test --workspace --features winrm`: все сьюиты зелёные
+(transport 290, core 368, прочие — без изменений). MSRV-конфликт прежний:
+kube 4.2.0/encoding_rs требуют rustc ≥1.88, Cargo.lock неизменен, сборка на
+stable (как в CI).
+
+**Дальше:** дождаться следующего раунда CodeRabbit по PR #776, при approve —
+merge, удаление ветки, затем #709 по порядку вехи.

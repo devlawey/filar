@@ -1,8 +1,9 @@
 //! Mock-server tests for the WinRM executor (#708).
 //!
 //! A self-signed TLS WSMan server answers just enough of the protocol to
-//! exercise the real client end to end: shell Create, pool Command, PSRP
-//! SESSION_CAPABILITY / INIT_RUNSPACEPOOL over Send, Receive with PSRP
+//! exercise the real client end to end, following the pypsrp wire formats:
+//! Create carrying the PSRP `creationXml` (pool seed), CommandLine with the
+//! CREATE_PIPELINE first fragment in `rsp:Arguments`, Receive with PSRP
 //! output/error/state, Signal, Delete. The five required scenarios are:
 //! success (stdout/stderr/exit/cwd/streaming/close), authentication
 //! failure, timeout, cancel, and certificate rejection. A real Windows
@@ -34,6 +35,7 @@ enum Mode {
 struct Counters {
     create: AtomicUsize,
     command: AtomicUsize,
+    send: AtomicUsize,
     receive: AtomicUsize,
     signal: AtomicUsize,
     delete: AtomicUsize,
@@ -43,17 +45,21 @@ struct Counters {
 #[derive(Debug)]
 struct Shared {
     mode: Mode,
-    /// SESSION_CAPABILITY received from the client (starts pool open).
-    capability_sent: bool,
-    /// INIT_RUNSPACEPOOL received from the client (completes pool open).
-    init_sent: bool,
-    /// Runspace pool id chosen by the client; every server PSRP message
-    /// must echo it (the client strictly filters by it).
+    /// Create with `creationXml` arrived: the pool is seeded and the client
+    /// waits for RUNSPACEPOOL_STATE Opened.
+    opened: bool,
+    /// Runspace pool id chosen by the client (the Create ShellId); every
+    /// server PSRP message must echo it (the client strictly filters by it).
     rpid: Option<uuid::Uuid>,
-    /// Marker extracted from the CREATE_PIPELINE script.
-    marker: Option<String>,
-    /// Pipeline id from the most recent CREATE_PIPELINE.
+    /// Server-assigned WSMan command id of the current pipeline.
+    command_id: Option<uuid::Uuid>,
+    /// PSRP pipeline id of the most recent CREATE_PIPELINE.
     pipeline_pid: Option<uuid::Uuid>,
+    /// CREATE_PIPELINE payload bytes accumulated across the CommandLine
+    /// first fragment and any Send fragments (large commands span several).
+    /// The status marker is re-extracted from it on every Receive: the
+    /// client generates a fresh marker per command.
+    pipeline_payload: Vec<u8>,
     /// Whether a Signal arrived (Cancel mode advances to Stopped).
     signalled: bool,
 }
@@ -94,11 +100,11 @@ impl MockServer {
         let counters = Arc::new(Counters::default());
         let shared = Arc::new(Mutex::new(Shared {
             mode,
-            capability_sent: false,
-            init_sent: false,
+            opened: false,
             rpid: None,
-            marker: None,
+            command_id: None,
             pipeline_pid: None,
+            pipeline_payload: Vec::new(),
             signalled: false,
         }));
         {
@@ -165,47 +171,78 @@ fn attribute_after(xml: &str, element: &str, attribute: &str) -> Option<String> 
     Some(tail[..end].to_string())
 }
 
-/// Extract the first `<rsp:Stream ...>BASE64</rsp:Stream>` payload.
-fn stream_payload(xml: &str) -> Option<String> {
-    let start = xml.find("<rsp:Stream")?;
+/// Extract the text of the first `<tag ...>TEXT</tag>`.
+fn element_text(xml: &str, element: &str) -> Option<String> {
+    let open = format!("<{element}");
+    let start = xml.find(&open)?;
     let rest = &xml[start..];
     let close = rest.find('>')?;
-    let payload = &rest[close + 1..];
-    let end = payload.find("</rsp:Stream>")?;
-    Some(payload[..end].to_string())
+    let text = &rest[close + 1..];
+    let end = text.find(&format!("</{element}>"))?;
+    Some(text[..end].to_string())
 }
 
-/// Decode a PSRP Send payload into (message type, rpid, pid, payload bytes).
-fn parse_psrp_send(xml: &str) -> Option<(u32, uuid::Uuid, uuid::Uuid, Vec<u8>)> {
+/// Decode base64 the way the mock's helper functions receive it.
+fn b64_decode(encoded: &str) -> Option<Vec<u8>> {
     use base64::Engine;
-    let encoded = stream_payload(xml)?;
-    let bytes = base64::engine::general_purpose::STANDARD
+    base64::engine::general_purpose::STANDARD
         .decode(encoded.trim())
-        .ok()?;
-    if bytes.len() < 40 {
+        .ok()
+}
+
+/// Walk every packed PSRP fragment in a decoded byte blob, appending each
+/// fragment's data to `out`. Returns false on a malformed fragment.
+fn append_fragments(data: &[u8], out: &mut Vec<u8>) -> bool {
+    let mut rest = data;
+    while !rest.is_empty() {
+        if rest.len() < 21 {
+            return false;
+        }
+        let length = u32::from_be_bytes(rest[17..21].try_into().expect("4 bytes")) as usize;
+        let end = 21 + length;
+        if end > rest.len() {
+            return false;
+        }
+        out.extend_from_slice(&rest[21..end]);
+        rest = &rest[end..];
+    }
+    true
+}
+
+/// Parse the CommandLine Arguments payload: base64 of packed fragments whose
+/// data holds the CREATE_PIPELINE PSRP message (40-byte header + payload).
+/// Returns (message type, rpid, pid, first payload chunk).
+fn parse_command_line_payload(xml: &str) -> Option<(u32, uuid::Uuid, uuid::Uuid, Vec<u8>)> {
+    let arguments = element_text(xml, "rsp:Arguments")?;
+    let bytes = b64_decode(&arguments)?;
+    let mut message = Vec::new();
+    if !append_fragments(&bytes, &mut message) || message.len() < 40 {
         return None;
     }
-    let message_type = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    let rpid = uuid::Uuid::from_bytes_le(bytes[8..24].try_into().ok()?);
-    let pid = uuid::Uuid::from_bytes_le(bytes[24..40].try_into().ok()?);
-    Some((message_type, rpid, pid, bytes[40..].to_vec()))
+    let message_type = u32::from_le_bytes(message[4..8].try_into().ok()?);
+    let rpid = uuid::Uuid::from_bytes_le(message[8..24].try_into().ok()?);
+    let pid = uuid::Uuid::from_bytes_le(message[24..40].try_into().ok()?);
+    Some((message_type, rpid, pid, message[40..].to_vec()))
 }
 
-/// Build the base64 the mock puts into one `<rsp:Stream>`: a complete PSRP
-/// message (40-byte header, destination CLIENT + single fragment).
+/// Build the base64 the mock puts into one `<rsp:Stream>`: the complete PSRP
+/// message (40-byte header with destination CLIENT + payload) travels as the
+/// data of a single start+end fragment.
 fn psrp_message_for(rpid: uuid::Uuid, message_type: u32, pid: uuid::Uuid, xml: &str) -> String {
     use base64::Engine;
     let payload = xml.as_bytes();
+    let mut message = Vec::new();
+    message.extend_from_slice(&1u32.to_le_bytes()); // destination CLIENT
+    message.extend_from_slice(&message_type.to_le_bytes());
+    message.extend_from_slice(&rpid.to_bytes_le());
+    message.extend_from_slice(&pid.to_bytes_le());
+    message.extend_from_slice(payload);
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(&1u32.to_le_bytes()); // destination CLIENT
-    bytes.extend_from_slice(&message_type.to_le_bytes());
-    bytes.extend_from_slice(&rpid.to_bytes_le());
-    bytes.extend_from_slice(&pid.to_bytes_le());
     bytes.extend_from_slice(&1u64.to_be_bytes()); // object id
     bytes.extend_from_slice(&0u64.to_be_bytes()); // fragment id
-    bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     bytes.push(0x03); // start | end
-    bytes.extend_from_slice(payload);
+    bytes.extend_from_slice(&(message.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&message);
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
@@ -316,18 +353,25 @@ async fn handle_connection(
         }
         if request.contains(protocol::ACTION_CREATE) {
             counters.create.fetch_add(1, Ordering::SeqCst);
-            let shell_id = uuid::Uuid::new_v4();
+            handle_create(&request, &shared);
+            let shell_id = shared
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .rpid
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             write_response(&mut stream, 200, &soap(&format!("<rsp:Shell ShellId=\"{shell_id}\"/>"))).await;
         } else if request.contains("shell/Command") {
             counters.command.fetch_add(1, Ordering::SeqCst);
-            let command_id = uuid::Uuid::new_v4();
+            let command_id = handle_command(&request, &shared);
             write_response(
                 &mut stream,
                 200,
-                &soap(&format!("<rsp:CommandResponse CommandId=\"{command_id}\"/>")),
+                &soap(&format!("<rsp:CommandResponse><rsp:CommandId>{command_id}</rsp:CommandId></rsp:CommandResponse>")),
             )
             .await;
         } else if request.contains("shell/Send") {
+            counters.send.fetch_add(1, Ordering::SeqCst);
             handle_send(&request, &shared);
             write_response(&mut stream, 200, &soap("<rsp:SendResponse/>")).await;
         } else if request.contains("shell/Receive") {
@@ -350,48 +394,75 @@ async fn handle_connection(
     }
 }
 
+/// Create: the ShellId attribute IS the client-chosen runspace pool id, and
+/// the body must carry the PSRP creationXml seed.
+fn handle_create(request: &str, shared: &Arc<Mutex<Shared>>) {
+    let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(shell_id) = attribute_after(request, "rsp:Shell", "ShellId") {
+        guard.rpid = uuid::Uuid::parse_str(&shell_id).ok();
+    }
+    if request.contains("<creationXml ") {
+        guard.opened = true;
+    }
+}
+
+/// Command: the CREATE_PIPELINE message starts in Arguments; remember the
+/// pipeline and the first payload chunk. Returns the server command id.
+fn handle_command(request: &str, shared: &Arc<Mutex<Shared>>) -> uuid::Uuid {
+    let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+    let command_id = uuid::Uuid::new_v4();
+    guard.command_id = Some(command_id);
+    if let Some((message_type, _rpid, pid, payload)) = parse_command_line_payload(request) {
+        if message_type == protocol::MT_CREATE_PIPELINE {
+            guard.pipeline_pid = Some(pid);
+            guard.pipeline_payload = payload;
+        }
+    }
+    command_id
+}
+
+/// Send: remaining CREATE_PIPELINE fragments; append their data so Receive
+/// can extract the status marker even for multi-fragment commands.
 fn handle_send(request: &str, shared: &Arc<Mutex<Shared>>) {
-    let Some((message_type, rpid, pid, payload)) = parse_psrp_send(request) else {
+    let Some(stream) = element_text(request, "rsp:Stream") else {
+        return;
+    };
+    let Some(bytes) = b64_decode(&stream) else {
         return;
     };
     let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
-    match message_type {
-        protocol::MT_SESSION_CAPABILITY => {
-            guard.capability_sent = true;
-            guard.rpid = Some(rpid);
-        }
-        protocol::MT_INIT_RUNSPACEPOOL => {
-            guard.init_sent = true;
-        }
-        protocol::MT_CREATE_PIPELINE => {
-            guard.pipeline_pid = Some(pid);
-            // The invocation script embeds the unique status marker; extract
-            // it so Receive can emit the status record line.
-            let script = String::from_utf8_lossy(&payload);
-            if let Some(start) = script.find("__FILAR_") {
-                let tail = &script[start..];
-                // Skip the "__FILAR_" prefix itself when looking for the
-                // closing "__" after the uuid.
-                if let Some(end) = tail[8..].find("__") {
-                    guard.marker = Some(tail[..8 + end + 2].to_string());
-                }
-            }
-        }
-        _ => {}
+    let mut data = Vec::new();
+    if append_fragments(&bytes, &mut data) {
+        // Skip the 40-byte message header if this Send carries a whole new
+        // message (it does not during pipeline dispatch; fragments only).
+        guard.pipeline_payload.extend_from_slice(&data);
     }
-    let _ = rpid;
+}
+
+/// Extract the `__FILAR_<uuid>__` status marker from the accumulated
+/// pipeline payload (the invocation script embeds it).
+fn marker_from_payload(payload: &[u8]) -> Option<String> {
+    let script = String::from_utf8_lossy(payload);
+    let start = script.find("__FILAR_")?;
+    let tail = &script[start..];
+    // Skip the "__FILAR_" prefix itself when looking for the closing "__"
+    // after the uuid.
+    let end = tail[8..].find("__")?;
+    Some(tail[..8 + end + 2].to_string())
 }
 
 fn handle_receive(shared: &Arc<Mutex<Shared>>) -> String {
-    let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+    let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
     let rpid = guard.rpid.unwrap_or_else(uuid::Uuid::nil);
-    if !guard.capability_sent {
-        // The client always Sends SESSION_CAPABILITY before its first
-        // Receive; anything else is out of contract.
+    let command_id = guard.command_id.unwrap_or_else(uuid::Uuid::nil);
+    if !guard.opened {
+        // The Create carrying `creationXml` has not arrived yet.
         return "<rsp:ReceiveResponse/>".to_string();
     }
-    if !guard.init_sent {
-        // Pool open: capability echo + pool Opened.
+    if guard.pipeline_pid.is_none() {
+        // Pool negotiation: a real server queues SESSION_CAPABILITY and
+        // RUNSPACEPOOL_STATE Opened after the Create that seeded the pool
+        // (pypsrp RunspacePool.open polls Receive for exactly these).
         return format!(
             "<rsp:ReceiveResponse>\
                <rsp:Stream Name=\"stdout\">{}</rsp:Stream>\
@@ -401,31 +472,19 @@ fn handle_receive(shared: &Arc<Mutex<Shared>>) -> String {
                 rpid,
                 protocol::MT_SESSION_CAPABILITY,
                 uuid::Uuid::nil(),
-                "<Obj RefId=\"0\"><MS><S N=\"protocolversion\">2.3</S><S N=\"PSVersion\">5.1</S></MS></Obj>"
+                "<Obj RefId=\"0\"><MS><S N=\"protocolversion\">2.3</S>\
+                   <S N=\"PSVersion\">2.0</S><S N=\"SerializationVersion\">1.1.0.1</S>\
+                 </MS></Obj>"
             ),
             psrp_message_for(
                 rpid,
                 protocol::MT_RUNSPACEPOOL_STATE,
                 uuid::Uuid::nil(),
                 "<Obj RefId=\"0\"><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"
-            ),
+            )
         );
     }
-    if guard.pipeline_pid.is_none() {
-        // Pool init acknowledgement (INIT_RUNSPACEPOOL was Send, not
-        // created a pipeline yet).
-        return format!(
-            "<rsp:ReceiveResponse>\
-               <rsp:Stream Name=\"stdout\">{}</rsp:Stream>\
-             </rsp:ReceiveResponse>",
-            psrp_message_for(
-                rpid,
-                protocol::MT_RUNSPACEPOOL_INIT_DATA,
-                uuid::Uuid::nil(),
-                "<Obj RefId=\"0\"><MS><I32 N=\"MinRunspaces\">1</I32><I32 N=\"MaxRunspaces\">1</I32></MS></Obj>"
-            ),
-        );
-    }
+    let marker = marker_from_payload(&guard.pipeline_payload);
     match guard.mode {
         Mode::Timeout => "<rsp:ReceiveResponse/>".to_string(),
         Mode::Cancel => {
@@ -442,18 +501,18 @@ fn handle_receive(shared: &Arc<Mutex<Shared>>) -> String {
                     )
                 )
             } else {
-                "<rsp:ReceiveResponse>\
-                   <rsp:CommandState State=\"http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Running\"\
-                     CommandId=\"00000000-0000-0000-0000-000000000000\"/>\
-                 </rsp:ReceiveResponse>"
+                format!(
+                    "<rsp:ReceiveResponse>\
+                       <rsp:CommandState State=\"http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Running\"\
+                         CommandId=\"{command_id}\"/>\
+                     </rsp:ReceiveResponse>"
+                )
                     .to_string()
             }
         }
         Mode::Success | Mode::AuthFailure => {
             let pid = guard.pipeline_pid.unwrap_or_else(uuid::Uuid::nil);
-            let status_line = guard
-                .marker
-                .clone()
+            let status_line = marker
                 .map(|marker| {
                     use base64::Engine;
                     let record = base64::engine::general_purpose::STANDARD
@@ -463,10 +522,10 @@ fn handle_receive(shared: &Arc<Mutex<Shared>>) -> String {
                 .unwrap_or_default();
             format!(
                 "<rsp:ReceiveResponse>\
-                   <rsp:Stream Name=\"stdout\" CommandId=\"{pid}\">{}</rsp:Stream>\
-                   <rsp:Stream Name=\"stderr\" CommandId=\"{pid}\">{}</rsp:Stream>\
-                   <rsp:Stream Name=\"stdout\" CommandId=\"{pid}\">{}</rsp:Stream>\
-                   <rsp:CommandState State=\"http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done\" CommandId=\"{pid}\">\
+                   <rsp:Stream Name=\"stdout\" CommandId=\"{command_id}\">{}</rsp:Stream>\
+                   <rsp:Stream Name=\"stderr\" CommandId=\"{command_id}\">{}</rsp:Stream>\
+                   <rsp:Stream Name=\"stdout\" CommandId=\"{command_id}\">{}</rsp:Stream>\
+                   <rsp:CommandState State=\"http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done\" CommandId=\"{command_id}\">\
                      <rsp:ExitCode>3</rsp:ExitCode>\
                    </rsp:CommandState>\
                  </rsp:ReceiveResponse>",
@@ -542,6 +601,23 @@ async fn mock_success_captures_stdout_stderr_exit_cwd_and_close() {
     assert_eq!(server.counters.create.load(Ordering::SeqCst), 1, "one persistent session");
     assert_eq!(server.counters.delete.load(Ordering::SeqCst), 1);
     assert!(server.counters.signal.load(Ordering::SeqCst) == 0);
+}
+
+#[tokio::test]
+async fn mock_large_command_sends_remaining_fragments_over_send() {
+    let server = MockServer::start(Mode::Success).await;
+    let executor = server.executor(WinrmAuth::Basic, true, 30);
+
+    // A command larger than one fragment forces the remaining CREATE_PIPELINE
+    // fragments through WSMan Send while the status record stays parseable.
+    let big = format!("Write-Output '{}'", "x".repeat(48 * 1024));
+    let result = executor.run(&big).await.expect("large command succeeds");
+    assert_eq!(result.exit_code, Some(3));
+    assert!(
+        server.counters.send.load(Ordering::SeqCst) >= 1,
+        "remaining fragments must travel over Send"
+    );
+    assert!(!result.stdout.contains("__FILAR_"), "status record leaked: {}", result.stdout);
 }
 
 #[tokio::test]

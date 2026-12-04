@@ -3,10 +3,12 @@
 //!
 //! The public [`CommandExecutor`] trait is unchanged — the agent layer never
 //! learns about WinRM. One [`WinrmExecutor`] owns one persistent WinRM shell
-//! with one PSRP runspace pool (`MinRunspaces = MaxRunspaces = 1`). Exactly
-//! one pipeline runs at a time; [`cancel`](CommandExecutor::cancel) sends an
-//! independent WSMan Signal that never queues behind a running Receive, and
-//! never touches the execution or session mutexes.
+//! carrying one PSRP runspace pool (`MinRunspaces = MaxRunspaces = 1`) — the
+//! pool is seeded through the Create `creationXml`, no separate carrier
+//! command exists. Exactly one pipeline runs at a time;
+//! [`cancel`](CommandExecutor::cancel) sends an independent WSMan Signal that
+//! never queues behind a running Receive, and never touches the execution or
+//! session mutexes.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -61,7 +63,8 @@ struct Inner {
 struct ActiveCommand {
     client: Arc<WsmanClient>,
     shell_id: String,
-    pool_pid: Uuid,
+    /// Server-assigned WSMan command id of the running pipeline.
+    command_id: Uuid,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -213,7 +216,7 @@ impl WinrmExecutor {
             if !active.cancelled.swap(true, Ordering::SeqCst) {
                 let _ = active
                     .client
-                    .signal_for(&active.shell_id, active.pool_pid)
+                    .signal_for(&active.shell_id, active.command_id)
                     .await;
             }
         }
@@ -271,10 +274,32 @@ impl WinrmExecutor {
         let pid = Uuid::new_v4();
         let timeout = self.timeout();
 
+        // CREATE_PIPELINE goes to the wire as a CommandLine (first fragment
+        // in Arguments); no END_OF_PIPELINE_INPUT is sent because the
+        // pipeline is created with NoInput = true (pypsrp `invoke`).
+        let create = protocol::psrp_message(
+            protocol::MT_CREATE_PIPELINE,
+            session.rpid,
+            pid,
+            &protocol::create_pipeline_payload(&script, &session.protocol_version),
+        );
+        let command_id = match client.start_pipeline(&session, create).await {
+            Ok((command_id, _pipeline_pid)) => command_id,
+            Err(error) => {
+                let active = ActiveCommand {
+                    client: client.clone(),
+                    shell_id: session.shell_id.clone(),
+                    command_id: pid,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                };
+                return self.after_dispatch_error(error, &active).await;
+            }
+        };
+
         let active = ActiveCommand {
             client: client.clone(),
             shell_id: session.shell_id.clone(),
-            pool_pid: session.pool_pid,
+            command_id,
             cancelled: Arc::new(AtomicBool::new(false)),
         };
         {
@@ -285,25 +310,6 @@ impl WinrmExecutor {
             inner: &self.inner,
             cancelled: active.cancelled.clone(),
         };
-
-        let create = protocol::psrp_message(
-            protocol::MT_CREATE_PIPELINE,
-            session.rpid,
-            pid,
-            &protocol::create_pipeline_payload(&script, &session.protocol_version),
-        );
-        let end_of_input = protocol::psrp_message(
-            protocol::MT_END_OF_PIPELINE_INPUT,
-            session.rpid,
-            pid,
-            &[],
-        );
-        if let Err(error) = client.send_psrp(&session, create).await {
-            return self.after_dispatch_error(error, &active).await;
-        }
-        if let Err(error) = client.send_psrp(&session, end_of_input).await {
-            return self.after_dispatch_error(error, &active).await;
-        }
 
         let mut defragmenter = Defragmenter::new();
         let mut filter = StatusFilter::new(marker);
@@ -325,7 +331,7 @@ impl WinrmExecutor {
                     timeout.as_secs()
                 )));
             }
-            let mut data = match client.receive(&session, &mut defragmenter, pid).await {
+            let mut data = match client.receive(&session, &mut defragmenter, command_id, pid).await {
                 Ok(data) => data,
                 Err(error) => return self.after_dispatch_error(error, &active).await,
             };
@@ -429,7 +435,7 @@ impl WinrmExecutor {
             if !active.cancelled.swap(true, Ordering::SeqCst) {
                 let _ = active
                     .client
-                    .signal_for(&active.shell_id, active.pool_pid)
+                    .signal_for(&active.shell_id, active.command_id)
                     .await;
             }
             return Err(CoreError::Other(

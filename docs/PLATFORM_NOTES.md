@@ -740,20 +740,32 @@ and reconnect remain manual acceptance coverage for #708.
 Findings from implementing `WinrmExecutor` (`crates/transport/src/winrm/`,
 feature `winrm`); wire formats verified against the `pypsrp` source.
 
-- **PSRP over WSMan shape.** A runspace pool rides inside one WSMan shell: the
-  client opens the shell (`transfer/Create`), starts an *empty* `shell/Command`
-  (that command id is the pool id), then exchanges PSRP
-  SESSION_CAPABILITY/INIT_RUNSPACEPOOL as WSMan `shell/Send` payloads on the
-  pool command's stdin stream. Real commands are PSRP CREATE_PIPELINE messages
-  sharing the same streams and are told apart by the pipeline GUID, not by
-  separate WSMan commands.
+- **PSRP over WSMan shape (aligned with pypsrp 0.9.1).** A runspace pool rides
+  inside one WSMan shell: the client opens the shell (`transfer/Create`) whose
+  `creationXml` carries the packed fragments of PSRP SESSION_CAPABILITY +
+  INIT_RUNSPACEPOOL (pypsrp `Fragmenter.fragment_multiple`, concatenated, one
+  base64 stream); the shell id *is* the pool id. A Receive loop then polls until
+  RUNSPACEPOOL_STATE reports Opened. Each command is a separate WSMan
+  `shell/Command`: the CommandLine Arguments carry the base64 of the first
+  packed CREATE_PIPELINE fragment (`WINRS_SKIP_CMD_SHELL FALSE`), the
+  remaining fragments follow over `shell/Send` (Stream `stdin`), and the
+  server-assigned WSMan command id selects Receive/Signal. It is independent of
+  the PSRP pipeline GUID embedded in messages, which is client-chosen at
+  CREATE_PIPELINE and filters pipeline output/errors.
 - **Message layout.** PSRP message header: 40 bytes — destination u32 LE
   (1=client, 2=server), message type u32 LE, rpid 16 bytes, pid 16 bytes, both
   as .NET GUIDs (little-endian byte order, `uuid::Uuid::to_bytes_le`). Each
   message is one or more fragments: 21-byte big-endian header (object id u64,
-  fragment id u64, length u32, flags u8; 0x01 start, 0x02 end). One WSMan
-  `Stream` element may carry several concatenated base64 PSRP messages; a
-  fragmented message may span several `Stream` elements.
+  fragment id u64, flags u8 — 0x01 start, 0x02 end — then length u32); the
+  fragment data is a slice of the *complete* packed message, so fragment 0
+  always begins with the 40-byte message header. One WSMan `Stream` element
+  may carry several concatenated base64 PSRP messages; a fragmented message
+  may span several `Stream` elements; the reassembler is strict about
+  in-order fragment ids per object.
+- **Encrypted multipart.** Under [MS-WSMV] 3.1.4.5 the `application/octet-
+  stream` part is a single binary blob — `u32le(header length)` + security
+  trailer + ciphertext, no base64 — with exactly one CRLF after the part
+  headers.
 - **CLIXML strings.** Escapes are exactly `_xHHHH_` (four hex digits); UTF-16
   surrogate pairs appear as two consecutive escapes (`_xD83D__xDE00_`, 14
   chars). Output arrives as `<S>`/`<ToString>` text; errors as ERROR_RECORD

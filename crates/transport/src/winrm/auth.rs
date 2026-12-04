@@ -174,16 +174,16 @@ impl AuthSession {
     }
 
     /// Execute one authenticated HTTP POST and return the (decrypted)
-    /// response body. Holds the SSPI state lock for the whole exchange so
-    /// send/receive sequence numbers stay strictly ordered.
-    pub(crate) async fn post(&self, http: &reqwest::Client, url: &str, body: String) -> Result<String> {
+    /// response body bytes. Holds the SSPI state lock for the whole exchange
+    /// so send/receive sequence numbers stay strictly ordered.
+    pub(crate) async fn post(&self, http: &reqwest::Client, url: &str, body: String) -> Result<Vec<u8>> {
         match self.scheme {
             AuthScheme::Basic => self.post_basic(http, url, body).await,
             AuthScheme::Ntlm | AuthScheme::Kerberos => self.post_sspi(http, url, body).await,
         }
     }
 
-    async fn post_basic(&self, http: &reqwest::Client, url: &str, body: String) -> Result<String> {
+    async fn post_basic(&self, http: &reqwest::Client, url: &str, body: String) -> Result<Vec<u8>> {
         let state = self.state.lock().await;
         let credentials = state
             .basic
@@ -198,23 +198,23 @@ impl AuthSession {
             .await
             .map_err(|error| CoreError::ConnectionLost(format!("WinRM HTTP request failed: {}", error.without_url())))?;
         let status = response.status();
-        let text = response
-            .text()
+        let bytes = response
+            .bytes()
             .await
-            .map_err(|error| CoreError::Other(format!("WinRM response is not valid text: {error}")))?;
+            .map_err(|error| CoreError::Other(format!("WinRM response body error: {error}")))?;
         match status {
-            StatusCode::OK => Ok(text),
+            StatusCode::OK => Ok(bytes.to_vec()),
             StatusCode::UNAUTHORIZED => Err(CoreError::AccessDenied(
                 "WinRM target rejected the credentials (HTTP 401)".into(),
             )),
             other => Err(CoreError::Other(format!(
                 "WinRM HTTP {other}: {}",
-                snippet(&text)
+                snippet(&String::from_utf8_lossy(&bytes))
             ))),
         }
     }
 
-    async fn post_sspi(&self, http: &reqwest::Client, url: &str, body: String) -> Result<String> {
+    async fn post_sspi(&self, http: &reqwest::Client, url: &str, body: String) -> Result<Vec<u8>> {
         let mut state = self.state.lock().await;
         let sspi = state
             .sspi
@@ -307,10 +307,20 @@ impl AuthSession {
                 .map_err(|error| CoreError::Other(format!("WinRM response body error: {error}")))?;
 
             if content_type.starts_with("multipart/encrypted") {
-                let encrypted = parse_encrypted_body(&content_type, &bytes)?;
-                let plain = sspi.decrypt(encrypted.trailer, encrypted.data)?;
-                return String::from_utf8(plain)
-                    .map_err(|_| CoreError::Other("WinRM decrypted response is not valid UTF-8".into()));
+                let parts = parse_encrypted_body(&content_type, &bytes)?;
+                let mut plain = Vec::new();
+                for part in parts {
+                    let decrypted = sspi.decrypt(part.trailer, part.data)?;
+                    if decrypted.len() != part.expected_length {
+                        return Err(auth_error(format!(
+                            "WinRM decrypted length {} does not match the expected {}",
+                            decrypted.len(),
+                            part.expected_length
+                        )));
+                    }
+                    plain.extend_from_slice(&decrypted);
+                }
+                return Ok(plain);
             }
 
             if established_before {
@@ -322,8 +332,7 @@ impl AuthSession {
                         .into(),
                 ));
             }
-            return String::from_utf8(bytes.to_vec())
-                .map_err(|_| CoreError::Other("WinRM response is not valid UTF-8".into()));
+            return Ok(bytes.to_vec());
         }
 
         Err(CoreError::AccessDenied(format!(
@@ -427,7 +436,11 @@ fn extract_negotiate_token(headers: &reqwest::header::HeaderMap) -> Option<Vec<u
     None
 }
 
-struct EncryptedBody {
+/// One encrypted part of a `multipart/encrypted` body: the sealed trailer
+/// token, the ciphertext, and the `OriginalContent` length the decrypted
+/// plaintext must match ([MS-WSMV] 3.1.4.5, pypsrp `unwrap_message`).
+struct EncryptedPart {
+    expected_length: usize,
     trailer: Vec<u8>,
     data: Vec<u8>,
 }
@@ -437,36 +450,78 @@ struct SealedRequest {
     body: Vec<u8>,
 }
 
-/// Parse a `multipart/encrypted` response into (trailer token, sealed data).
-fn parse_encrypted_body(content_type: &str, body: &[u8]) -> Result<EncryptedBody> {
+/// Split `body` on every occurrence of `needle`.
+fn split_bytes<'a>(body: &'a [u8], needle: &[u8]) -> Vec<&'a [u8]> {
+    let mut chunks = Vec::new();
+    let mut rest = body;
+    while let Some(position) = rest
+        .windows(needle.len())
+        .position(|window| window == needle)
+    {
+        chunks.push(&rest[..position]);
+        rest = &rest[position + needle.len()..];
+    }
+    chunks.push(rest);
+    chunks
+}
+
+/// Parse a `multipart/encrypted` response body into its encrypted parts.
+/// Each part carries one binary blob: `u32le` encrypted-header length, the
+/// encrypted header, then the ciphertext — base64 is never involved.
+fn parse_encrypted_body(content_type: &str, body: &[u8]) -> Result<Vec<EncryptedPart>> {
     let boundary = content_type
         .split("boundary=")
         .nth(1)
         .map(|value| value.trim().trim_matches('"').to_string())
         .ok_or_else(|| auth_error("encrypted response is missing the multipart boundary"))?;
-    let marker = format!("--{boundary}");
-    let text = String::from_utf8_lossy(body);
-    let mut trailer = None;
-    let mut data = None;
-    for part in text.split(&marker) {
-        let part = part.trim_matches(|c| c == '\r' || c == '\n');
-        if part.is_empty() || part == "--" {
+    let marker = format!("--{boundary}").into_bytes();
+    let chunks = split_bytes(body, &marker);
+    let mut parts = Vec::new();
+    // Chunks alternate header/payload after the preamble; a trailing "--\r\n"
+    // closing chunk (when present) is never part of a pair.
+    let mut index = 1usize;
+    while index + 1 < chunks.len() {
+        let header_block = chunks[index];
+        let payload = chunks[index + 1];
+        index += 2;
+        let header_text = String::from_utf8_lossy(header_block);
+        if !header_text.contains(ENCRYPTED_PROTOCOL) {
             continue;
         }
-        let (head, payload) = part
-            .split_once("\r\n\r\n")
-            .ok_or_else(|| auth_error("malformed encrypted response part"))?;
-        let payload = payload.trim_end_matches(|c| c == '\r' || c == '\n').as_bytes().to_vec();
-        if head.contains("application/octet-stream") {
-            data = Some(payload);
-        } else if head.contains(ENCRYPTED_PROTOCOL) {
-            trailer = Some(payload);
+        let expected_length = header_text
+            .split("Length=")
+            .nth(1)
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .ok_or_else(|| auth_error("encrypted response part has no OriginalContent length"))?;
+        let mut payload = payload;
+        if payload.ends_with(b"--\r\n") {
+            payload = &payload[..payload.len() - 4];
         }
+        if let Some(rest) = payload.strip_prefix(b"\r\n") {
+            payload = rest;
+        }
+        const OCTET_STREAM: &[u8] = b"\tContent-Type: application/octet-stream\r\n";
+        let wrapped = payload
+            .strip_prefix(OCTET_STREAM)
+            .ok_or_else(|| auth_error("encrypted response part has no octet-stream payload"))?;
+        if wrapped.len() < 4 {
+            return Err(auth_error("encrypted response blob is shorter than the header length"));
+        }
+        let trailer_len = i32::from_le_bytes(wrapped[..4].try_into().expect("4 bytes"));
+        if trailer_len < 0 || wrapped.len() < 4 + trailer_len as usize {
+            return Err(auth_error("encrypted response blob header length is invalid"));
+        }
+        let trailer_len = trailer_len as usize;
+        parts.push(EncryptedPart {
+            expected_length,
+            trailer: wrapped[4..4 + trailer_len].to_vec(),
+            data: wrapped[4 + trailer_len..].to_vec(),
+        });
     }
-    Ok(EncryptedBody {
-        trailer: trailer.ok_or_else(|| auth_error("encrypted response has no token part"))?,
-        data: data.ok_or_else(|| auth_error("encrypted response has no data part"))?,
-    })
+    if parts.is_empty() {
+        return Err(auth_error("encrypted response carries no encrypted parts"));
+    }
+    Ok(parts)
 }
 
 impl SspiSession {
@@ -544,58 +599,76 @@ impl SspiSession {
         }
     }
 
-    /// Seal a request body ([MS-WSMV] 3.1.4.5 multipart/encrypted).
+    /// Seal a request body ([MS-WSMV] 3.1.4.5 multipart/encrypted, pypsrp
+    /// `wrap_message`): the octet-stream part is ONE binary blob —
+    /// `u32le` encrypted-header length, the encrypted header, then the
+    /// ciphertext — and `OriginalContent` Length counts padding.
     fn seal(&mut self, body: &[u8]) -> Result<SealedRequest> {
-        use base64::Engine;
         let boundary = format!("uuid_{}", uuid::Uuid::new_v4());
         let mut trailer = SecurityBuffer::new(vec![0u8; self.security_trailer], BufferType::Token);
         let mut data = SecurityBuffer::new(body.to_vec(), BufferType::Data);
-        {
-            let trailer_ref = sspi::SecurityBufferRef::token_buf(&mut trailer.buffer[..]);
-            let data_ref = sspi::SecurityBufferRef::data_buf(&mut data.buffer[..]);
-            self.negotiate
-                .encrypt_message(
-                    EncryptionFlags::empty(),
-                    &mut [trailer_ref, data_ref],
-                    self.send_seq,
-                )
-                .map_err(|error| auth_error(format!("SSPI EncryptMessage failed: {error}")))?;
-        }
+        let mut buffers = vec![
+            sspi::SecurityBufferRef::token_buf(&mut trailer.buffer[..]),
+            sspi::SecurityBufferRef::data_buf(&mut data.buffer[..]),
+        ];
+        self.negotiate
+            .encrypt_message(EncryptionFlags::empty(), &mut buffers, self.send_seq)
+            .map_err(|error| auth_error(format!("SSPI EncryptMessage failed: {error}")))?;
         self.send_seq += 1;
-        let trailer_b64 = base64::engine::general_purpose::STANDARD.encode(&trailer.buffer);
-        let data_b64 = base64::engine::general_purpose::STANDARD.encode(&data.buffer);
-        let text = format!(
+        // Read the sealed bytes back from the buffer views: the SSPI layer
+        // records the exact (possibly padded) lengths there.
+        let sealed_trailer = sspi::SecurityBufferRef::find_buffer(&buffers, BufferType::Token)
+            .map_err(|error| auth_error(format!("SSPI EncryptMessage gave no Token buffer: {error}")))?
+            .data()
+            .to_vec();
+        let sealed_data = sspi::SecurityBufferRef::find_buffer(&buffers, BufferType::Data)
+            .map_err(|error| auth_error(format!("SSPI EncryptMessage gave no Data buffer: {error}")))?
+            .data()
+            .to_vec();
+        // OriginalContent Length = len(message) + padding.
+        let content_length = sealed_data.len();
+        let mut wrapped = Vec::with_capacity(4 + sealed_trailer.len() + sealed_data.len());
+        wrapped.extend_from_slice(&(sealed_trailer.len() as u32).to_le_bytes());
+        wrapped.extend_from_slice(&sealed_trailer);
+        wrapped.extend_from_slice(&sealed_data);
+        // Exactly one CRLF terminates the octet-stream line; the binary
+        // blob follows immediately (pypsrp `_wrap_message`).
+        let mut text = format!(
             "--{boundary}\r\n\
-             Content-Type: {ENCRYPTED_PROTOCOL}\r\n\
-             OriginalContent: type={CONTENT_SOAP};Length={len}\r\n\
-             \r\n\
-             {trailer_b64}\r\n\
+             \tContent-Type: {ENCRYPTED_PROTOCOL}\r\n\
+             \tOriginalContent: type={CONTENT_SOAP};Length={content_length}\r\n\
              --{boundary}\r\n\
-             Content-Type: application/octet-stream\r\n\
-             \r\n\
-             {data_b64}\r\n\
-             --{boundary}--\r\n",
-            len = body.len(),
-        );
+             \tContent-Type: application/octet-stream\r\n"
+        )
+        .into_bytes();
+        text.extend_from_slice(&wrapped);
+        text.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
         Ok(SealedRequest {
             content_type: format!("multipart/encrypted;protocol=\"{ENCRYPTED_PROTOCOL}\";boundary=\"{boundary}\""),
-            body: text.into_bytes(),
+            body: text,
         })
     }
 
-    /// Decrypt a sealed response body.
+    /// Decrypt a sealed response part. The plaintext length is read back
+    /// from the still-alive buffer view: the SSPI layer may shrink it
+    /// (e.g. stripped padding), and the backing Vec would keep stale tail
+    /// bytes otherwise.
     fn decrypt(&mut self, trailer: Vec<u8>, data: Vec<u8>) -> Result<Vec<u8>> {
         let mut trailer = SecurityBuffer::new(trailer, BufferType::Token);
         let mut data = SecurityBuffer::new(data, BufferType::Data);
-        {
-            let trailer_ref = sspi::SecurityBufferRef::token_buf(&mut trailer.buffer[..]);
-            let data_ref = sspi::SecurityBufferRef::data_buf(&mut data.buffer[..]);
-            self.negotiate
-                .decrypt_message(&mut [trailer_ref, data_ref], self.recv_seq)
-                .map_err(|error| auth_error(format!("SSPI DecryptMessage failed: {error}")))?;
-        }
+        let mut buffers = vec![
+            sspi::SecurityBufferRef::token_buf(&mut trailer.buffer[..]),
+            sspi::SecurityBufferRef::data_buf(&mut data.buffer[..]),
+        ];
+        self.negotiate
+            .decrypt_message(&mut buffers, self.recv_seq)
+            .map_err(|error| auth_error(format!("SSPI DecryptMessage failed: {error}")))?;
         self.recv_seq += 1;
-        Ok(data.buffer)
+        let plain = sspi::SecurityBufferRef::find_buffer(&buffers, BufferType::Data)
+            .map_err(|error| auth_error(format!("SSPI DecryptMessage gave no Data buffer: {error}")))?
+            .data()
+            .to_vec();
+        Ok(plain)
     }
 }
 
@@ -734,14 +807,25 @@ mod tests {
     fn parses_encrypted_multipart() {
         let content_type =
             "multipart/encrypted;protocol=\"application/HTTP-SPNEGO-session-encrypted\";boundary=\"abc\"";
-        let body = b"--abc\r\n\
-            Content-Type: application/HTTP-SPNEGO-session-encrypted\r\n\
-            OriginalContent: type=application/soap+xml;charset=UTF-8;Length=5\r\n\r\n\
-            TRAILER==\r\n\
-            --abc\r\nContent-Type: application/octet-stream\r\n\r\n\
-            SEALED-DATA\r\n--abc--\r\n";
-        let parsed = parse_encrypted_body(content_type, body).unwrap();
-        assert_eq!(parsed.trailer, b"TRAILER==");
-        assert_eq!(parsed.data, b"SEALED-DATA");
+        // The octet-stream part is ONE binary blob: u32le trailer length,
+        // trailer, ciphertext — no base64.
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&7u32.to_le_bytes());
+        blob.extend_from_slice(b"TRAILER");
+        blob.extend_from_slice(b"SEALED-DATA");
+        let mut body = b"--abc\r\n\
+            \tContent-Type: application/HTTP-SPNEGO-session-encrypted\r\n\
+            \tOriginalContent: type=application/soap+xml;charset=UTF-8;Length=10\r\n\
+            --abc\r\n\tContent-Type: application/octet-stream\r\n"
+            .to_vec();
+        // The binary blob is immediately followed by the closing delimiter
+        // (pypsrp `wrap_message` appends it without a separator).
+        body.extend_from_slice(&blob);
+        body.extend_from_slice(b"--abc--\r\n");
+        let parsed = parse_encrypted_body(content_type, &body).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].expected_length, 10);
+        assert_eq!(parsed[0].trailer, b"TRAILER");
+        assert_eq!(parsed[0].data, b"SEALED-DATA");
     }
 }

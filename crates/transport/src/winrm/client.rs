@@ -2,20 +2,27 @@
 //!
 //! [`WsmanClient`] owns the HTTP plumbing (one reqwest client per target,
 //! TLS verification always on, `ca_file` only adds a private root) and the
-//! authenticated session. The WSMan operations map onto the WinRM shell
-//! lifecycle: Create (persistent shell), Command (the runspace-pool
-//! carrier), Send (PSRP client → server), Receive (PSRP server → client),
-//! Signal (terminate), Delete (close the shell).
+//! authenticated session. The WSMan operations map onto the PSRP session
+//! lifecycle as implemented by pypsrp:
 //!
-//! PSRP traffic flows inside the pool command's streams: exactly one WSMan
-//! command carries the runspace pool; individual PowerShell pipelines are
-//! PSRP-level and distinguished by their pipeline GUID on the shared
-//! streams. `parse_receive` filters strictly on the runspace pool id and
-//! the pipeline id so concurrent traffic can never leak across pipelines.
+//! - Create opens the persistent shell. The shell id IS the client-chosen
+//!   runspace pool id, and the body carries `creationXml` — the base64 of the
+//!   packed SESSION_CAPABILITY + INIT_RUNSPACEPOOL fragment that seeds the
+//!   pool. There is no separate pool-carrying command.
+//! - Command (CommandLine) starts one PowerShell pipeline: the first
+//!   fragment of the CREATE_PIPELINE message rides in `rsp:Arguments`, the
+//!   remaining fragments follow over Send.
+//! - Receive polls the pipeline's stdout stream; Signal terminates one
+//!   pipeline; Delete closes the shell.
+//!
+//! `parse_receive` filters strictly on the runspace pool id and the pipeline
+//! id so concurrent traffic can never leak across pipelines.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use filar_core::{CoreError, Result};
 use uuid::Uuid;
 
@@ -26,14 +33,12 @@ fn soap_error(message: impl Into<String>) -> CoreError {
     CoreError::Other(format!("WinRM request failed: {}", message.into()))
 }
 
-/// A verified WinRM session: one persistent shell, one runspace-pool
-/// command, one PSRP runspace pool id.
+/// A verified WinRM session: one persistent shell carrying one PSRP runspace
+/// pool. The shell id equals the runspace pool id we chose at open.
 #[derive(Debug, Clone)]
 pub(crate) struct Session {
     pub(crate) shell_id: String,
-    /// WSMan command id of the command carrying the runspace pool.
-    pub(crate) pool_pid: Uuid,
-    /// PSRP runspace pool id.
+    /// PSRP runspace pool id (client-chosen; also the shell id).
     pub(crate) rpid: Uuid,
     /// Negotiated PSRP protocol version ("2.2" or "2.3").
     pub(crate) protocol_version: String,
@@ -47,6 +52,8 @@ pub(crate) struct WsmanClient {
     url: String,
     timeout: Duration,
     session_id: Uuid,
+    /// PSRP fragment object id counter (pypsrp `Fragmenter.outgoing_counter`).
+    object_counter: AtomicU64,
 }
 
 impl std::fmt::Debug for WsmanClient {
@@ -104,39 +111,61 @@ impl WsmanClient {
             url,
             timeout,
             session_id: Uuid::new_v4(),
+            object_counter: AtomicU64::new(1),
         })
     }
 
-    /// WSMan Create + Command + PSRP pool open. Creates the persistent
-    /// shell, starts the (empty) command that carries the runspace pool,
-    /// exchanges SESSION_CAPABILITY and INIT_RUNSPACEPOOL, and waits for the
-    /// pool to report itself initialized.
+    fn next_object_id(&self) -> u64 {
+        self.object_counter.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// WSMan Create carrying the PSRP `creationXml`, then the receive loop
+    /// until the pool reports itself Opened (pypsrp `RunspacePool.open`).
+    /// The client chooses the pool id — it is the shell id on the wire.
     pub(crate) async fn open(self: &Arc<Self>) -> Result<Session> {
         let deadline = Instant::now() + self.timeout;
-        let create = protocol::create_shell_envelope(&self.url, self.session_id);
-        let response = self.post(create).await?;
-        let shell_id = protocol::parse_create_response(&response)?;
-
-        // The empty command is the runspace-pool carrier ([MS-PSRP] 3.1.4.1).
-        let pool_pid = self.command(&shell_id, "").await?;
         let rpid = Uuid::new_v4();
 
-        self.send_psrp_to(&shell_id, pool_pid, protocol::psrp_message(
+        // SESSION_CAPABILITY + INIT_RUNSPACEPOOL travel inside the Create
+        // body as one packed fragment stream.
+        let capability = protocol::psrp_message(
             protocol::MT_SESSION_CAPABILITY,
             rpid,
             Uuid::nil(),
             &protocol::session_capability_payload(),
-        ))
-        .await?;
+        );
+        let init = protocol::psrp_message(
+            protocol::MT_INIT_RUNSPACEPOOL,
+            rpid,
+            Uuid::nil(),
+            &protocol::init_runspace_pool_payload(),
+        );
+        let fragments = protocol::fragment_messages(self.next_object_id(), &[capability, init]);
+        let mut creation = Vec::new();
+        for packed in &fragments {
+            creation.extend_from_slice(packed);
+        }
+        let creation_b64 = base64::engine::general_purpose::STANDARD.encode(&creation);
 
-        // Wait for SESSION_CAPABILITY + RUNSPACEPOOL_STATE Opened.
+        let create = protocol::create_shell_envelope(
+            &self.url,
+            &rpid.to_string().to_uppercase(),
+            &creation_b64,
+            self.session_id,
+        );
+        let response = self.post(create).await?;
+        let shell_id = protocol::parse_create_response(&response)?;
+
+        // NEGOTIATION_SENT: receive until RUNSPACEPOOL_STATE Opened. The
+        // server answers with SESSION_CAPABILITY (protocol version) and
+        // RUNSPACEPOOL_STATE.
         let mut defragmenter = protocol::Defragmenter::new();
-        let mut protocol_version = "2.3".to_string();
+        let mut protocol_version = protocol::PS_PROTOCOL_VERSION.to_string();
         loop {
             if Instant::now() > deadline {
                 return Err(soap_error("WinRM runspace pool open timed out waiting for Opened"));
             }
-            let data = self.receive_raw(&shell_id, pool_pid, &mut defragmenter, rpid).await?;
+            let data = self.receive_pool(&shell_id, &mut defragmenter, rpid).await?;
             if let Some(theirs) = data.protocol_version.as_deref() {
                 if theirs.starts_with("2.2") {
                     protocol_version = "2.2".to_string();
@@ -156,91 +185,102 @@ impl WsmanClient {
             }
         }
 
-        self.send_psrp_to(&shell_id, pool_pid, protocol::psrp_message(
-            protocol::MT_INIT_RUNSPACEPOOL,
-            rpid,
-            Uuid::nil(),
-            &protocol::init_runspace_pool_payload(),
-        ))
-        .await?;
-
-        // Wait for RUNSPACEPOOL_INIT_DATA acknowledging the init.
-        loop {
-            if Instant::now() > deadline {
-                return Err(soap_error("WinRM runspace pool init timed out"));
-            }
-            let data = self.receive_raw(&shell_id, pool_pid, &mut defragmenter, rpid).await?;
-            if data.pool_initialized {
-                break;
-            }
-            if data.is_terminal() {
-                return Err(soap_error("WinRM runspace pool init terminated early"));
-            }
-        }
-
         Ok(Session {
             shell_id,
-            pool_pid,
             rpid,
             protocol_version,
             client: Arc::clone(self),
         })
     }
 
-    /// WSMan Command: start a command in the shell and return its id.
-    pub(crate) async fn command(&self, shell_id: &str, command: &str) -> Result<Uuid> {
-        let envelope = protocol::command_envelope(&self.url, shell_id, command, self.session_id);
+    /// Start one PowerShell pipeline: CREATE_PIPELINE goes to the wire as a
+    /// CommandLine whose Arguments carry the first fragment; the remaining
+    /// fragments follow over Send (pypsrp `PowerShell._invoke`). Returns the
+    /// (server-assigned WSMan command id, client-chosen PSRP pipeline id)
+    /// pair: the first selects the command on Receive/Signal envelopes, the
+    /// second is the id embedded in PSRP messages of this pipeline.
+    pub(crate) async fn start_pipeline(
+        &self,
+        session: &Session,
+        create_pipeline: Vec<u8>,
+    ) -> Result<(Uuid, Uuid)> {
+        let pid = Uuid::new_v4();
+        let fragments = protocol::fragment_message(self.next_object_id(), &create_pipeline);
+        let first = base64::engine::general_purpose::STANDARD.encode(
+            fragments.first().expect("fragment_message always emits at least one fragment"),
+        );
+        let envelope = protocol::command_line_envelope(
+            &self.url,
+            &session.shell_id,
+            pid,
+            &first,
+            self.session_id,
+        );
         let response = self.post(envelope).await?;
-        protocol::parse_command_response(&response)
+        let command_id = protocol::parse_command_response(&response).unwrap_or(pid);
+
+        for packed in fragments.iter().skip(1) {
+            let body = base64::engine::general_purpose::STANDARD.encode(packed);
+            let send = protocol::send_envelope(
+                &self.url,
+                &session.shell_id,
+                command_id,
+                &body,
+                self.session_id,
+            );
+            let response = self.post(send).await?;
+            if let Some(fault) = protocol::parse_fault(&response) {
+                return Err(soap_error(fault));
+            }
+        }
+        Ok((command_id, pid))
     }
 
-    /// WSMan Receive on the pool command, filtered to one pipeline when
-    /// `pid` is given (all pipeline traffic shares the pool command's
-    /// streams).
+    /// WSMan Receive on the pool, before any pipeline exists (pool open).
+    async fn receive_pool(
+        &self,
+        shell_id: &str,
+        defragmenter: &mut protocol::Defragmenter,
+        rpid: Uuid,
+    ) -> Result<protocol::ReceiveData> {
+        let envelope = protocol::receive_envelope(&self.url, shell_id, None, self.session_id);
+        let response = self.post(envelope).await?;
+        protocol::parse_receive(&response, defragmenter, rpid, None, None)
+    }
+
+    /// WSMan Receive for one pipeline: the envelope selects the command by
+    /// its server-assigned WSMan command id, while the embedded PSRP messages
+    /// are filtered by the client-chosen pipeline id (they are independent
+    /// identifiers on the wire).
     pub(crate) async fn receive(
         &self,
         session: &Session,
         defragmenter: &mut protocol::Defragmenter,
-        pid: Uuid,
-    ) -> Result<protocol::ReceiveData> {
-        self.receive_filtered(session, defragmenter, Some(pid)).await
-    }
-
-    /// WSMan Receive during pool open: no pipeline filter yet.
-    async fn receive_raw(
-        &self,
-        shell_id: &str,
-        pool_pid: Uuid,
-        defragmenter: &mut protocol::Defragmenter,
-        rpid: Uuid,
-    ) -> Result<protocol::ReceiveData> {
-        let envelope = protocol::receive_envelope(&self.url, shell_id, pool_pid, self.session_id);
-        let response = self.post(envelope).await?;
-        protocol::parse_receive(&response, defragmenter, rpid, None)
-    }
-
-    async fn receive_filtered(
-        &self,
-        session: &Session,
-        defragmenter: &mut protocol::Defragmenter,
-        pid: Option<Uuid>,
+        command_id: Uuid,
+        pipeline_pid: Uuid,
     ) -> Result<protocol::ReceiveData> {
         let envelope = protocol::receive_envelope(
             &self.url,
             &session.shell_id,
-            session.pool_pid,
+            Some(command_id),
             self.session_id,
         );
         let response = self.post(envelope).await?;
-        protocol::parse_receive(&response, defragmenter, session.rpid, pid)
+        protocol::parse_receive(
+            &response,
+            defragmenter,
+            session.rpid,
+            Some(command_id),
+            Some(pipeline_pid),
+        )
     }
 
-    /// WSMan Signal on the pool command: terminates the currently running
-    /// pipeline while the pool command itself survives. Fire-and-forget —
-    /// the response never enters the ordered SSPI receive sequence, so a
-    /// Signal can never corrupt an in-flight Receive (see `auth.rs`).
-    pub(crate) async fn signal_for(&self, shell_id: &str, pool_pid: Uuid) -> Result<()> {
-        let envelope = protocol::signal_envelope(&self.url, shell_id, pool_pid, self.session_id);
+    /// WSMan Signal on one pipeline: terminates it while the pool shell
+    /// survives. Fire-and-forget — the response never enters the ordered
+    /// SSPI receive sequence, so a Signal can never corrupt an in-flight
+    /// Receive (see `auth.rs`).
+    pub(crate) async fn signal_for(&self, shell_id: &str, command_id: Uuid) -> Result<()> {
+        let envelope = protocol::signal_envelope(&self.url, shell_id, command_id, self.session_id);
         self.post_without_response(envelope).await
     }
 
@@ -254,24 +294,10 @@ impl WsmanClient {
         Ok(())
     }
 
-    /// Send one PSRP message on the pool command's stdin stream.
-    pub(crate) async fn send_psrp(&self, session: &Session, message: Vec<u8>) -> Result<()> {
-        self.send_psrp_to(&session.shell_id, session.pool_pid, message).await
-    }
-
-    async fn send_psrp_to(&self, shell_id: &str, pool_pid: Uuid, message: Vec<u8>) -> Result<()> {
-        use base64::Engine;
-        let body = base64::engine::general_purpose::STANDARD.encode(&message);
-        let envelope = protocol::send_envelope(&self.url, shell_id, pool_pid, &body, self.session_id);
-        let response = self.post(envelope).await?;
-        if let Some(fault) = protocol::parse_fault(&response) {
-            return Err(soap_error(fault));
-        }
-        Ok(())
-    }
-
     async fn post(&self, body: String) -> Result<String> {
-        let response = self.auth.post(&self.http, &self.url, body).await?;
+        let bytes = self.auth.post(&self.http, &self.url, body).await?;
+        let response = String::from_utf8(bytes)
+            .map_err(|_| CoreError::Other("WinRM response is not valid UTF-8".into()))?;
         if let Some(fault) = protocol::parse_fault(&response) {
             return Err(soap_error(fault));
         }

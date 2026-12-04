@@ -80,10 +80,12 @@ leak. ConfigMap values still require the consumer's output-redaction policy.
 ## WinRM — `WinrmExecutor` (#708)
 
 With the `winrm` feature, `WinrmExecutor` is another `CommandExecutor` for
-`WinrmTarget`s from `filar-core` (#707): a persistent WSMan shell whose empty
-command carries a PowerShell runspace pool ([MS-PSRP]); each `run` creates a
-pipeline in that pool. The trait is unchanged — the agent never learns about
-WinRM specifics.
+`WinrmTarget`s from `filar-core` (#707): a persistent WSMan shell seeded with
+a PowerShell runspace pool through the Create `creationXml` ([MS-PSRP], wire
+formats aligned with pypsrp 0.9.1); each `run` starts a pipeline as a WSMan
+Command whose Arguments carry the first PSRP fragment, with the remaining
+fragments following over WSMan Send. The trait is unchanged — the agent never
+learns about WinRM specifics.
 
 ```rust,ignore
 use std::sync::Arc;
