@@ -82,7 +82,7 @@ pub const ALLOWED_CMDLETS: &[&str] = &[
 /// `Get-*` cmdlets that are refused although their verb is `Get` (see
 /// "Accepted risk" in the module docs). Extend this list, with a reason,
 /// for any `Get-*` cmdlet found to change state or to wait for input.
-const GET_DENIED: &[(&str, &str)] = &[(
+pub const GET_DENIED: &[(&str, &str)] = &[(
     "get-credential",
     "Get-Credential prompts for input interactively",
 )];
