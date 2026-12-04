@@ -1374,6 +1374,42 @@ fn mock_validation_reads_selectors_only_from_the_header() {
 }
 
 #[tokio::test]
+async fn read_only_powershell_gate_wraps_the_winrm_executor() {
+    // #709: the same wrapping order as SSH — secret layer on top, the
+    // read-only gate under it, the WinRM executor at the bottom.
+    use crate::{ReadOnlyExecutor, SecretSubstitutingExecutor, ShellSyntax};
+    let server = MockServer::start(Mode::Success).await;
+    let winrm: Arc<dyn CommandExecutor> = Arc::new(server.executor(WinrmAuth::Basic, true, 30));
+    let provider = filar_core::StaticSecretProvider::new();
+    provider.insert("$FILAR_SECRET_1", "s3cret-709");
+    let gated = SecretSubstitutingExecutor::new(
+        Arc::new(ReadOnlyExecutor::powershell(winrm)),
+        Arc::new(provider),
+    )
+    .with_syntax(ShellSyntax::PowerShell);
+
+    let result = gated.run("Get-Item . | Format-List").await.expect("read-only command runs");
+    assert_eq!(result.exit_code, Some(3));
+    assert_eq!(server.counters.command.load(Ordering::SeqCst), 1);
+
+    let error = gated.run("Remove-Item C:\\temp\\x").await.expect_err("write refused");
+    assert!(error.to_string().contains("read-only policy"), "{error}");
+    // The secret prelude is an assignment: on a read-only target the gate
+    // refuses it, and the refusal text never carries the value.
+    let error = gated
+        .run("Get-ChildItem $FILAR_SECRET_1")
+        .await
+        .expect_err("secret prelude refused");
+    assert!(!error.to_string().contains("s3cret-709"), "{error}");
+    assert_eq!(
+        server.counters.command.load(Ordering::SeqCst),
+        1,
+        "refused commands never reach the target"
+    );
+    server.assert_no_violations();
+}
+
+#[tokio::test]
 async fn invalid_server_certificate_is_rejected() {
     let server = MockServer::start(Mode::Success).await;
     // No ca_file: the self-signed certificate must fail verification.

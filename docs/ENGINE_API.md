@@ -902,6 +902,18 @@ existing traits rather than by widening them:
   construct that could smuggle another one in). `check_read_only(command)`
   is the same check as a function. The allowlist is not configurable — it is
   a security boundary, not a default.
+  The catalog follows the kind of target (#709): `ReadOnlyExecutor::new` uses
+  the POSIX catalog (SSH, local), `ReadOnlyExecutor::powershell` the
+  PowerShell one for a `WinrmExecutor` (`ReadOnlyCatalog`,
+  `check_read_only_powershell`). It admits `Get-*` (minus
+  `Get-Credential`), pipeline shaping cmdlets (`Select-Object`,
+  `Where-Object` simplified syntax, `Format-*`, `Measure-Object`, …), their
+  built-in aliases and a few native readers (`whoami`, `ipconfig [/all]`, …),
+  and refuses script blocks, parentheses, `$(…)`/`@…`, type literals, the
+  `&` operator, assignment, the backtick escape, comments, `--%`, file
+  redirection and typographic quotes. Commands that use secrets are refused
+  on read-only targets in both catalogs, because the secret prelude is an
+  assignment.
 - **`filar_agent::fleet_exec::FleetExecutor`** (#435) is a `CommandExecutor`
   over a whole fleet: one `run(command)` fans the command out, classifies
   every host and returns the summary headline plus a folded difference
