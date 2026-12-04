@@ -306,9 +306,13 @@ fn check_segment(segment: &[Token]) -> std::result::Result<(), String> {
         return Err("each command must start with an allowlisted command name".into());
     };
     if name.contains('>') {
-        return check_redirect(name);
+        // A leading redirection must not shift the command out of the
+        // name position: every segment is validated by its command name.
+        return Err("a command cannot start with a redirection".into());
     }
     let args = &segment[1..];
+    // Arguments proper, without redirections: native tools check these.
+    let mut plain: Vec<Token> = Vec::new();
     let mut previous_was_redirect = false;
     for (index, token) in args.iter().enumerate() {
         if let Token::Word(word) = token {
@@ -329,11 +333,16 @@ fn check_segment(segment: &[Token]) -> std::result::Result<(), String> {
                 continue;
             }
             check_word(word)?;
+            if word.contains('>') {
+                // A validated `2>$null` / `2>&1`.
+                continue;
+            }
         } else if previous_was_redirect {
             return Err("output redirection to a file is not allowed (only to $null)".into());
         }
+        plain.push(token.clone());
     }
-    check_command_name(name, args)
+    check_command_name(name, &plain)
 }
 
 fn check_command_name(name: &str, args: &[Token]) -> std::result::Result<(), String> {
@@ -655,6 +664,22 @@ mod tests {
         }
         allowed("Get-Process *>$null");
         allowed("Get-Process 3>&1 | Out-String");
+        // A leading redirection cannot hide the command from the gate.
+        for cmd in [
+            "2>$null Remove-Item C:\\x",
+            ">$null iex 'x'",
+            "Get-Date; 2>&1 Stop-Service WinRM",
+            "2> $null Remove-Item C:\\x",
+            "2>$null Get-Date",
+        ] {
+            assert!(refused(cmd).contains("cannot start with a redirection"), "{cmd}");
+        }
+        allowed("Get-Process 2>$null");
+        // Redirections are not arguments of a native tool.
+        allowed("ipconfig /all 2>&1");
+        allowed("ipconfig /all 2> $null");
+        allowed("hostname 2>$null");
+        assert!(refused("hostname x 2>$null").contains("only without arguments"));
     }
 
     #[test]
