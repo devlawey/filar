@@ -169,6 +169,9 @@ pub struct ArbiterContext {
     pub ssh_info: Option<String>,
     /// Kubernetes target, when this session uses the read-only cluster API.
     pub kubernetes: Option<KubernetesArbiterTarget>,
+    /// Windows target over WinRM (#710): the host description, `Some`
+    /// only for a WinRM session.
+    pub winrm: Option<String>,
 }
 
 /// Kubernetes target details included in arbiter and risk-scorer context.
@@ -379,6 +382,9 @@ pub fn target_description(ctx: &ArbiterContext) -> String {
             "Kubernetes cluster {} (namespace {namespace}, tags: {tags})",
             target.name
         );
+    }
+    if let Some(winrm) = &ctx.winrm {
+        return format!("remote Windows over WinRM/PowerShell ({winrm})");
     }
     if ctx.is_local {
         "local machine".to_string()
@@ -636,6 +642,7 @@ mod tests {
             is_local: false,
             ssh_info: None,
             kubernetes: Some(KubernetesArbiterTarget::new(&target, None)),
+            winrm: None,
         };
         assert_eq!(
             target_description(&context),
@@ -665,6 +672,7 @@ mod tests {
             is_local: false,
             ssh_info: None,
             kubernetes: Some(KubernetesArbiterTarget::pod(&target)),
+            winrm: None,
         };
         assert_eq!(
             target_description(&context),

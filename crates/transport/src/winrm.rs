@@ -362,13 +362,20 @@ impl WinrmExecutor {
     /// `Invoke-Expression`, snapshot `$?` / `$LASTEXITCODE` / the FileSystem
     /// cwd, and emit a unique-marker status record we can strip from stdout.
     ///
+    /// After the snapshot — so it cannot change the command's status — the
+    /// script removes the `FILAR_SECRET_*` variables and environment
+    /// variables the secret layer set for this command (#710): the runspace
+    /// persists between commands, and a secret must not outlive the command
+    /// that used it. A pipeline stopped by a Signal skips this tail; the next
+    /// command's wrapper removes the leftovers.
+    ///
     /// A bare `exit N` would tear down the pipeline before the record is
     /// written; the exit code path via `$LASTEXITCODE` does not rely on it.
     fn invocation_script(command: &str, restore: Option<&str>, marker: &str) -> String {
         let command = Self::powershell_literal(&format!("{}{}", restore.unwrap_or(""), command));
         let marker_literal = Self::powershell_literal(marker);
         format!(
-            "$global:LASTEXITCODE = 0; try {{ Invoke-Expression -Command {command}; $__filar_ok = $? }} catch {{ $__filar_ok = $false; Write-Error -ErrorRecord $_ }}; if ($__filar_ok) {{ $__filar_exit = [int]$LASTEXITCODE }} elseif ($null -ne $LASTEXITCODE -and [int]$LASTEXITCODE -ne 0) {{ $__filar_exit = [int]$LASTEXITCODE }} else {{ $__filar_exit = 1 }}; $__filar_cwd = (Get-Location -PSProvider FileSystem).ProviderPath; $__filar_status = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(\"$__filar_ok|$__filar_exit|$__filar_cwd\")); Write-Output ({marker_literal} + $__filar_status + '__END__')"
+            "$global:LASTEXITCODE = 0; try {{ Invoke-Expression -Command {command}; $__filar_ok = $? }} catch {{ $__filar_ok = $false; Write-Error -ErrorRecord $_ }}; if ($__filar_ok) {{ $__filar_exit = [int]$LASTEXITCODE }} elseif ($null -ne $LASTEXITCODE -and [int]$LASTEXITCODE -ne 0) {{ $__filar_exit = [int]$LASTEXITCODE }} else {{ $__filar_exit = 1 }}; $__filar_cwd = (Get-Location -PSProvider FileSystem).ProviderPath; Remove-Variable -Name 'FILAR_SECRET_*' -Scope Global -Force -ErrorAction SilentlyContinue; Remove-Item -Path 'Env:FILAR_SECRET_*' -ErrorAction SilentlyContinue; $__filar_status = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(\"$__filar_ok|$__filar_exit|$__filar_cwd\")); Write-Output ({marker_literal} + $__filar_status + '__END__')"
         )
     }
 
@@ -918,6 +925,20 @@ mod tests {
         assert!(script.contains("Invoke-Expression -Command 'Set-Location -LiteralPath ''C:\\x''; Get-Item .'"), "{script}");
         assert!(script.contains("__FILAR_test__"), "{script}");
         assert!(script.contains("__END__"), "{script}");
+    }
+
+    #[test]
+    fn invocation_script_removes_secret_variables_after_the_status_snapshot() {
+        let script = WinrmExecutor::invocation_script("Get-Item .", None, "__FILAR_m__");
+        let cleanup = script
+            .find("Remove-Variable -Name 'FILAR_SECRET_*' -Scope Global")
+            .expect("secret variables are removed");
+        let env_cleanup = script
+            .find("Remove-Item -Path 'Env:FILAR_SECRET_*'")
+            .expect("secret environment variables are removed");
+        let snapshot = script.find("$__filar_exit = ").expect("exit snapshot");
+        let record = script.find("Write-Output (").expect("status record");
+        assert!(snapshot < cleanup && cleanup < env_cleanup && env_cleanup < record, "{script}");
     }
 
     #[test]

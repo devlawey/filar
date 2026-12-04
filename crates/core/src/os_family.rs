@@ -14,6 +14,12 @@
 //! Alma, Rocky and Oracle land in the RHEL family without this module
 //! having to enumerate every downstream rebuild.
 //!
+//! # Windows comes from the transport, not from a file
+//!
+//! A WinRM target (#710) has no `/etc/os-release`; the transport itself
+//! says it is Windows, so [`OsFamily::Windows`] is known without running a
+//! command (see `filar_agent::OsFamilyProbe::for_windows_transport`).
+//!
 //! # Unknown is a value, not a failure
 //!
 //! A host whose `/etc/os-release` is missing, unreadable or names something
@@ -48,6 +54,9 @@ pub enum OsFamily {
     /// than a footnote: busybox `df` rejects `--output`, busybox `ps` takes
     /// different flags, and so on.
     Alpine,
+    /// Windows, reached over WinRM/PowerShell (#710). Known from the
+    /// transport, never parsed out of `/etc/os-release`.
+    Windows,
     /// Not determined. Either the host did not answer, or it named
     /// something this module does not place.
     #[default]
@@ -65,12 +74,13 @@ impl OsFamily {
             Self::Debian => Some("debian"),
             Self::Rhel => Some("rhel"),
             Self::Alpine => Some("alpine"),
+            Self::Windows => Some("windows"),
             Self::Unknown => None,
         }
     }
 
     /// Every key a catalog may name, excluding `default`.
-    pub const KEYS: [&'static str; 3] = ["debian", "rhel", "alpine"];
+    pub const KEYS: [&'static str; 4] = ["debian", "rhel", "alpine", "windows"];
 
     /// Parse the family out of `/etc/os-release` contents.
     ///
@@ -139,6 +149,7 @@ impl fmt::Display for OsFamily {
             Self::Debian => "debian",
             Self::Rhel => "rhel",
             Self::Alpine => "alpine",
+            Self::Windows => "windows",
             Self::Unknown => "unknown",
         })
     }
@@ -276,8 +287,9 @@ VERSION_ID="9.4"
         assert_eq!(OsFamily::Debian.key(), Some("debian"));
         assert_eq!(OsFamily::Rhel.key(), Some("rhel"));
         assert_eq!(OsFamily::Alpine.key(), Some("alpine"));
+        assert_eq!(OsFamily::Windows.key(), Some("windows"));
         assert_eq!(OsFamily::Unknown.key(), None);
-        for family in [OsFamily::Debian, OsFamily::Rhel, OsFamily::Alpine] {
+        for family in [OsFamily::Debian, OsFamily::Rhel, OsFamily::Alpine, OsFamily::Windows] {
             assert_eq!(family.key(), Some(family.to_string().as_str()));
             assert!(OsFamily::KEYS.contains(&family.key().unwrap()));
         }
@@ -289,6 +301,12 @@ VERSION_ID="9.4"
         // The gate itself is tested in filar-transport; here we only pin
         // that the command stays the simple `cat` the parser expects.
         assert_eq!(OS_RELEASE_COMMAND, "cat /etc/os-release");
+    }
+
+    #[test]
+    fn os_release_never_yields_windows() {
+        // Windows is known from the transport only (#710).
+        assert_eq!(OsFamily::from_os_release("ID=windows\n"), OsFamily::Unknown);
     }
 
     #[test]

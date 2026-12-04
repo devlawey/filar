@@ -15168,3 +15168,39 @@ merge, удаление ветки, затем #709 по порядку вехи
 паникует на остановленном рантайме (задача просто отбрасывается), так что
 замечание о двойной панике отклонено.
 
+## 2026-12-04 — #710: системный промпт PowerShell и ОС для WinRM (веха 3.4.0)
+
+**Сделано.**
+- `build_winrm_prompt(info)` и `AgentBuilder::winrm_mode(info)`. Режим
+  задаёт промпт, `is_local(false)`, синтаксис секретов PowerShell и
+  arbiter-контекст `ArbiterContext::winrm`.
+- Промпт сверен с `WinrmExecutor`:
+  - runspace постоянный (`UseLocalScope=false`, глобальная область),
+    переоткрывается после cancel, timeout или обрыва связи (переменные
+    теряются, cwd восстанавливается);
+  - голый `exit` запрещён из-за обёртки `Invoke-Expression`;
+  - синтаксис Windows PowerShell 5.1;
+  - POSIX-утилит и sudo нет, интерактивного ввода нет;
+  - оговорки про кодовую страницу native-программ и фильтрованный токен UAC.
+- Секреты на WinRM: обёртка executor'а после снимка статуса удаляет
+  `FILAR_SECRET_*` (переменные и `Env:`). Runspace живёт между командами,
+  а секрет не должен пережить свою команду. Если пайплайн остановлен
+  Signal'ом, остатки удалит обёртка следующей команды.
+- Фоновые задачи на WinRM не предлагаются и отклоняются до подтверждения
+  (`tools::BACKGROUND_JOB_TOOLS`): их раннер POSIX-only (nohup, лог в /tmp).
+- `OsFamily::Windows` (ключ `windows`). `OsFamilyProbe::for_windows_transport()`
+  берёт ОС из транспорта и не шлёт команду, поэтому вопрос confirm-гейта
+  для автопробы здесь не возникает.
+- eval: `eval/prompts/win-system.txt` (синхронизируется тестом
+  `winrm_prompt_matches_eval_snapshot`), `win-chat.json`, промпт `win` в
+  promptfooconfig, 4 smoke-кейса `win-01..04`.
+
+**Контракты.** `CommandExecutor` и `LlmClient` не менялись.
+`ArbiterContext` получил поле `winrm`, `OsFamily` — вариант `Windows`
+(ломает литералы и исчерпывающие `match`, описано в ENGINE_API).
+
+**Дальше.** #711: вкладка WinRM в TUI — `winrm_mode`, выбор
+`ReadOnlyExecutor::powershell` и проброс секретов. Вне скоупа:
+`read_file`/`list_dir` строят POSIX-команды (`cat`, `ls -la`); на
+PowerShell они работают через алиасы, кроме путей с `'`.
+
