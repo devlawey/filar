@@ -911,7 +911,12 @@ fn handle_psrp_message(
     let message_type = u32::from_le_bytes(message[4..8].try_into().expect("4 bytes"));
     let rpid = Uuid::from_bytes_le(message[8..24].try_into().expect("16 bytes"));
     let pid = Uuid::from_bytes_le(message[24..40].try_into().expect("16 bytes"));
-    if rpid != expected_rpid {
+    // [MS-PSRP] lets the server's SESSION_CAPABILITY carry a nil RPID; it
+    // only arrives during pool negotiation (no pipeline filter yet) and only
+    // sets the protocol version, so accept it there.
+    let negotiation_capability =
+        message_type == MT_SESSION_CAPABILITY && rpid.is_nil() && expected_pid.is_none();
+    if rpid != expected_rpid && !negotiation_capability {
         // Not our runspace pool: drop, do not attribute to this command.
         return Ok(());
     }
@@ -1830,5 +1835,27 @@ mod tests {
             envelope.contains("<wsman:OperationTimeout>PT1.500S</wsman:OperationTimeout>"),
             "{envelope}"
         );
+    }
+
+    #[test]
+    fn nil_rpid_session_capability_sets_protocol_version_during_negotiation() {
+        let rpid = Uuid::new_v4();
+        let capability = server_message(
+            MT_SESSION_CAPABILITY,
+            Uuid::nil(),
+            Uuid::nil(),
+            b"<Obj RefId=\"0\"><MS><S N=\"protocolversion\">2.2</S></MS></Obj>",
+        );
+        let xml = format!(
+            "<s:Envelope xmlns:s=\"{NS_SOAP}\" xmlns:rsp=\"{NS_RSP}\"><s:Body>\
+               <rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{}</rsp:Stream></rsp:ReceiveResponse>\
+             </s:Body></s:Envelope>",
+            base64(&capability)
+        );
+        let data = parse_receive(&xml, &mut Defragmenter::new(), rpid, None, None).unwrap();
+        assert_eq!(data.protocol_version.as_deref(), Some("2.2"));
+        // Outside negotiation (a pipeline filter is set) it stays foreign.
+        let data = parse_receive(&xml, &mut Defragmenter::new(), rpid, None, Some(Uuid::new_v4())).unwrap();
+        assert!(data.protocol_version.is_none());
     }
 }

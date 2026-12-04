@@ -119,8 +119,15 @@ exec.close().await?; // deletes the persistent shell
   otherwise a WSMan Signal is sent in the background. On sealed
   (NTLM/Kerberos) sessions the Signal waits for the in-flight Receive, whose
   server-side wait is capped at 20 s, so its response is decrypted in
-  sequence. Dropping a running future signals the command and retires the
-  session.
+  sequence. The next command on the session waits until that Signal is
+  confirmed; if it fails, the session is retired. Dropping a running
+  future retires the session: once the command id is known the command is
+  signalled first and the shell deleted after; during dispatch (no id yet)
+  only the shell is deleted, which stops whatever was started. A streaming
+  run is registered before its receiver is returned, delivery to a
+  consumer that stops draining is bounded by the command deadline, and the
+  executor is free again before the final `Exit` event is delivered.
+  `set_cwd` during a run takes precedence over the cwd that run reports.
 - **Output.** stdout/stderr and the exit code are captured from PSRP
   messages; a PowerShell invocation wrapper emits a unique-marker status
   record carrying success, exit code and the filesystem cwd, which is

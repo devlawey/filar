@@ -31,7 +31,7 @@ use base64::Engine;
 use filar_core::{CoreError, Result};
 use uuid::Uuid;
 
-use super::auth::{AuthSession, HttpReply};
+use super::auth::{AuthSession, HttpReply, RequestTimeout};
 use super::protocol;
 
 /// Longest server-side wait of one Receive. Short enough that a Signal
@@ -42,19 +42,41 @@ pub(crate) const MAX_RECEIVE_WAIT: Duration = Duration::from_secs(20);
 const RECEIVE_HTTP_GRACE: Duration = Duration::from_secs(15);
 /// Bound for best-effort cleanup requests (Signal, Delete).
 pub(crate) const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
-/// Smallest per-request budget: an almost exhausted budget still gets one
-/// real round trip instead of an instant client-side timeout.
-const MIN_REQUEST_BUDGET: Duration = Duration::from_millis(500);
+/// Smallest server-side Receive wait: an almost exhausted budget still
+/// gets one real poll instead of an instant timeout.
+const MIN_RECEIVE_WAIT: Duration = Duration::from_millis(500);
 
 fn soap_error(message: impl Into<String>) -> CoreError {
     CoreError::Other(format!("WinRM request failed: {}", message.into()))
 }
 
-/// Time left until `deadline`, never below [`MIN_REQUEST_BUDGET`].
-fn budget_until(deadline: Instant) -> Duration {
-    deadline
-        .saturating_duration_since(Instant::now())
-        .max(MIN_REQUEST_BUDGET)
+/// Deletes a freshly created shell if `open` is abandoned (error or a
+/// dropped future) before the session takes ownership of it.
+struct ShellCleanup {
+    client: Arc<WsmanClient>,
+    shell_id: Option<String>,
+}
+
+impl ShellCleanup {
+    /// Ownership moved elsewhere (session established, or cleanup done).
+    fn disarm(&mut self) {
+        self.shell_id = None;
+    }
+}
+
+impl Drop for ShellCleanup {
+    fn drop(&mut self) {
+        let Some(shell_id) = self.shell_id.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let client = self.client.clone();
+        runtime.spawn(async move {
+            let _ = client.delete_shell(&shell_id).await;
+        });
+    }
 }
 
 /// Failure of [`WsmanClient::start_pipeline`]. `command_id` is the
@@ -80,6 +102,9 @@ pub(crate) struct Session {
     /// was abandoned mid-flight, or cleanup after a failed dispatch is
     /// unconfirmed). A retired session is never reused.
     pub(crate) retired: Arc<std::sync::atomic::AtomicBool>,
+    /// Held by a background Signal while it stops a command; the next
+    /// command waits on it before reusing the session.
+    pub(crate) stopping: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Session {
@@ -205,8 +230,14 @@ impl WsmanClient {
             &creation_b64,
             self.session_id,
         );
-        let response = self.post(create, self.timeout).await?;
+        let response = self.post(create, RequestTimeout::Fixed(self.timeout)).await?;
         let shell_id = protocol::parse_create_response(&response)?;
+        // From here the shell exists remotely: whatever happens to this
+        // future, it is either handed to the Session or deleted.
+        let mut cleanup = ShellCleanup {
+            client: Arc::clone(self),
+            shell_id: Some(shell_id.clone()),
+        };
 
         // NEGOTIATION_SENT: receive until RUNSPACEPOOL_STATE Opened. The
         // server answers with SESSION_CAPABILITY (protocol version) and
@@ -248,16 +279,19 @@ impl WsmanClient {
                 // Best effort: a failed Delete must not replace the
                 // negotiation error the caller needs to see.
                 let _ = self.delete_shell(&shell_id).await;
+                cleanup.disarm();
                 return Err(error);
             }
         };
 
+        cleanup.disarm();
         Ok(Session {
             shell_id,
             rpid,
             protocol_version,
             client: Arc::clone(self),
             retired: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stopping: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -294,7 +328,7 @@ impl WsmanClient {
             self.session_id,
         );
         let response = self
-            .post(envelope, budget_until(deadline))
+            .post(envelope, RequestTimeout::Deadline(deadline))
             .await
             .map_err(|error| DispatchError { error, command_id: None })?;
         // No fallback: without the server-assigned command id, Send/Receive/
@@ -312,7 +346,7 @@ impl WsmanClient {
                 &body,
                 self.session_id,
             );
-            if let Err(error) = self.post(send, budget_until(deadline)).await {
+            if let Err(error) = self.post(send, RequestTimeout::Deadline(deadline)).await {
                 // Command already created this pipeline on the server;
                 // without the remaining fragments it would dangle — try to
                 // stop it. The caller retires the session either way, since
@@ -349,7 +383,12 @@ impl WsmanClient {
     async fn post_receive(&self, envelope: String, wait: Duration) -> Result<String> {
         let reply = self
             .auth
-            .post(&self.http, &self.url, envelope, wait + RECEIVE_HTTP_GRACE)
+            .post(
+                &self.http,
+                &self.url,
+                envelope,
+                RequestTimeout::Fixed(wait + RECEIVE_HTTP_GRACE),
+            )
             .await?;
         let response = reply_text(&reply)?;
         if let Some(code) = protocol::parse_fault_code(&response) {
@@ -398,7 +437,7 @@ impl WsmanClient {
     /// for an in-flight Receive, which [`MAX_RECEIVE_WAIT`] bounds.
     pub(crate) async fn signal_for(&self, shell_id: &str, command_id: Uuid) -> Result<()> {
         let envelope = protocol::signal_envelope(&self.url, shell_id, command_id, self.session_id);
-        self.post(envelope, CLEANUP_TIMEOUT).await.map(|_| ())
+        self.post(envelope, RequestTimeout::Fixed(CLEANUP_TIMEOUT)).await.map(|_| ())
     }
 
     /// WSMan Delete: close the persistent shell.
@@ -410,12 +449,12 @@ impl WsmanClient {
     /// pool negotiation failed, and of retired sessions).
     pub(crate) async fn delete_shell(&self, shell_id: &str) -> Result<()> {
         let envelope = protocol::delete_shell_envelope(&self.url, shell_id, self.session_id);
-        self.post(envelope, CLEANUP_TIMEOUT).await.map(|_| ())
+        self.post(envelope, RequestTimeout::Fixed(CLEANUP_TIMEOUT)).await.map(|_| ())
     }
 
     /// POST one envelope; a SOAP fault (HTTP 500 or a fault body) is an
     /// error carrying the fault reason.
-    async fn post(&self, body: String, timeout: Duration) -> Result<String> {
+    async fn post(&self, body: String, timeout: RequestTimeout) -> Result<String> {
         let reply = self.auth.post(&self.http, &self.url, body, timeout).await?;
         let response = reply_text(&reply)?;
         check_reply(&reply, &response)?;
@@ -425,7 +464,10 @@ impl WsmanClient {
 
 /// Server-side wait for the next Receive: the remaining budget, capped.
 fn receive_wait(deadline: Instant) -> Duration {
-    budget_until(deadline).min(MAX_RECEIVE_WAIT)
+    deadline
+        .saturating_duration_since(Instant::now())
+        .max(MIN_RECEIVE_WAIT)
+        .min(MAX_RECEIVE_WAIT)
 }
 
 fn reply_text(reply: &HttpReply) -> Result<String> {

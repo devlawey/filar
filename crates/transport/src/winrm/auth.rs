@@ -29,7 +29,7 @@
 use filar_core::{CoreError, Result};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use reqwest::StatusCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use sspi::network_client::NetworkProtocol;
 use sspi::negotiate::{Negotiate, NegotiateConfig};
 use sspi::{
@@ -79,6 +79,36 @@ impl HttpReply {
     /// True for HTTP 200.
     pub(crate) fn is_success(&self) -> bool {
         self.status == StatusCode::OK
+    }
+}
+
+/// How long one request may take. Resolved only once the request is about
+/// to be sent — after any wait for the SSPI context — so time spent queued
+/// behind another request is charged correctly.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RequestTimeout {
+    /// Bounded by a command's absolute deadline, queueing included: an
+    /// expired budget refuses to send at all.
+    Deadline(Instant),
+    /// A fixed allowance that starts when the request is sent.
+    Fixed(Duration),
+}
+
+impl RequestTimeout {
+    fn resolve(self) -> Result<Duration> {
+        match self {
+            RequestTimeout::Fixed(duration) => Ok(duration),
+            RequestTimeout::Deadline(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    Err(CoreError::Other(
+                        "WinRM command budget expired before the request was sent".into(),
+                    ))
+                } else {
+                    Ok(left)
+                }
+            }
+        }
     }
 }
 
@@ -194,7 +224,7 @@ impl AuthSession {
         http: &reqwest::Client,
         url: &str,
         body: String,
-        timeout: Duration,
+        timeout: RequestTimeout,
     ) -> Result<HttpReply> {
         match self.scheme {
             AuthScheme::Basic => self.post_basic(http, url, body, timeout).await,
@@ -207,8 +237,9 @@ impl AuthSession {
         http: &reqwest::Client,
         url: &str,
         body: String,
-        timeout: Duration,
+        timeout: RequestTimeout,
     ) -> Result<HttpReply> {
+        let timeout = timeout.resolve()?;
         // No lock: the header is immutable, so a Signal never waits behind
         // a pending Receive on Basic.
         let header = self
@@ -246,7 +277,7 @@ impl AuthSession {
         http: &reqwest::Client,
         url: &str,
         body: String,
-        timeout: Duration,
+        timeout: RequestTimeout,
     ) -> Result<HttpReply> {
         let mut sspi = self
             .sspi
@@ -254,6 +285,9 @@ impl AuthSession {
             .ok_or_else(|| auth_error("SSPI session is not initialised"))?
             .lock()
             .await;
+        // Resolved after the lock: an expired command must not be sealed
+        // and sent just because it queued behind a Signal.
+        let timeout = timeout.resolve()?;
 
         for _leg in 0..MAX_AUTH_LEGS {
             let established_before = sspi.established;
@@ -798,6 +832,18 @@ mod tests {
         assert!(check_response_protection(true, true, true).is_ok());
         // Unsealed first leg completed by the AP-REP (Kerberos).
         assert!(check_response_protection(false, true, false).is_ok());
+    }
+
+    #[test]
+    fn expired_deadline_refuses_to_send() {
+        let expired = RequestTimeout::Deadline(Instant::now() - Duration::from_millis(1));
+        assert!(expired.resolve().is_err());
+        let fixed = RequestTimeout::Fixed(Duration::from_secs(3));
+        assert_eq!(fixed.resolve().unwrap(), Duration::from_secs(3));
+        let left = RequestTimeout::Deadline(Instant::now() + Duration::from_secs(5))
+            .resolve()
+            .unwrap();
+        assert!(left <= Duration::from_secs(5) && left > Duration::from_secs(4));
     }
 
     #[test]

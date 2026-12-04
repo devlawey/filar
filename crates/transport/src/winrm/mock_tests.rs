@@ -53,6 +53,10 @@ struct Shared {
     pipeline_complete: bool,
     /// Fault injection, settable per test through [`MockServer::configure`].
     faults: Faults,
+    /// Rendezvous for `Faults::hold_command`: notified when a held Command
+    /// arrives; the handler then waits on `release` before answering.
+    command_entered: Arc<tokio::sync::Notify>,
+    command_release: Arc<tokio::sync::Notify>,
     /// Create with `creationXml` arrived: the pool is seeded and the client
     /// waits for RUNSPACEPOOL_STATE Opened.
     opened: bool,
@@ -97,6 +101,15 @@ struct Faults {
     quiet_receives: usize,
     /// Command Receive answered with HTTP 401.
     receive_unauthorized: bool,
+    /// Hold Command until the test releases it (deterministic dispatch
+    /// window instead of a timed delay).
+    hold_command: bool,
+    /// Hold the first pool Receive (pool negotiation) the same way.
+    hold_pool_receive: bool,
+    /// Advertise PSRP 2.2 in SESSION_CAPABILITY (sent with a nil RPID).
+    protocol_2_2: bool,
+    /// Extra stdout values in the first output message (stream flooding).
+    extra_outputs: usize,
 }
 
 struct MockServer {
@@ -178,6 +191,29 @@ impl MockServer {
     /// Change fault injection between commands.
     fn configure(&self, change: impl FnOnce(&mut Faults)) {
         change(&mut self.shared.lock().unwrap_or_else(|p| p.into_inner()).faults);
+    }
+
+    /// Switch the Receive behaviour between commands.
+    fn set_mode(&self, mode: Mode) {
+        self.shared.lock().unwrap_or_else(|p| p.into_inner()).mode = mode;
+    }
+
+    /// Wait until a held Command reached the mock.
+    async fn command_entered(&self) {
+        let entered = self.shared.lock().unwrap_or_else(|p| p.into_inner()).command_entered.clone();
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+            .await
+            .expect("Command reached the mock");
+    }
+
+    /// Let a held Command answer.
+    fn release_command(&self) {
+        self.shared.lock().unwrap_or_else(|p| p.into_inner()).command_release.notify_one();
+    }
+
+    fn last_pipeline_payload(&self) -> String {
+        String::from_utf8_lossy(&self.shared.lock().unwrap_or_else(|p| p.into_inner()).pipeline_payload)
+            .into_owned()
     }
 
     fn assert_no_violations(&self) {
@@ -314,7 +350,8 @@ async fn write_response(stream: &mut tokio_rustls::server::TlsStream<TcpStream>,
          Connection: keep-alive\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(response.as_bytes()).await.unwrap();
+    // The client may have gone away (aborted run): not a mock failure.
+    let _ = stream.write_all(response.as_bytes()).await;
 }
 
 async fn write_unauthorized(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) {
@@ -324,7 +361,7 @@ async fn write_unauthorized(stream: &mut tokio_rustls::server::TlsStream<TcpStre
         WWW-Authenticate: Negotiate TlRMTVNTUAABAAAAAl4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\r\n\
         Content-Length: 0\r\n\
         Connection: keep-alive\r\n\r\n";
-    stream.write_all(response.as_bytes()).await.unwrap();
+    let _ = stream.write_all(response.as_bytes()).await;
 }
 
 /// Read one HTTP request (headers + body) from the stream.
@@ -390,11 +427,18 @@ fn fault_body(reason: &str, code: Option<u32>) -> String {
     ))
 }
 
-/// The `OperationTimeout` of a Receive (`PT1.500S`).
-fn operation_timeout(request: &str) -> Option<std::time::Duration> {
-    let text = element_text(request, "wsman:OperationTimeout")?;
-    let seconds: f64 = text.strip_prefix("PT")?.strip_suffix('S')?.parse().ok()?;
-    Some(std::time::Duration::from_secs_f64(seconds))
+/// The `OperationTimeout` of a Receive (`PT1.500S`). A malformed or
+/// negative value is an error, never a panic.
+fn operation_timeout(request: &str) -> Result<std::time::Duration, String> {
+    let text = element_text(request, "wsman:OperationTimeout")
+        .ok_or_else(|| "Receive: missing OperationTimeout".to_string())?;
+    let seconds: f64 = text
+        .strip_prefix("PT")
+        .and_then(|rest| rest.strip_suffix('S'))
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| format!("Receive: malformed OperationTimeout {text}"))?;
+    std::time::Duration::try_from_secs_f64(seconds)
+        .map_err(|error| format!("Receive: invalid OperationTimeout {text}: {error}"))
 }
 
 async fn handle_connection(
@@ -473,6 +517,27 @@ async fn handle_connection(
                 if faults.command_delay_ms > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(faults.command_delay_ms)).await;
                 }
+                if faults.hold_command {
+                    let (entered, release) = {
+                        let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                        (guard.command_entered.clone(), guard.command_release.clone())
+                    };
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                if faults.command_delay_ms > 0 || faults.hold_command {
+                    // The shell may have been deleted (and another created)
+                    // while this Command waited: a real server would refuse
+                    // it rather than touch the new shell's pipeline.
+                    let check = {
+                        let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                        validate_operation(&request, &guard, operation)
+                    };
+                    if check.is_err() {
+                        write_response(&mut stream, 500, &fault_body("shell no longer exists", None)).await;
+                        continue;
+                    }
+                }
                 if faults.command_fault {
                     write_response(&mut stream, 500, &fault_body("command refused", None)).await;
                     continue;
@@ -496,6 +561,15 @@ async fn handle_connection(
             }
             "Receive" => {
                 let for_command = request.contains("CommandId=\"");
+                if !for_command && faults.hold_pool_receive {
+                    let (entered, release) = {
+                        let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.faults.hold_pool_receive = false;
+                        (guard.command_entered.clone(), guard.command_release.clone())
+                    };
+                    entered.notify_one();
+                    release.notified().await;
+                }
                 if for_command && faults.receive_unauthorized {
                     write_unauthorized(&mut stream).await;
                     continue;
@@ -512,7 +586,14 @@ async fn handle_connection(
                 if for_command && (quiet || mode == Mode::Timeout) {
                     // A real server holds a quiet Receive for its
                     // OperationTimeout, then answers with fault 2150858793.
-                    let wait = operation_timeout(&request).unwrap_or_default();
+                    let wait = match operation_timeout(&request) {
+                        Ok(wait) => wait,
+                        Err(violation) => {
+                            record_violation(&shared, violation);
+                            write_response(&mut stream, 500, &fault_body("invalid OperationTimeout", None)).await;
+                            continue;
+                        }
+                    };
                     let wait = if quiet { wait.min(std::time::Duration::from_millis(50)) } else { wait };
                     tokio::time::sleep(wait).await;
                     write_response(
@@ -714,13 +795,17 @@ fn handle_receive(shared: &Arc<Mutex<Shared>>, for_command: bool) -> String {
                <rsp:Stream Name=\"stdout\">{}</rsp:Stream>\
                <rsp:Stream Name=\"stdout\">{}</rsp:Stream>\
              </rsp:ReceiveResponse>",
+            // [MS-PSRP]: the server's SESSION_CAPABILITY may carry a nil RPID.
             psrp_message_for(
-                rpid,
+                uuid::Uuid::nil(),
                 protocol::MT_SESSION_CAPABILITY,
                 uuid::Uuid::nil(),
-                "<Obj RefId=\"0\"><MS><S N=\"protocolversion\">2.3</S>\
-                   <S N=\"PSVersion\">2.0</S><S N=\"SerializationVersion\">1.1.0.1</S>\
-                 </MS></Obj>"
+                &format!(
+                    "<Obj RefId=\"0\"><MS><S N=\"protocolversion\">{}</S>\
+                       <S N=\"PSVersion\">2.0</S><S N=\"SerializationVersion\">1.1.0.1</S>\
+                     </MS></Obj>",
+                    if guard.faults.protocol_2_2 { "2.2" } else { "2.3" }
+                )
             ),
             psrp_message_for(
                 rpid,
@@ -789,7 +874,7 @@ fn handle_receive(shared: &Arc<Mutex<Shared>>, for_command: bool) -> String {
                     rpid,
                     protocol::MT_PIPELINE_OUTPUT,
                     pid,
-                    "<S>hello</S><S>world</S>"
+                    &format!("<S>hello</S><S>world</S>{}", "<S>x</S>".repeat(guard.faults.extra_outputs))
                 ),
                 psrp_message_for(
                     rpid,
@@ -975,21 +1060,22 @@ async fn mock_cancel_during_dispatch_signals_and_does_not_leak() {
     // command as soon as its id is known, and must not cancel the next
     // command (review T12/T31/T32).
     let server = MockServer::start(Mode::Success).await;
-    server.configure(|faults| faults.command_delay_ms = 600);
     let executor = server.executor(WinrmAuth::Basic, true, 30);
     // Open the session first so the cancel lands in Command, not in Create.
     executor.run("Get-Item .").await.expect("warm-up");
+    server.configure(|faults| faults.hold_command = true);
     let running = {
         let executor = executor.clone();
         tokio::spawn(async move { executor.run("Start-Sleep 60").await })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    server.command_entered().await;
     executor.cancel().await.expect("cancel accepted");
+    server.release_command();
     let error = running.await.unwrap().expect_err("cancelled during dispatch");
     assert!(error.to_string().contains("cancelled during dispatch"), "{error}");
     wait_for_count(&server.counters.signal, 1).await;
 
-    server.configure(|faults| faults.command_delay_ms = 0);
+    server.configure(|faults| faults.hold_command = false);
     executor.run("Get-Item .").await.expect("next command is not cancelled");
     assert_eq!(server.counters.create.load(Ordering::SeqCst), 1, "session kept");
     server.assert_no_violations();
@@ -999,17 +1085,19 @@ async fn mock_cancel_during_dispatch_signals_and_does_not_leak() {
 async fn mock_cancel_during_failed_dispatch_does_not_cancel_next_command() {
     // Review T33: a cancel parked while Command fails must be cleared.
     let server = MockServer::start(Mode::Success).await;
+    let executor = server.executor(WinrmAuth::Basic, true, 30);
+    executor.run("Get-Item .").await.expect("warm-up");
     server.configure(|faults| {
-        faults.command_delay_ms = 600;
+        faults.hold_command = true;
         faults.command_fault = true;
     });
-    let executor = server.executor(WinrmAuth::Basic, true, 30);
     let running = {
         let executor = executor.clone();
         tokio::spawn(async move { executor.run("whoami").await })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    server.command_entered().await;
     executor.cancel().await.expect("cancel accepted");
+    server.release_command();
     let error = running.await.unwrap().expect_err("dispatch failed");
     assert!(error.to_string().contains("indeterminate"), "{error}");
 
@@ -1026,20 +1114,189 @@ async fn mock_dropped_run_clears_registration_and_retires_session() {
     let server = MockServer::start(Mode::Success).await;
     let executor = server.executor(WinrmAuth::Basic, true, 30);
     executor.run("Get-Item .").await.expect("warm-up");
-    server.configure(|faults| faults.command_delay_ms = 800);
+    server.configure(|faults| faults.hold_command = true);
     let running = {
         let executor = executor.clone();
         tokio::spawn(async move { executor.run("Start-Sleep 60").await })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    server.command_entered().await;
     running.abort();
     let _ = running.await;
     executor.cancel().await.expect("idle cancel is a no-op");
     wait_for_count(&server.counters.delete, 1).await;
 
-    server.configure(|faults| faults.command_delay_ms = 0);
+    server.configure(|faults| faults.hold_command = false);
+    // The held Command of the deleted shell resumes after the new shell
+    // exists; it must not disturb the new session (review T50).
+    server.release_command();
     executor.run("Get-Item .").await.expect("next command runs on a new session");
     assert_eq!(server.counters.create.load(Ordering::SeqCst), 2);
+    server.assert_no_violations();
+}
+
+#[tokio::test]
+async fn mock_cancel_right_after_run_streaming_stops_dispatch() {
+    // Review T42: on the current-thread test runtime the worker has not been
+    // polled yet when cancel() runs; the cancel must still prevent dispatch.
+    let server = MockServer::start(Mode::Success).await;
+    let executor = server.executor(WinrmAuth::Basic, true, 30);
+    let mut events = executor.run_streaming("Start-Sleep 60").await.expect("streaming");
+    executor.cancel().await.expect("cancel accepted");
+    let mut exit = Some(0);
+    while let Some(event) = events.recv().await {
+        if let StreamEvent::Exit(code) = event {
+            exit = code;
+        }
+    }
+    assert_eq!(exit, None, "cancelled run reports no exit code");
+    assert_eq!(server.counters.command.load(Ordering::SeqCst), 0, "no Command was sent");
+    server.assert_no_violations();
+}
+
+#[tokio::test]
+async fn mock_failed_signal_retires_session_after_cancel() {
+    // Review T43: if the stop cannot be confirmed, the next command must not
+    // queue behind the old pipeline in the single-runspace pool.
+    let server = MockServer::start(Mode::Cancel).await;
+    server.configure(|faults| faults.signal_fault = true);
+    let executor = server.executor(WinrmAuth::Basic, true, 30);
+    let running = {
+        let executor = executor.clone();
+        tokio::spawn(async move { executor.run("Start-Sleep 60").await })
+    };
+    wait_for_count(&server.counters.receive, 3).await;
+    executor.cancel().await.expect("cancel accepted");
+    running.await.unwrap().expect_err("cancelled");
+    // The Signal runs in the background: let it reach the mock (and fail)
+    // before the fault is switched off.
+    wait_for_count(&server.counters.signal, 1).await;
+
+    server.set_mode(Mode::Success);
+    server.configure(|faults| faults.signal_fault = false);
+    executor.run("Get-Item .").await.expect("fresh session");
+    assert_eq!(server.counters.create.load(Ordering::SeqCst), 2, "session retired");
+    server.assert_no_violations();
+}
+
+#[tokio::test]
+async fn mock_confirmed_signal_keeps_session_after_cancel() {
+    let server = MockServer::start(Mode::Cancel).await;
+    let executor = server.executor(WinrmAuth::Basic, true, 30);
+    let running = {
+        let executor = executor.clone();
+        tokio::spawn(async move { executor.run("Start-Sleep 60").await })
+    };
+    wait_for_count(&server.counters.receive, 3).await;
+    executor.cancel().await.expect("cancel accepted");
+    running.await.unwrap().expect_err("cancelled");
+
+    server.set_mode(Mode::Success);
+    executor.run("Get-Item .").await.expect("same session");
+    assert_eq!(server.counters.create.load(Ordering::SeqCst), 1);
+    assert_eq!(server.counters.signal.load(Ordering::SeqCst), 1);
+    server.assert_no_violations();
+}
+
+#[tokio::test]
+async fn mock_set_cwd_during_run_is_not_overwritten() {
+    // Review T44: a set_cwd issued while a command runs wins over the cwd
+    // that command reports when it finishes.
+    let server = MockServer::start(Mode::Success).await;
+    let executor = server.executor(WinrmAuth::Basic, true, 30);
+    executor.run("Get-Item .").await.expect("warm-up");
+    server.configure(|faults| faults.hold_command = true);
+    let running = {
+        let executor = executor.clone();
+        tokio::spawn(async move { executor.run("Get-Item .").await })
+    };
+    server.command_entered().await;
+    executor.set_cwd("D:\\newer").await.expect("set_cwd");
+    server.release_command();
+    let result = running.await.unwrap().expect("run completes");
+    assert_eq!(result.cwd.as_deref(), Some("C:\\dir"), "the run reports its own cwd");
+    assert_eq!(executor.current_cwd().await.as_deref(), Some("D:\\newer"));
+    server.assert_no_violations();
+}
+
+#[tokio::test]
+async fn mock_undrained_stream_still_times_out_and_frees_executor() {
+    // Review T45: a consumer that stops draining must not block the deadline
+    // or keep the execution permit.
+    let server = MockServer::start(Mode::Success).await;
+    server.configure(|faults| faults.extra_outputs = 200);
+    let executor = server.executor(WinrmAuth::Basic, true, 2);
+    let _events = executor.run_streaming("Get-ChildItem").await.expect("streaming");
+    // Never read `_events`: the 64-event buffer fills up.
+    let started = std::time::Instant::now();
+    loop {
+        match executor.run("Get-Item .").await {
+            Ok(_) => break,
+            Err(error) if error.to_string().contains("already running") => {
+                assert!(started.elapsed() < std::time::Duration::from_secs(8), "executor stayed busy");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(error) => panic!("unexpected error: {error}"),
+        }
+    }
+    wait_for_count(&server.counters.signal, 1).await;
+    server.assert_no_violations();
+}
+
+#[tokio::test]
+async fn mock_receiver_dropped_during_quiet_receive_stops_command() {
+    // Review T45: closure is noticed while a Receive is pending, not only at
+    // the next send.
+    let server = MockServer::start(Mode::Timeout).await;
+    let executor = server.executor(WinrmAuth::Basic, true, 60);
+    let events = executor.run_streaming("Start-Sleep 600").await.expect("streaming");
+    wait_for_count(&server.counters.receive, 2).await;
+    drop(events);
+    wait_for_count(&server.counters.signal, 1).await;
+    server.set_mode(Mode::Success);
+    let started = std::time::Instant::now();
+    loop {
+        match executor.run("Get-Item .").await {
+            Ok(_) => break,
+            Err(error) if error.to_string().contains("already running") => {
+                assert!(started.elapsed() < std::time::Duration::from_secs(8), "executor stayed busy");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(error) => panic!("unexpected error: {error}"),
+        }
+    }
+    assert_eq!(server.counters.create.load(Ordering::SeqCst), 2, "abandoned session retired");
+    server.assert_no_violations();
+}
+
+#[tokio::test]
+async fn mock_protocol_2_2_server_gets_a_2_2_pipeline() {
+    // Review T47: SESSION_CAPABILITY with a nil RPID must still set the
+    // negotiated version; a 2.2 server must not receive MergeInformation.
+    let server = MockServer::start(Mode::Success).await;
+    server.configure(|faults| faults.protocol_2_2 = true);
+    let executor = server.executor(WinrmAuth::Basic, true, 30);
+    executor.run("Get-Item .").await.expect("command succeeds");
+    assert!(!server.last_pipeline_payload().contains("MergeInformation"));
+    server.assert_no_violations();
+}
+
+#[tokio::test]
+async fn mock_open_dropped_during_negotiation_deletes_the_shell() {
+    // Review T47: a run dropped after Create but before the pool opened
+    // must not leak the shell.
+    let server = MockServer::start(Mode::Success).await;
+    server.configure(|faults| faults.hold_pool_receive = true);
+    let executor = server.executor(WinrmAuth::Basic, true, 30);
+    let running = {
+        let executor = executor.clone();
+        tokio::spawn(async move { executor.run("Get-Item .").await })
+    };
+    server.command_entered().await;
+    running.abort();
+    let _ = running.await;
+    wait_for_count(&server.counters.delete, 1).await;
+    server.release_command();
+    assert_eq!(server.counters.command.load(Ordering::SeqCst), 0);
     server.assert_no_violations();
 }
 
