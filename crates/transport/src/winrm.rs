@@ -928,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn invocation_script_removes_secret_variables_after_the_status_snapshot() {
+    fn invocation_script_removes_secret_variables_before_the_status_record() {
         let script = WinrmExecutor::invocation_script("Get-Item .", None, "__FILAR_m__");
         let cleanup = script
             .find("Remove-Variable -Name 'FILAR_SECRET_*' -Scope Global")
