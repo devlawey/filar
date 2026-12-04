@@ -62,6 +62,9 @@ struct Shared {
     pipeline_payload: Vec<u8>,
     /// Whether a Signal arrived (Cancel mode advances to Stopped).
     signalled: bool,
+    /// Wire violations observed by the mock (selector placement, shell or
+    /// command id mismatch). Every test asserts this stays empty.
+    violations: Vec<String>,
 }
 
 struct MockServer {
@@ -106,6 +109,7 @@ impl MockServer {
             pipeline_pid: None,
             pipeline_payload: Vec::new(),
             signalled: false,
+            violations: Vec::new(),
         }));
         {
             let counters = Arc::clone(&counters);
@@ -363,6 +367,13 @@ async fn handle_connection(
             write_response(&mut stream, 200, &soap(&format!("<rsp:Shell ShellId=\"{shell_id}\"/>"))).await;
         } else if request.contains("shell/Command") {
             counters.command.fetch_add(1, Ordering::SeqCst);
+            let check = { let shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+                validate_operation(&request, &shared, "Command") };
+            if let Err(violation) = check {
+                record_violation(&shared, violation);
+                write_response(&mut stream, 500, &soap("<s:Fault><s:Reason><s:Text>selector mismatch</s:Text></s:Reason></s:Fault>")).await;
+                continue;
+            }
             let command_id = handle_command(&request, &shared);
             write_response(
                 &mut stream,
@@ -372,14 +383,35 @@ async fn handle_connection(
             .await;
         } else if request.contains("shell/Send") {
             counters.send.fetch_add(1, Ordering::SeqCst);
+            let check = { let shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+                validate_operation(&request, &shared, "Send") };
+            if let Err(violation) = check {
+                record_violation(&shared, violation);
+                write_response(&mut stream, 500, &soap("<s:Fault><s:Reason><s:Text>selector mismatch</s:Text></s:Reason></s:Fault>")).await;
+                continue;
+            }
             handle_send(&request, &shared);
             write_response(&mut stream, 200, &soap("<rsp:SendResponse/>")).await;
         } else if request.contains("shell/Receive") {
             counters.receive.fetch_add(1, Ordering::SeqCst);
+            let check = { let shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+                validate_operation(&request, &shared, "Receive") };
+            if let Err(violation) = check {
+                record_violation(&shared, violation);
+                write_response(&mut stream, 500, &soap("<s:Fault><s:Reason><s:Text>selector mismatch</s:Text></s:Reason></s:Fault>")).await;
+                continue;
+            }
             let body = handle_receive(&shared);
             write_response(&mut stream, 200, &soap(&body)).await;
         } else if request.contains("shell/Signal") {
             counters.signal.fetch_add(1, Ordering::SeqCst);
+            let check = { let shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+                validate_operation(&request, &shared, "Signal") };
+            if let Err(violation) = check {
+                record_violation(&shared, violation);
+                write_response(&mut stream, 500, &soap("<s:Fault><s:Reason><s:Text>selector mismatch</s:Text></s:Reason></s:Fault>")).await;
+                continue;
+            }
             shared
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -387,11 +419,74 @@ async fn handle_connection(
             write_response(&mut stream, 200, &soap("<rsp:SignalResponse/>")).await;
         } else if request.contains(protocol::ACTION_DELETE) {
             counters.delete.fetch_add(1, Ordering::SeqCst);
+            let check = { let shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+                validate_operation(&request, &shared, "Delete") };
+            if let Err(violation) = check {
+                record_violation(&shared, violation);
+                write_response(&mut stream, 500, &soap("<s:Fault><s:Reason><s:Text>selector mismatch</s:Text></s:Reason></s:Fault>")).await;
+                continue;
+            }
             write_response(&mut stream, 200, &soap("<rsp:DeleteResponse/>")).await;
         } else {
             write_response(&mut stream, 500, &soap("<s:Fault><s:Reason><s:Text>unknown action</s:Text></s:Reason></s:Fault>")).await;
         }
     }
+}
+
+/// Validate an operation envelope the way a real WinRM service would:
+/// the SelectorSet must sit inside `s:Header` and address the shell this
+/// mock created (plus the current pipeline for Send/Signal/receive-with-
+/// id — the ids travel as `CommandId` attributes on the body elements).
+fn validate_operation(request: &str, shared: &Shared, operation: &str) -> Result<(), String> {
+    let header_end = request
+        .find("</s:Header>")
+        .ok_or_else(|| format!("{operation}: missing </s:Header>"))?;
+    let selector = request
+        .find("SelectorSet")
+        .ok_or_else(|| format!("{operation}: missing SelectorSet"))?;
+    if selector > header_end {
+        return Err(format!("{operation}: SelectorSet outside s:Header"));
+    }
+    if let Some(expected) = shared.rpid {
+        let value = selector_value(request, "ShellId")
+            .ok_or_else(|| format!("{operation}: missing ShellId selector"))?;
+        if uuid::Uuid::parse_str(&value).ok() != Some(expected) {
+            return Err(format!("{operation}: ShellId {value} != {expected}"));
+        }
+    }
+    // `Command`'s `CommandId` attribute is the client-chosen PSRP pipeline
+    // id, not the server command id, so only the other operations compare
+    // against the stored WSMan command id.
+    if let Some(after) = request.find("CommandId=\"") {
+        let value = &request[after + "CommandId=\"".len()..];
+        let value = value.split('"').next().unwrap_or_default();
+        if operation != "Command" {
+            match shared.command_id {
+                Some(expected) if uuid::Uuid::parse_str(value).ok() != Some(expected) => {
+                    return Err(format!("{operation}: CommandId {value} != {expected}"));
+                }
+                _ => {}
+            }
+        }
+    } else if matches!(operation, "Send" | "Signal" | "Command") {
+        return Err(format!("{operation}: missing CommandId attribute"));
+    }
+    Ok(())
+}
+
+fn selector_value(request: &str, name: &str) -> Option<String> {
+    let needle = format!("Name=\"{name}\">");
+    let start = request.find(&needle)? + needle.len();
+    let end = request[start..].find("</wsman:Selector>")? + start;
+    Some(request[start..end].trim().to_string())
+}
+
+fn record_violation(shared: &Arc<Mutex<Shared>>, violation: String) {
+    shared
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .violations
+        .push(violation);
 }
 
 /// Create: the ShellId attribute IS the client-chosen runspace pool id, and
@@ -601,6 +696,8 @@ async fn mock_success_captures_stdout_stderr_exit_cwd_and_close() {
     assert_eq!(server.counters.create.load(Ordering::SeqCst), 1, "one persistent session");
     assert_eq!(server.counters.delete.load(Ordering::SeqCst), 1);
     assert!(server.counters.signal.load(Ordering::SeqCst) == 0);
+    let violations = &server.shared.lock().unwrap_or_else(|p| p.into_inner()).violations;
+    assert!(violations.is_empty(), "wire violations: {violations:?}");
 }
 
 #[tokio::test]
@@ -618,6 +715,9 @@ async fn mock_large_command_sends_remaining_fragments_over_send() {
         "remaining fragments must travel over Send"
     );
     assert!(!result.stdout.contains("__FILAR_"), "status record leaked: {}", result.stdout);
+    assert_eq!(result.cwd.as_deref(), Some("C:\\dir"));
+    let violations = &server.shared.lock().unwrap_or_else(|p| p.into_inner()).violations;
+    assert!(violations.is_empty(), "wire violations: {violations:?}");
 }
 
 #[tokio::test]
@@ -647,6 +747,8 @@ async fn mock_timeout_sends_signal_without_execution_lock() {
     // The timeout must have fired the same Signal path as cancel.
     wait_for_count(&server.counters.signal, 1).await;
     assert_eq!(server.counters.signal.load(Ordering::SeqCst), 1);
+    let violations = &server.shared.lock().unwrap_or_else(|p| p.into_inner()).violations;
+    assert!(violations.is_empty(), "wire violations: {violations:?}");
 }
 
 #[tokio::test]
@@ -666,6 +768,8 @@ async fn mock_cancel_uses_independent_signal_and_returns_no_exit() {
     assert!(error.to_string().contains("cancelled"), "{error}");
     wait_for_count(&server.counters.signal, 1).await;
     assert_eq!(server.counters.signal.load(Ordering::SeqCst), 1);
+    let violations = &server.shared.lock().unwrap_or_else(|p| p.into_inner()).violations;
+    assert!(violations.is_empty(), "wire violations: {violations:?}");
 }
 
 #[tokio::test]

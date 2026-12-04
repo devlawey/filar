@@ -323,10 +323,11 @@ impl AuthSession {
                 return Ok(plain);
             }
 
-            if established_before {
-                // Once the context is established every server response
-                // must be sealed; an unencrypted one is a downgrade attempt
-                // or a broken middlebox. Refuse to silently continue.
+            if sealed_request || established_before {
+                // This request was sealed (the context completed on this leg
+                // or earlier), so the matching response must be sealed too;
+                // an unencrypted one is a downgrade attempt or a broken
+                // middlebox. Refuse to silently continue.
                 return Err(CoreError::Other(
                     "WinRM server returned an unencrypted response on an encrypted session"
                         .into(),
@@ -494,9 +495,10 @@ fn parse_encrypted_body(content_type: &str, body: &[u8]) -> Result<Vec<Encrypted
             .and_then(|value| value.trim().parse::<usize>().ok())
             .ok_or_else(|| auth_error("encrypted response part has no OriginalContent length"))?;
         let mut payload = payload;
-        if payload.ends_with(b"--\r\n") {
-            payload = &payload[..payload.len() - 4];
-        }
+        // No trailing-delimiter strip here: the closing `--boundary--\r\n`
+        // lands in its own split chunk and never reaches `payload`, so
+        // stripping a `--\r\n` suffix would eat genuine ciphertext bytes
+        // whenever they happen to end with 2D 2D 0D 0A.
         if let Some(rest) = payload.strip_prefix(b"\r\n") {
             payload = rest;
         }
@@ -604,7 +606,11 @@ impl SspiSession {
     /// `u32le` encrypted-header length, the encrypted header, then the
     /// ciphertext — and `OriginalContent` Length counts padding.
     fn seal(&mut self, body: &[u8]) -> Result<SealedRequest> {
-        let boundary = format!("uuid_{}", uuid::Uuid::new_v4());
+        // [MS-WSMV] 3.1.4.5 fixes the boundary for this profile; pypsrp
+        // sends exactly this value (encryption.py MIME_BOUNDARY). Parsing
+        // stays dynamic — the response boundary is read from its
+        // Content-Type header.
+        let boundary = "Encrypted Boundary";
         let mut trailer = SecurityBuffer::new(vec![0u8; self.security_trailer], BufferType::Token);
         let mut data = SecurityBuffer::new(body.to_vec(), BufferType::Data);
         let mut buffers = vec![

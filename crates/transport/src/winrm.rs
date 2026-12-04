@@ -52,6 +52,12 @@ struct Inner {
     /// Snapshot of the in-flight command for cancellation. Never taken
     /// while the execution permit is held: cancel works without it.
     active: StdMutex<Option<ActiveCommand>>,
+    /// True only between the start of `drive_pipeline` and the registration
+    /// of the active command: a cancel that finds no `active` in this
+    /// window parks here instead of being lost.
+    dispatching: AtomicBool,
+    /// Cancel that arrived while `dispatching` was true.
+    cancel_pending: AtomicBool,
     /// Last known working directory, tracked from the status record.
     cwd: StdMutex<Option<String>>,
 }
@@ -100,6 +106,8 @@ impl WinrmExecutor {
                 session: tokio::sync::Mutex::new(None),
                 execution: Arc::new(tokio::sync::Mutex::new(())),
                 active: StdMutex::new(None),
+                dispatching: AtomicBool::new(false),
+                cancel_pending: AtomicBool::new(false),
                 cwd: StdMutex::new(None),
             }),
         })
@@ -219,6 +227,11 @@ impl WinrmExecutor {
                     .signal_for(&active.shell_id, active.command_id)
                     .await;
             }
+        } else if self.inner.dispatching.load(Ordering::SeqCst) {
+            // The command is between session setup and active registration:
+            // park the cancel so `drive_pipeline` acts on it as soon as the
+            // command id is known.
+            self.inner.cancel_pending.store(true, Ordering::SeqCst);
         }
     }
 
@@ -273,6 +286,13 @@ impl WinrmExecutor {
         let script = Self::invocation_script(command, self.cwd_restore().as_deref(), &marker);
         let pid = Uuid::new_v4();
         let timeout = self.timeout();
+        // The command budget covers dispatch too: Command and the continuation
+        // Sends are HTTP round trips and must not get a fresh timeout each.
+        let started = Instant::now();
+        let deadline = started + timeout;
+        // Arm the dispatch window: a cancel that lands between here and the
+        // active-command registration below must not be lost.
+        self.inner.dispatching.store(true, Ordering::SeqCst);
 
         // CREATE_PIPELINE goes to the wire as a CommandLine (first fragment
         // in Arguments); no END_OF_PIPELINE_INPUT is sent because the
@@ -283,9 +303,14 @@ impl WinrmExecutor {
             pid,
             &protocol::create_pipeline_payload(&script, &session.protocol_version),
         );
+        if self.inner.cancel_pending.swap(false, Ordering::SeqCst) {
+            self.inner.dispatching.store(false, Ordering::SeqCst);
+            return Err(CoreError::Other("WinRM command was cancelled before dispatch".into()));
+        }
         let command_id = match client.start_pipeline(&session, create).await {
             Ok((command_id, _pipeline_pid)) => command_id,
             Err(error) => {
+                self.inner.dispatching.store(false, Ordering::SeqCst);
                 let active = ActiveCommand {
                     client: client.clone(),
                     shell_id: session.shell_id.clone(),
@@ -295,6 +320,7 @@ impl WinrmExecutor {
                 return self.after_dispatch_error(error, &active).await;
             }
         };
+        self.inner.dispatching.store(false, Ordering::SeqCst);
 
         let active = ActiveCommand {
             client: client.clone(),
@@ -302,6 +328,12 @@ impl WinrmExecutor {
             command_id,
             cancelled: Arc::new(AtomicBool::new(false)),
         };
+        if self.inner.cancel_pending.swap(false, Ordering::SeqCst) {
+            // The cancel raced the Command dispatch: the pipeline exists on
+            // the server now, so signal it before reporting the error.
+            let _ = client.signal_for(&session.shell_id, command_id).await;
+            return Err(CoreError::Other("WinRM command was cancelled during dispatch".into()));
+        }
         {
             let mut slot = self.inner.active.lock().unwrap_or_else(|p| p.into_inner());
             *slot = Some(active.clone());
@@ -317,8 +349,6 @@ impl WinrmExecutor {
         let mut stderr = String::new();
         let mut last_exit: Option<i32> = None;
         let mut failure: Option<String> = None;
-        let started = Instant::now();
-        let deadline = started + timeout;
 
         loop {
             if active.cancelled.load(Ordering::SeqCst) {
@@ -362,6 +392,13 @@ impl WinrmExecutor {
         if !remaining.is_empty() {
             Self::emit(&events, &remaining, false, &active).await?;
             stdout.push_str(&remaining);
+        }
+
+        // A terminal state can arrive in the same Receive batch that the
+        // cancel flag was set in; a cancelled run must never report `Ok`
+        // with partial output.
+        if active.cancelled.load(Ordering::SeqCst) {
+            return Err(CoreError::Other("WinRM command was cancelled".into()));
         }
 
         if let Some(failure) = failure {

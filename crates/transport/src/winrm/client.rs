@@ -86,7 +86,10 @@ impl WsmanClient {
         let mut builder = reqwest::Client::builder()
             .timeout(timeout)
             .connect_timeout(timeout)
-            .pool_max_idle_per_host(4);
+            .pool_max_idle_per_host(4)
+            // Never follow redirects: a 307 to an http:// URL would resend
+            // the POST body and the Authorization header in cleartext.
+            .redirect(reqwest::redirect::Policy::none());
         if tls {
             if let Some(ca_file) = ca_file {
                 let pem = tokio::fs::read(ca_file).await.map_err(|error| {
@@ -140,7 +143,12 @@ impl WsmanClient {
             Uuid::nil(),
             &protocol::init_runspace_pool_payload(),
         );
-        let fragments = protocol::fragment_messages(self.next_object_id(), &[capability, init]);
+        // Each seed message gets its own object id (pypsrp allocates a
+        // fresh outgoing_counter value per block; fragment ids restart at 0
+        // per message under its object).
+        let capability_id = self.next_object_id();
+        let init_id = self.next_object_id();
+        let fragments = protocol::fragment_messages(&[(capability_id, capability), (init_id, init)]);
         let mut creation = Vec::new();
         for packed in &fragments {
             creation.extend_from_slice(packed);
@@ -158,32 +166,43 @@ impl WsmanClient {
 
         // NEGOTIATION_SENT: receive until RUNSPACEPOOL_STATE Opened. The
         // server answers with SESSION_CAPABILITY (protocol version) and
-        // RUNSPACEPOOL_STATE.
-        let mut defragmenter = protocol::Defragmenter::new();
-        let mut protocol_version = protocol::PS_PROTOCOL_VERSION.to_string();
-        loop {
-            if Instant::now() > deadline {
-                return Err(soap_error("WinRM runspace pool open timed out waiting for Opened"));
-            }
-            let data = self.receive_pool(&shell_id, &mut defragmenter, rpid).await?;
-            if let Some(theirs) = data.protocol_version.as_deref() {
-                if theirs.starts_with("2.2") {
-                    protocol_version = "2.2".to_string();
+        // RUNSPACEPOOL_STATE. A failure here must not leak the freshly
+        // created shell: best-effort Delete, original error preserved.
+        let negotiation = async {
+            let mut defragmenter = protocol::Defragmenter::new();
+            let mut protocol_version = protocol::PS_PROTOCOL_VERSION.to_string();
+            loop {
+                if Instant::now() > deadline {
+                    return Err(soap_error("WinRM runspace pool open timed out waiting for Opened"));
+                }
+                let data = self.receive_pool(&shell_id, &mut defragmenter, rpid).await?;
+                if let Some(theirs) = data.protocol_version.as_deref() {
+                    if theirs.starts_with("2.2") {
+                        protocol_version = "2.2".to_string();
+                    }
+                }
+                match data.runspace_state {
+                    Some(protocol::RUNSPACE_OPENED) => break,
+                    Some(state) => {
+                        return Err(soap_error(format!(
+                            "WinRM runspace pool refused to open (state {state})"
+                        )));
+                    }
+                    None if data.is_terminal() => {
+                        return Err(soap_error("WinRM runspace pool open terminated early"));
+                    }
+                    None => {}
                 }
             }
-            match data.runspace_state {
-                Some(protocol::RUNSPACE_OPENED) => break,
-                Some(state) => {
-                    return Err(soap_error(format!(
-                        "WinRM runspace pool refused to open (state {state})"
-                    )));
-                }
-                None if data.is_terminal() => {
-                    return Err(soap_error("WinRM runspace pool open terminated early"));
-                }
-                None => {}
+            Ok(protocol_version)
+        };
+        let protocol_version = match negotiation.await {
+            Ok(version) => version,
+            Err(error) => {
+                let _ = self.delete_shell(&shell_id).await;
+                return Err(error);
             }
-        }
+        };
 
         Ok(Session {
             shell_id,
@@ -217,7 +236,10 @@ impl WsmanClient {
             self.session_id,
         );
         let response = self.post(envelope).await?;
-        let command_id = protocol::parse_command_response(&response).unwrap_or(pid);
+        // No fallback: without the server-assigned command id, Send/Receive/
+        // Signal would target a client-made-up id while the real pipeline
+        // runs unaddressed — fail the dispatch instead.
+        let command_id = protocol::parse_command_response(&response)?;
 
         for packed in fragments.iter().skip(1) {
             let body = base64::engine::general_purpose::STANDARD.encode(packed);
@@ -228,8 +250,18 @@ impl WsmanClient {
                 &body,
                 self.session_id,
             );
-            let response = self.post(send).await?;
+            let response = match self.post(send).await {
+                Ok(response) => response,
+                Err(error) => {
+                    // Command already created this pipeline on the server;
+                    // without the remaining fragments it would dangle —
+                    // stop it before reporting the error.
+                    let _ = self.signal_for(&session.shell_id, command_id).await;
+                    return Err(error);
+                }
+            };
             if let Some(fault) = protocol::parse_fault(&response) {
+                let _ = self.signal_for(&session.shell_id, command_id).await;
                 return Err(soap_error(fault));
             }
         }
@@ -244,8 +276,31 @@ impl WsmanClient {
         rpid: Uuid,
     ) -> Result<protocol::ReceiveData> {
         let envelope = protocol::receive_envelope(&self.url, shell_id, None, self.session_id);
-        let response = self.post(envelope).await?;
+        let response = self.post_receive(envelope).await?;
         protocol::parse_receive(&response, defragmenter, rpid, None, None)
+    }
+
+    /// POST one Receive envelope. A server-side operation timeout
+    /// (`2150858793` after the 60-second `OperationTimeout`) is not an
+    /// error: a quiet command simply produced nothing, so the caller gets an
+    /// empty `ReceiveData` and polls again while its own budget lasts.
+    async fn post_receive(&self, envelope: String) -> Result<String> {
+        let bytes = self
+            .auth
+            .post(&self.http, &self.url, envelope)
+            .await
+            .map_err(|error| soap_error(error.to_string()))?;
+        let response = String::from_utf8(bytes)
+            .map_err(|_| CoreError::Other("WinRM response is not valid UTF-8".into()))?;
+        if let Some(code) = protocol::parse_fault_code(&response) {
+            if code == protocol::WINRM_RECEIVE_TIMEOUT_FAULT {
+                return Ok(String::new());
+            }
+            let reason = protocol::parse_fault(&response)
+                .unwrap_or_else(|| format!("WSMan fault {code}"));
+            return Err(soap_error(reason));
+        }
+        Ok(response)
     }
 
     /// WSMan Receive for one pipeline: the envelope selects the command by
@@ -265,7 +320,7 @@ impl WsmanClient {
             Some(command_id),
             self.session_id,
         );
-        let response = self.post(envelope).await?;
+        let response = self.post_receive(envelope).await?;
         protocol::parse_receive(
             &response,
             defragmenter,
@@ -286,7 +341,13 @@ impl WsmanClient {
 
     /// WSMan Delete: close the persistent shell.
     pub(crate) async fn delete(&self, session: &Session) -> Result<()> {
-        let envelope = protocol::delete_shell_envelope(&self.url, &session.shell_id, self.session_id);
+        self.delete_shell(&session.shell_id).await
+    }
+
+    /// Delete one shell by id (also used for bounded cleanup of shells whose
+    /// pool negotiation failed).
+    async fn delete_shell(&self, shell_id: &str) -> Result<()> {
+        let envelope = protocol::delete_shell_envelope(&self.url, shell_id, self.session_id);
         let response = self.post(envelope).await?;
         if let Some(fault) = protocol::parse_fault(&response) {
             return Err(soap_error(fault));

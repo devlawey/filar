@@ -30,6 +30,10 @@ const MAX_XML_NODES: usize = 100_000;
 const MAX_XML_DEPTH: usize = 128;
 const MAX_FRAGMENTS: usize = 32_768;
 const MAX_PSRP_MESSAGE: usize = 16 * 1024 * 1024;
+/// Pending (started, not yet ended) objects per Defragmenter, and their
+/// total buffered bytes across Receive calls.
+const MAX_PSRP_OBJECTS: usize = 256;
+const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
 
 // PSRP message types ([MS-PSRP] 2.2.1) used by this executor.
 pub(crate) const MT_SESSION_CAPABILITY: u32 = 0x0001_0002;
@@ -44,6 +48,11 @@ pub(crate) const MT_PIPELINE_STATE: u32 = 0x0004_1006;
 
 /// PSRP destination: server (client → server messages).
 pub(crate) const DEST_SERVER: u32 = 2;
+
+/// WSMan fault `2150858793` (0x80338129): the Receive operation timed out
+/// server-side. Not fatal — the command may still be running; the client
+/// polls again while its own command budget lasts.
+pub(crate) const WINRM_RECEIVE_TIMEOUT_FAULT: u32 = 2_150_858_793;
 
 // RunspacePool / pipeline states ([MS-PSRP] 2.2.2.9 / 2.2.2.21).
 pub(crate) const RUNSPACE_OPENED: i32 = 2;
@@ -145,11 +154,15 @@ pub(crate) fn fragment_message(object_id: u64, message: &[u8]) -> Vec<Vec<u8>> {
 /// `Fragmenter.fragment_multiple`): messages share fragment capacity, so the
 /// tail of one fragment can carry the beginning of the next message. The
 /// SESSION_CAPABILITY + INIT_RUNSPACEPOOL pair sent at pool open travels
-/// exactly this way inside the Create `creationXml`.
-pub(crate) fn fragment_messages(object_id: u64, messages: &[Vec<u8>]) -> Vec<Vec<u8>> {
+/// exactly this way inside the Create `creationXml`. Each message gets its
+/// own object id from `messages[i].0` — pypsrp allocates a fresh
+/// `outgoing_counter` value per block (`Fragmenter.fragment` increments it
+/// on every call), and [MS-PSRP] 2.2.2.1 numbers fragments per message
+/// starting at 0, so ids legitimately repeat across messages.
+pub(crate) fn fragment_messages(messages: &[(u64, Vec<u8>)]) -> Vec<Vec<u8>> {
     let mut fragments: Vec<Vec<u8>> = Vec::new();
     let mut remaining = FRAGMENT_DATA_MAX;
-    for message in messages {
+    for (object_id, message) in messages {
         let mut offset = 0usize;
         let mut fragment_id = 0u64;
         let mut start = true;
@@ -157,7 +170,7 @@ pub(crate) fn fragment_messages(object_id: u64, messages: &[Vec<u8>]) -> Vec<Vec
         if offset < message.len() && remaining < FRAGMENT_DATA_MAX && remaining > 0 {
             let take = remaining.min(message.len());
             let last = take >= message.len();
-            fragments.push(pack_fragment(object_id, fragment_id, &message[..take], true, last));
+            fragments.push(pack_fragment(*object_id, fragment_id, &message[..take], true, last));
             fragment_id += 1;
             start = false;
             offset = take;
@@ -165,14 +178,15 @@ pub(crate) fn fragment_messages(object_id: u64, messages: &[Vec<u8>]) -> Vec<Vec
         while offset < message.len() {
             let end = (offset + FRAGMENT_DATA_MAX).min(message.len());
             let last = end >= message.len();
-            fragments.push(pack_fragment(object_id, fragment_id, &message[offset..end], start, last));
+            fragments.push(pack_fragment(*object_id, fragment_id, &message[offset..end], start, last));
             fragment_id += 1;
             start = false;
             offset = end;
         }
         // pypsrp appends the packed first fragment of the next block to the
-        // packed bytes of the previous one, then re-reads leftover capacity
-        // from the last fragment's data length.
+        // packed bytes of the previous one; the caller concatenates all
+        // packed fragments, producing the identical byte stream. Leftover
+        // capacity is re-read from the last fragment's data length.
         remaining = FRAGMENT_DATA_MAX
             - fragments
                 .last()
@@ -242,6 +256,25 @@ impl Defragmenter {
             )));
         }
 
+        let start = flags & FRAGMENT_FLAG_START != 0;
+        let end = flags & FRAGMENT_FLAG_END != 0;
+        let fresh = !self.buffers.contains_key(&object_id);
+        if fresh {
+            // The first fragment of an object must carry the start flag: an
+            // end-only fragment would fabricate a message out of thin air.
+            if !start {
+                return Err(protocol_error(format!(
+                    "PSRP fragment {fragment_id} for a new object {object_id} has no start flag"
+                )));
+            }
+            if self.buffers.len() >= MAX_PSRP_OBJECTS {
+                return Err(protocol_error("PSRP pending object count exceeds limit"));
+            }
+        }
+        let pending_bytes: usize = self.buffers.values().map(|buffer| buffer.data.len()).sum();
+        if pending_bytes + data.len() > MAX_PENDING_BYTES {
+            return Err(protocol_error("PSRP pending reassembly data exceeds limit"));
+        }
         let buffer = self.buffers.entry(object_id).or_insert(ObjectBuffer {
             data: Vec::new(),
             next_id: 0,
@@ -263,8 +296,6 @@ impl Defragmenter {
             return Err(protocol_error("reassembled PSRP message exceeds 16 MiB limit"));
         }
 
-        let start = flags & FRAGMENT_FLAG_START != 0;
-        let end = flags & FRAGMENT_FLAG_END != 0;
         if start && end {
             self.buffers.remove(&object_id);
             return Ok(Some(data.to_vec()));
@@ -426,40 +457,54 @@ fn extract_output_text(payload: &str) -> Vec<String> {
     let mut reader = Reader::from_str(payload);
     reader.config_mut().trim_text(true);
     let mut stack: Vec<String> = Vec::new();
-    let mut capture: Option<u8> = None; // b'S' or b'T'
+    // Active capture: (element local name, accumulated text). Values are
+    // emitted when the captured element closes, so entity references split
+    // into separate events by quick-xml 0.38 cannot truncate a value.
+    let mut capture: Option<(String, String)> = None;
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(element)) => {
                 let name = element.local_name();
-                if name.as_ref() == b"S" || name.as_ref() == b"ToString" {
+                let name_string = String::from_utf8_lossy(name.as_ref()).into_owned();
+                let capturing = if name.as_ref() == b"S" || name.as_ref() == b"ToString" {
                     let direct_list_item = stack.last().is_some_and(|parent| parent == "LST")
                         || stack.is_empty()
                         || stack.last().is_some_and(|parent| parent == "MS");
-                    let is_tostring = name.as_ref() == b"ToString";
-                    if (name.as_ref() == b"S" && direct_list_item) || is_tostring {
-                        capture = Some(name.as_ref()[0]);
-                    }
-                } else if matches!(
-                    name.as_ref(),
-                    b"I32" | b"I64" | b"U32" | b"U64" | b"B" | b"Db" | b"Sg" | b"DT"
-                ) && (stack.last().is_some_and(|parent| parent == "LST") || stack.is_empty())
-                {
-                    capture = Some(b'V');
+                    (name.as_ref() == b"S" && direct_list_item)
+                        || name.as_ref() == b"ToString"
+                } else {
+                    matches!(
+                        name.as_ref(),
+                        b"I32" | b"I64" | b"U32" | b"U64" | b"B" | b"Db" | b"Sg" | b"DT"
+                    ) && (stack.last().is_some_and(|parent| parent == "LST") || stack.is_empty())
+                };
+                if capturing {
+                    capture = Some((name_string.clone(), String::new()));
                 }
-                stack.push(String::from_utf8_lossy(name.as_ref()).into_owned());
+                stack.push(name_string);
             }
             Ok(quick_xml::events::Event::Text(text)) => {
-                if capture.is_some() {
+                if let Some((_, buffer)) = capture.as_mut() {
                     if let Ok(raw) = text.decode() {
-                        let value = xml_unescape(&raw);
-                        values.push(decode_ps_string(&value));
+                        buffer.push_str(&xml_unescape(&raw));
                     }
-                    capture = None;
                 }
             }
-            Ok(quick_xml::events::Event::End(_)) => {
+            Ok(quick_xml::events::Event::GeneralRef(reference)) => {
+                if let Some((_, buffer)) = capture.as_mut() {
+                    if let Some(resolved) = resolve_entity(reference.as_ref()) {
+                        buffer.push_str(&resolved);
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::End(element)) => {
+                if let Some((captured, buffer)) = capture.take() {
+                    let name = String::from_utf8_lossy(element.local_name().as_ref()).into_owned();
+                    if captured == name && !buffer.is_empty() {
+                        values.push(decode_ps_string(&buffer));
+                    }
+                }
                 stack.pop();
-                capture = None;
             }
             Ok(quick_xml::events::Event::Eof) => break,
             Err(_) => break,
@@ -481,12 +526,40 @@ fn xml_unescape(value: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// Resolve one XML general entity reference as quick-xml 0.38 delivers it in
+/// `Event::GeneralRef` (the content between `&` and `;`, e.g. `amp`, `#38`,
+/// `#x26`). Without this, text like `A&amp;B` arrives as three events and a
+/// Text-only parser would truncate the value to `A`.
+fn resolve_entity(reference: &[u8]) -> Option<String> {
+    match reference {
+        b"amp" => Some("&".to_string()),
+        b"lt" => Some("<".to_string()),
+        b"gt" => Some(">".to_string()),
+        b"quot" => Some("\"".to_string()),
+        b"apos" => Some("'".to_string()),
+        _ => {
+            let numeric = reference.strip_prefix(b"#")?;
+            let digits = if let Some(hex) = numeric
+                .strip_prefix(b"x")
+                .or_else(|| numeric.strip_prefix(b"X"))
+            {
+                u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?
+            } else {
+                std::str::from_utf8(numeric).ok()?.parse().ok()?
+            };
+            char::from_u32(digits).map(|ch| ch.to_string())
+        }
+    }
+}
+
 /// Extract the exception message from an ERROR_RECORD payload.
 fn extract_error_text(payload: &str) -> String {
     let mut reader = Reader::from_str(payload);
     reader.config_mut().trim_text(true);
     let mut stack: Vec<String> = Vec::new();
-    let mut capture = false;
+    // Accumulate the captured element's text until it closes: entity
+    // references arrive as separate `GeneralRef` events in quick-xml 0.38.
+    let mut capture: Option<String> = None;
     let mut message = String::new();
     let mut fallback = String::new();
     loop {
@@ -499,26 +572,36 @@ fn extract_error_text(payload: &str) -> String {
                         .filter_map(|attr| attr.ok())
                         .any(|attr| attr.key.local_name().as_ref() == b"N" && attr.value.as_ref() == b"Message");
                     if attr_message || stack.last().is_some_and(|parent| parent == "LST") {
-                        capture = true;
+                        capture = Some(String::new());
                     }
                 }
                 stack.push(String::from_utf8_lossy(name.as_ref()).into_owned());
             }
             Ok(quick_xml::events::Event::Text(text)) => {
-                if capture {
+                if let Some(buffer) = capture.as_mut() {
                     if let Ok(raw) = text.decode() {
-                        let decoded = xml_unescape(&raw);
-                        if message.is_empty() {
-                            message = decoded;
-                        } else {
-                            fallback.push_str(&decoded);
-                            fallback.push('\n');
-                        }
+                        buffer.push_str(&xml_unescape(&raw));
                     }
-                    capture = false;
+                }
+            }
+            Ok(quick_xml::events::Event::GeneralRef(reference)) => {
+                if let Some(buffer) = capture.as_mut() {
+                    if let Some(resolved) = resolve_entity(reference.as_ref()) {
+                        buffer.push_str(&resolved);
+                    }
                 }
             }
             Ok(quick_xml::events::Event::End(_)) => {
+                if let Some(buffer) = capture.take() {
+                    if !buffer.is_empty() {
+                        if message.is_empty() {
+                            message = buffer;
+                        } else {
+                            fallback.push_str(&buffer);
+                            fallback.push('\n');
+                        }
+                    }
+                }
                 stack.pop();
             }
             Ok(quick_xml::events::Event::Eof) => break,
@@ -530,6 +613,30 @@ fn extract_error_text(payload: &str) -> String {
         message
     } else {
         fallback.trim_end().to_string()
+    }
+}
+
+/// Accumulate the text of the element that was just opened until its end
+/// tag, resolving `GeneralRef` entity events along the way.
+fn read_element_text(reader: &mut Reader<&[u8]>) -> Option<String> {
+    let mut value = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Text(text)) => {
+                if let Ok(raw) = text.decode() {
+                    value.push_str(&xml_unescape(&raw));
+                }
+            }
+            Ok(quick_xml::events::Event::GeneralRef(reference)) => {
+                if let Some(resolved) = resolve_entity(reference.as_ref()) {
+                    value.push_str(&resolved);
+                }
+            }
+            Ok(quick_xml::events::Event::End(_)) => return Some(value),
+            Ok(quick_xml::events::Event::Eof) => return None,
+            Err(_) => return None,
+            _ => {}
+        }
     }
 }
 
@@ -549,10 +656,8 @@ fn extract_named_string(payload: &str, wanted_name: &str) -> Option<String> {
                                 && attr.value.as_ref() == wanted_name.as_bytes()
                         });
                     if matches {
-                        if let Ok(quick_xml::events::Event::Text(text)) = reader.read_event() {
-                            if let Ok(raw) = text.decode() {
-                                return Some(decode_ps_string(&xml_unescape(&raw)));
-                            }
+                        if let Some(value) = read_element_text(&mut reader) {
+                            return Some(decode_ps_string(&value));
                         }
                     }
                 }
@@ -580,10 +685,8 @@ fn extract_i32(payload: &str, wanted_name: &str) -> Option<i32> {
                                 && attr.value.as_ref() == wanted_name.as_bytes()
                         });
                     if matches {
-                        if let Ok(quick_xml::events::Event::Text(text)) = reader.read_event() {
-                            if let Ok(raw) = text.decode() {
-                                return raw.trim().parse().ok();
-                            }
+                        if let Some(value) = read_element_text(&mut reader) {
+                            return value.trim().parse().ok();
                         }
                     }
                 }
@@ -692,10 +795,24 @@ pub(crate) fn parse_receive(
                         stream_text.clear();
                     }
                     b"CommandState" => {
-                        in_command_state = true;
-                        if let Some(state) = attr_value(&element, "State") {
-                            if state.ends_with("/CommandState/Done") {
-                                data.command_done = true;
+                        // Command-level filter, mirroring the Stream one: a
+                        // foreign `Done` would terminate the run before our
+                        // output arrives, and its ExitCode would overwrite
+                        // ours. A state without a CommandId attribute is
+                        // accepted (legacy servers, pool-level replies).
+                        let foreign =
+                            match (expected_command, attr_value(&element, "CommandId")) {
+                                (Some(expected), Some(command)) => {
+                                    Uuid::parse_str(&command).is_ok_and(|id| id != expected)
+                                }
+                                _ => false,
+                            };
+                        in_command_state = !foreign;
+                        if !foreign {
+                            if let Some(state) = attr_value(&element, "State") {
+                                if state.ends_with("/CommandState/Done") {
+                                    data.command_done = true;
+                                }
                             }
                         }
                     }
@@ -712,6 +829,15 @@ pub(crate) fn parse_receive(
                     if let Ok(raw) = text.decode() {
                         data.exit_code = raw.trim().parse().ok();
                     }
+                }
+            }
+            Ok(quick_xml::events::Event::GeneralRef(reference)) => {
+                if in_stream {
+                    if let Some(resolved) = resolve_entity(reference.as_ref()) {
+                        stream_text.push_str(&resolved);
+                    }
+                } else if in_exit_code {
+                    // An entity cannot be part of a number; ignore it.
                 }
             }
             Ok(quick_xml::events::Event::End(element)) => {
@@ -856,6 +982,16 @@ pub(crate) fn parse_fault(xml: &str) -> Option<String> {
                     }
                 }
             }
+            Ok(quick_xml::events::Event::GeneralRef(reference)) => {
+                if in_value {
+                    if let Some(resolved) = resolve_entity(reference.as_ref()) {
+                        if !reason.is_empty() {
+                            reason.push_str(": ");
+                        }
+                        reason.push_str(&resolved);
+                    }
+                }
+            }
             Ok(quick_xml::events::Event::End(element)) => match element.local_name().as_ref() {
                 b"Reason" => in_reason = false,
                 b"Text" | b"Value" => in_value = false,
@@ -870,6 +1006,26 @@ pub(crate) fn parse_fault(xml: &str) -> Option<String> {
         None
     } else {
         Some(reason)
+    }
+}
+
+/// Numeric `Code` of a WSMan fault detail (e.g. `2150858793` for a Receive
+/// operation timeout), if present.
+pub(crate) fn parse_fault_code(xml: &str) -> Option<u32> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(element))
+            | Ok(quick_xml::events::Event::Empty(element)) => {
+                if element.local_name().as_ref() == b"WSManFault" {
+                    return attr_value(&element, "Code").and_then(|code| code.parse().ok());
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) => return None,
+            Err(_) => return None,
+            _ => {}
+        }
     }
 }
 
@@ -927,7 +1083,8 @@ fn envelope_header(
     if let Some(option_set) = option_set {
         header.push_str(option_set);
     }
-    header.push_str("</s:Header>");
+    // Not closed here: callers append the SelectorSet (which belongs inside
+    // the SOAP Header) before `wrap_envelope` adds the closing tag.
     header
 }
 
@@ -952,7 +1109,7 @@ fn selector_set(shell_id: &str) -> String {
 fn wrap_envelope(header: String, body: String) -> String {
     format!(
         "<s:Envelope xmlns:s=\"{NS_SOAP}\" xmlns:wsa=\"{NS_WSA}\" xmlns:wsman=\"{NS_WSMAN}\" \
-         xmlns:wsmv=\"{NS_WSMV}\" xmlns:rsp=\"{NS_RSP}\">{header}<s:Body>{body}</s:Body></s:Envelope>"
+         xmlns:wsmv=\"{NS_WSMV}\" xmlns:rsp=\"{NS_RSP}\">{header}</s:Header><s:Body>{body}</s:Body></s:Envelope>"
     )
 }
 
@@ -1012,6 +1169,11 @@ pub(crate) fn command_line_envelope(
 /// is `None` (pypsrp `RunspacePool._receive`).
 pub(crate) fn receive_envelope(url: &str, shell_id: &str, pid: Option<Uuid>, session_id: Uuid) -> String {
     let header = envelope_header(ACTION_RECEIVE, url, Some(session_id), None);
+    // Bound how long one Receive holds the ordered SSPI lock on a quiet
+    // command: after the operation timeout the server answers with fault
+    // 2150858793, which the client retries while the command budget lasts
+    // (pypsrp uses the same 60-second default).
+    let header = format!("{header}<wsman:OperationTimeout>PT60S</wsman:OperationTimeout>");
     let header = format!("{header}{}", selector_set(shell_id));
     let command_id = pid
         .map(|pid| format!(" CommandId=\"{pid}\""))
@@ -1087,18 +1249,13 @@ fn find_element_attribute(xml: &str, element: &[u8], attribute: &str) -> Option<
 fn find_element_text(xml: &str, element: &[u8]) -> Option<String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
-    let mut capture = false;
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(start)) => {
-                capture = start.local_name().as_ref() == element;
-            }
-            Ok(quick_xml::events::Event::Text(text)) => {
-                if capture {
-                    return text.decode().ok().map(|value| value.into_owned());
+                if start.local_name().as_ref() == element {
+                    return read_element_text(&mut reader).filter(|value| !value.is_empty());
                 }
             }
-            Ok(quick_xml::events::Event::End(_)) => capture = false,
             Ok(quick_xml::events::Event::Eof) => return None,
             Err(_) => return None,
             _ => {}
@@ -1266,10 +1423,12 @@ mod tests {
         let frag1 = pack_fragment(7, 0, &message[..3], true, false);
         let frag2 = pack_fragment(7, 1, &message[3..], false, true);
         let mut defrag = Defragmenter::new();
-        // End fragment first: its id does not match the expected start id.
+        // End fragment first, before any start for this object.
         let err = defrag.push(&frag2).unwrap_err();
-        assert!(err.to_string().contains("does not match expected"), "{err}");
-        let _ = frag1;
+        assert!(err.to_string().contains("no start flag"), "{err}");
+        // The start then completes the message normally.
+        assert!(defrag.push(&frag1).unwrap().is_none());
+        assert_eq!(defrag.push(&frag2).unwrap().unwrap(), message.to_vec());
     }
 
     #[test]
@@ -1316,17 +1475,84 @@ mod tests {
         // creationXml payload).
         let cap = b"capability-bytes".to_vec();
         let init = b"init-bytes".to_vec();
-        let stream = fragment_messages(1, &[cap.clone(), init.clone()]);
+        // Pool seed messages each get their own object id, mirroring pypsrp's
+        // per-fragment outgoing_counter allocation.
+        let stream = fragment_messages(&[(1, cap.clone()), (2, init.clone())]);
         let mut wire = Vec::new();
         for packed in &stream {
             wire.extend_from_slice(packed);
         }
+        // Object ids are embedded at wire offset 0 (big-endian u64).
+        assert_eq!(u64::from_be_bytes(wire[0..8].try_into().unwrap()), 1);
+        let second_msg = stream[0].len();
+        assert_eq!(
+            u64::from_be_bytes(wire[second_msg..second_msg + 8].try_into().unwrap()),
+            2
+        );
         let fragments = split_fragments(&wire).unwrap();
         let mut defrag = Defragmenter::new();
         let first = defrag.push(&fragments[0]).unwrap().expect("first message");
         assert_eq!(first, cap);
         let second = defrag.push(&fragments[1]).unwrap().expect("second message");
         assert_eq!(second, init);
+    }
+
+    /// Wire fixture independently built from pypsrp 0.9.1's
+    /// `Fragment.pack` layout (`powershell.py`): `>Q object_id`,
+    /// `>Q fragment_id`, one flags byte (0x1 start / 0x2 end), `>I len`,
+    /// payload. A full single-fragment message is header + payload.
+    fn pypsrp_fixture(object_id: u64, fragment_id: u64, start: bool, end: bool, data: &[u8]) -> Vec<u8> {
+        let mut flags = 0u8;
+        if start {
+            flags |= 0x1;
+        }
+        if end {
+            flags |= 0x2;
+        }
+        let mut packed = Vec::new();
+        packed.extend_from_slice(&object_id.to_be_bytes());
+        packed.extend_from_slice(&fragment_id.to_be_bytes());
+        packed.push(flags);
+        packed.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        packed.extend_from_slice(data);
+        packed
+    }
+
+    #[test]
+    fn defrag_matches_pypsrp_wire_fixture() {
+        // Single-fragment message: id 7 / fragment 0 / start+end.
+        let msg = b"hello powershell".to_vec();
+        let wire = pypsrp_fixture(7, 0, true, true, &msg);
+        let mut defrag = Defragmenter::new();
+        assert_eq!(defrag.push(&wire).unwrap(), Some(msg));
+
+        // Multi-fragment message split across two wire fragments.
+        let payload: Vec<u8> = (0..=255u8).collect();
+        let (head, tail) = payload.split_at(100);
+        let wire_head = pypsrp_fixture(9, 0, true, false, head);
+        let wire_tail = pypsrp_fixture(9, 1, false, true, tail);
+        let mut defrag = Defragmenter::new();
+        assert!(defrag.push(&wire_head).unwrap().is_none());
+        assert_eq!(defrag.push(&wire_tail).unwrap(), Some(payload.to_vec()));
+
+        // Pool seed shape: two small messages under distinct object ids,
+        // packed fragments concatenated in one stream (creationXml payload).
+        let cap = b"capability-bytes".to_vec();
+        let init = b"init-bytes".to_vec();
+        let mut stream = pypsrp_fixture(1, 0, true, true, &cap);
+        stream.extend_from_slice(&pypsrp_fixture(2, 0, true, true, &init));
+        let fragments = split_fragments(&stream).unwrap();
+        let mut defrag = Defragmenter::new();
+        assert_eq!(defrag.push(&fragments[0]).unwrap(), Some(cap));
+        assert_eq!(defrag.push(&fragments[1]).unwrap(), Some(init));
+    }
+
+    #[test]
+    fn pack_fragment_matches_pypsrp_fixture() {
+        let data = b"sample".to_vec();
+        let ours = fragment_message(42, &data);
+        assert_eq!(ours.len(), 1);
+        assert_eq!(ours[0], pypsrp_fixture(42, 0, true, true, &data));
     }
 
     #[test]
