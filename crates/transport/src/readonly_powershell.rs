@@ -35,6 +35,19 @@
 //! Over-strictness is intentional: `Where-Object { $_.CPU -gt 10 }` is
 //! refused (script block) while the simplified `Where-Object CPU -gt 10` is
 //! accepted.
+//!
+//! # Accepted risk: the `Get` verb
+//!
+//! `Get-*` is admitted by verb, as #709 specifies, minus [`GET_DENIED`].
+//! "Get reads" is a PowerShell naming convention (approved verbs), not a
+//! runtime guarantee: a third-party module could ship a `Get-*` cmdlet with
+//! a side effect, and some readers block (`Get-Content -Wait`,
+//! `Get-Counter -Continuous`) or reach other hosts (`-ComputerName`). The
+//! risk is accepted because the built-in and Microsoft-module `Get-*`
+//! cmdlets follow the convention, a blocking reader is bounded by the
+//! command timeout, and this gate is the second layer under the
+//! confirmation gate. A `Get-*` cmdlet found to change state belongs in
+//! [`GET_DENIED`], with the reason shown to the user.
 
 /// Cmdlets that only read or reshape pipeline data, beyond the `Get-*` verb.
 ///
@@ -66,7 +79,9 @@ pub const ALLOWED_CMDLETS: &[&str] = &[
     "write-output",
 ];
 
-/// `Get-*` cmdlets that are refused although their verb is `Get`.
+/// `Get-*` cmdlets that are refused although their verb is `Get` (see
+/// "Accepted risk" in the module docs). Extend this list, with a reason,
+/// for any `Get-*` cmdlet found to change state or to wait for input.
 const GET_DENIED: &[(&str, &str)] = &[(
     "get-credential",
     "Get-Credential prompts for input interactively",
