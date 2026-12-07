@@ -34,8 +34,9 @@ use uuid::Uuid;
 use super::auth::{AuthSession, HttpReply, RequestTimeout};
 use super::protocol;
 
-/// Longest server-side wait of one Receive. Short enough that a Signal
-/// queued behind a quiet Receive on a sealed session goes out promptly.
+/// Longest server-side wait of one Receive. A cancel does not wait for it
+/// (#777): the run abandons the Receive and cleans up on a fresh client.
+/// The cap keeps a quiet command polling, so its deadline is noticed.
 pub(crate) const MAX_RECEIVE_WAIT: Duration = Duration::from_secs(20);
 /// Client-side slack over the `OperationTimeout` before a Receive is
 /// treated as a lost connection.
@@ -155,7 +156,13 @@ impl WsmanClient {
         let mut builder = reqwest::Client::builder()
             .timeout(timeout)
             .connect_timeout(timeout)
-            .pool_max_idle_per_host(4)
+            // One session's requests are strictly sequential — Receive is
+            // the only one in flight, and cleanup after a stop uses a client
+            // of its own (#777) — so one idle connection is all a session
+            // reuses. Keeping it to one also keeps the SSPI context on one
+            // TCP connection, as pypsrp and pywinrm do, in case the server
+            // binds it to the connection (unverified on a live host).
+            .pool_max_idle_per_host(1)
             // Never follow redirects: a 307 to an http:// URL would resend
             // the POST body and the Authorization header in cleartext.
             .redirect(reqwest::redirect::Policy::none());

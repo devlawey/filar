@@ -77,6 +77,10 @@ struct Shared {
     /// Wire violations observed by the mock (selector placement, shell or
     /// command id mismatch). Every test asserts this stays empty.
     violations: Vec<String>,
+    /// WSMan `SessionId` of every request, by operation, in arrival order:
+    /// each client has its own, so a cleanup on a fresh connection shows a
+    /// SessionId the Create did not use (#777).
+    session_ids: Vec<(&'static str, String)>,
 }
 
 /// Per-operation fault injection.
@@ -492,6 +496,18 @@ async fn handle_connection(
             _ => &counters.delete,
         };
         counter.fetch_add(1, Ordering::SeqCst);
+        if let Some(id) = request
+            .split("<wsmv:SessionId")
+            .nth(1)
+            .and_then(|rest| rest.split('>').nth(1))
+            .and_then(|rest| rest.split('<').next())
+        {
+            shared
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .session_ids
+                .push((operation, id.to_string()));
+        }
         if operation == "Create" {
             handle_create(&request, &shared);
             let shell_id = shared
@@ -1016,6 +1032,88 @@ async fn mock_cancel_uses_independent_signal_and_returns_no_exit() {
     assert_eq!(server.counters.signal.load(Ordering::SeqCst), 1);
     let violations = &server.shared.lock().unwrap_or_else(|p| p.into_inner()).violations;
     assert!(violations.is_empty(), "wire violations: {violations:?}");
+}
+
+/// A cancel abandons a Receive the server is still holding (#777) instead
+/// of waiting out its `OperationTimeout`. `Mode::Timeout` keeps each Receive
+/// open for its full wait whatever a Signal does — as a sealed NTLM/Kerberos
+/// session does when the Signal is queued behind the Receive.
+#[tokio::test]
+async fn mock_cancel_abandons_a_held_receive_and_cleans_up_with_a_fresh_client() {
+    let server = MockServer::start(Mode::Timeout).await;
+    let executor = server.executor(WinrmAuth::Basic, true, 60);
+
+    let running = {
+        let executor = executor.clone();
+        tokio::spawn(async move { executor.run("Start-Sleep 600").await })
+    };
+    wait_for_count(&server.counters.receive, 2).await; // pool + command Receive
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let cancelled_at = std::time::Instant::now();
+    executor.cancel().await.expect("cancel accepted");
+
+    let error = tokio::time::timeout(std::time::Duration::from_secs(3), running)
+        .await
+        .expect("the run ends in seconds, not after the held Receive")
+        .unwrap()
+        .expect_err("a cancelled command errors");
+    assert!(error.to_string().contains("cancelled"), "{error}");
+    assert!(cancelled_at.elapsed() < std::time::Duration::from_secs(3));
+    // The held Receive is still open on the server; Signal and Delete
+    // reached it anyway, from a client of their own.
+    wait_for_count(&server.counters.signal, 1).await;
+    wait_for_count(&server.counters.delete, 1).await;
+    {
+        let shared = server.shared.lock().unwrap_or_else(|p| p.into_inner());
+        let id_of = |operation: &str| {
+            shared
+                .session_ids
+                .iter()
+                .find(|(op, _)| *op == operation)
+                .map(|(_, id)| id.clone())
+                .unwrap_or_else(|| panic!("no {operation} recorded"))
+        };
+        let session = id_of("Create");
+        assert_ne!(id_of("Signal"), session, "the Signal waits on no session request");
+        assert_ne!(id_of("Delete"), session, "the Delete waits on no session request");
+        assert_eq!(id_of("Signal"), id_of("Delete"), "one cleanup client, Signal then Delete");
+    }
+
+    // The next command runs in a new session, not the abandoned one.
+    server.set_mode(Mode::Success);
+    executor.run("Get-Date").await.expect("next command runs");
+    assert_eq!(server.counters.create.load(Ordering::SeqCst), 2);
+    let violations = &server.shared.lock().unwrap_or_else(|p| p.into_inner()).violations;
+    assert!(violations.is_empty(), "wire violations: {violations:?}");
+}
+
+/// The same for a streaming run: the consumer sees the run end promptly.
+#[tokio::test]
+async fn mock_cancel_abandons_a_held_receive_in_a_streaming_run() {
+    let server = MockServer::start(Mode::Timeout).await;
+    let executor = server.executor(WinrmAuth::Basic, true, 60);
+
+    let mut events = executor
+        .run_streaming("Start-Sleep 600")
+        .await
+        .expect("streaming starts");
+    wait_for_count(&server.counters.receive, 2).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    executor.cancel().await.expect("cancel accepted");
+
+    let exit = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while let Some(event) = events.recv().await {
+            if let StreamEvent::Exit(code) = event {
+                return code;
+            }
+        }
+        panic!("the stream closed without an exit event");
+    })
+    .await
+    .expect("the streaming run ends in seconds");
+    assert_eq!(exit, None, "a cancelled run reports no exit code");
+    wait_for_count(&server.counters.signal, 1).await;
+    wait_for_count(&server.counters.delete, 1).await;
 }
 
 #[tokio::test]

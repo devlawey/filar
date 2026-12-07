@@ -51,7 +51,8 @@ pub struct WinrmExecutor {
 
 struct Inner {
     target: WinrmTarget,
-    secrets: Arc<dyn SecretProvider>,
+    /// Builds the session's client and every cleanup client (#777).
+    connector: Arc<Connector>,
     /// Current open session, if any.
     session: tokio::sync::Mutex<Option<Session>>,
     /// Held for the duration of one command: only one pipeline at a time.
@@ -103,20 +104,31 @@ struct ActiveCommand {
     /// Server-assigned WSMan command id of the running pipeline.
     command_id: Uuid,
     cancelled: Arc<AtomicBool>,
-    /// Wakes a run blocked on stream delivery when it is cancelled.
+    /// Wakes a run blocked on stream delivery or on a Receive when it is
+    /// cancelled.
     wake: Arc<Notify>,
+    /// Fresh connections for the Signal and Delete after a stop (#777).
+    connector: Arc<Connector>,
 }
 
 impl ActiveCommand {
-    /// Stop the command once: mark it cancelled, retire its session, then —
-    /// in one ordered background task — Signal the pipeline and delete the
-    /// shell.
+    /// Stop the command once: mark it cancelled, wake the run (which then
+    /// abandons a Receive in flight), retire its session, then — in one
+    /// ordered background task — Signal the pipeline and delete the shell.
     ///
     /// The session is retired synchronously, before the task runs, so the
     /// next command never reuses this runspace: a stopped pipeline skips the
     /// wrapper's tail, which is where `FILAR_SECRET_*` variables are removed
     /// (#710), and it may have left half-done state behind. Deleting the
     /// shell discards both; the next command opens a fresh session.
+    ///
+    /// Signal and Delete go over a newly authenticated connection (#777),
+    /// never the session's own: on NTLM/Kerberos every sealed reply advances
+    /// the session's receive sequence, so a Signal on the session client
+    /// would have to wait for the Receive in flight (up to its
+    /// `OperationTimeout`), and the abandoned Receive leaves that client out
+    /// of step anyway. A WinRM shell belongs to the user, not to the
+    /// connection that created it, so a fresh authentication may stop it.
     fn stop(&self) {
         if self.cancelled.swap(true, Ordering::SeqCst) {
             return;
@@ -126,22 +138,16 @@ impl ActiveCommand {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        // Signal before Delete: a Delete racing ahead would make the Signal
-        // address a shell that no longer exists.
         let held = self.session.stopping.clone().try_lock_owned().ok();
         let session = self.session.clone();
         let command_id = self.command_id;
+        let connector = self.connector.clone();
         runtime.spawn(async move {
             let _stopping = match held {
                 Some(guard) => guard,
                 None => session.stopping.clone().lock_owned().await,
             };
-            if let Err(error) = session.client.signal_for(&session.shell_id, command_id).await {
-                warn!(target: "filar_transport::winrm", %error, "WinRM Signal failed");
-            }
-            if let Err(error) = session.client.delete_shell(&session.shell_id).await {
-                warn!(target: "filar_transport::winrm", %error, "WinRM shell cleanup failed");
-            }
+            cleanup_shell(&connector, &session.shell_id, Some(command_id)).await;
         });
     }
 
@@ -151,21 +157,94 @@ impl ActiveCommand {
 }
 
 /// Mark a session unusable and delete its shell in the background. Deleting
-/// the shell also stops any pipeline still running in it.
-fn retire_session(session: &Session) {
+/// the shell also stops any pipeline still running in it. The Delete goes
+/// over a fresh connection (#777): a retired session's own client may have
+/// a request abandoned mid-flight and be out of step with the server.
+fn retire_session(session: &Session, connector: &Arc<Connector>) {
     if session.retired.swap(true, Ordering::SeqCst) {
         return;
     }
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let client = session.client.clone();
+    let connector = connector.clone();
     let shell_id = session.shell_id.clone();
     runtime.spawn(async move {
-        if let Err(error) = client.delete_shell(&shell_id).await {
-            warn!(target: "filar_transport::winrm", %error, "WinRM shell cleanup failed");
-        }
+        cleanup_shell(&connector, &shell_id, None).await;
     });
+}
+
+/// Best-effort cleanup of one shell over a newly authenticated connection
+/// (#777): Signal the command first, when there is one, then delete the
+/// shell. Signal before Delete: a Delete racing ahead would make the Signal
+/// address a shell that no longer exists. Failures are logged; deleting the
+/// shell also stops a pipeline whose Signal was lost.
+async fn cleanup_shell(connector: &Connector, shell_id: &str, command_id: Option<Uuid>) {
+    let client = match connector.client().await {
+        Ok(client) => client,
+        Err(error) => {
+            warn!(target: "filar_transport::winrm", %error, "WinRM cleanup could not connect");
+            return;
+        }
+    };
+    if let Some(command_id) = command_id {
+        if let Err(error) = client.signal_for(shell_id, command_id).await {
+            warn!(target: "filar_transport::winrm", %error, "WinRM Signal failed");
+        }
+    }
+    if let Err(error) = client.delete_shell(shell_id).await {
+        warn!(target: "filar_transport::winrm", %error, "WinRM shell cleanup failed");
+    }
+}
+
+/// Builds authenticated clients for one target. The session opens through
+/// it, and so does every cleanup after a stop (#777), on its own connection.
+pub(crate) struct Connector {
+    target: WinrmTarget,
+    secrets: Arc<dyn SecretProvider>,
+}
+
+impl Connector {
+    /// Resolve the password from the configured source. The value is
+    /// zeroized when the last reference drops.
+    fn resolve_password(&self) -> Result<zeroize::Zeroizing<String>> {
+        let target = &self.target;
+        let name = match target.password_source {
+            filar_core::WinrmPasswordSource::Env => "WINRM_PASSWORD".to_string(),
+            filar_core::WinrmPasswordSource::Keyring
+            | filar_core::WinrmPasswordSource::SecretProvider => {
+                format!("winrm_target:{}", target.name)
+            }
+        };
+        let password = self.secrets.get(&name).map_err(|error| match error {
+            CoreError::Secret(message) => CoreError::Secret(format!(
+                "WinRM password for target \"{}\": {message}",
+                target.name
+            )),
+            other => other,
+        })?;
+        Ok(zeroize::Zeroizing::new(password))
+    }
+
+    /// Build a fresh HTTP/SSPI client for this target.
+    async fn client(&self) -> Result<Arc<WsmanClient>> {
+        let target = &self.target;
+        let password = self.resolve_password()?;
+        let tls = target.transport == WinrmTransport::Https;
+        let auth = AuthSession::new(target.auth, &target.username, password, &target.host, tls)?;
+        let timeout = Duration::from_secs(target.timeout_secs);
+        Ok(Arc::new(
+            WsmanClient::new(
+                &target.host,
+                target.port,
+                tls,
+                target.ca_file.as_deref(),
+                auth,
+                timeout,
+            )
+            .await?,
+        ))
+    }
 }
 
 /// Owns one run's registration in [`RunPhase`]. Dropping it returns the
@@ -195,7 +274,7 @@ impl Drop for RunGuard {
         if let RunPhase::Active { command, .. } = previous {
             command.stop();
         } else if let Some(session) = self.session.as_ref() {
-            retire_session(session);
+            retire_session(session, &self.inner.connector);
         }
     }
 }
@@ -209,8 +288,11 @@ impl WinrmExecutor {
         target.validate()?;
         Ok(Self {
             inner: Arc::new(Inner {
+                connector: Arc::new(Connector {
+                    target: target.clone(),
+                    secrets,
+                }),
                 target,
-                secrets,
                 session: tokio::sync::Mutex::new(None),
                 execution: Arc::new(tokio::sync::Mutex::new(())),
                 phase: StdMutex::new(RunPhase::Idle),
@@ -241,45 +323,9 @@ impl WinrmExecutor {
             .map_err(|_| CoreError::Other("a WinRM command is already running on this target".into()))
     }
 
-    /// Resolve the password from the configured source. The value is
-    /// zeroized when the last reference drops.
-    fn resolve_password(&self) -> Result<zeroize::Zeroizing<String>> {
-        let target = &self.inner.target;
-        let name = match target.password_source {
-            filar_core::WinrmPasswordSource::Env => "WINRM_PASSWORD".to_string(),
-            filar_core::WinrmPasswordSource::Keyring
-            | filar_core::WinrmPasswordSource::SecretProvider => {
-                format!("winrm_target:{}", target.name)
-            }
-        };
-        let password = self.inner.secrets.get(&name).map_err(|error| match error {
-            CoreError::Secret(message) => CoreError::Secret(format!(
-                "WinRM password for target \"{}\": {message}",
-                target.name
-            )),
-            other => other,
-        })?;
-        Ok(zeroize::Zeroizing::new(password))
-    }
-
     /// Build a fresh HTTP/SSPI client for this target.
     async fn connect_client(&self) -> Result<Arc<WsmanClient>> {
-        let target = &self.inner.target;
-        let password = self.resolve_password()?;
-        let tls = target.transport == WinrmTransport::Https;
-        let auth = AuthSession::new(target.auth, &target.username, password, &target.host, tls)?;
-        let timeout = Duration::from_secs(target.timeout_secs);
-        Ok(Arc::new(
-            WsmanClient::new(
-                &target.host,
-                target.port,
-                tls,
-                target.ca_file.as_deref(),
-                auth,
-                timeout,
-            )
-            .await?,
-        ))
+        self.inner.connector.client().await
     }
 
     /// Open a session, reconnecting once if the connection dies before any
@@ -450,6 +496,7 @@ impl WinrmExecutor {
             command_id,
             cancelled: Arc::new(AtomicBool::new(false)),
             wake: Arc::new(Notify::new()),
+            connector: self.inner.connector.clone(),
         };
         // Publish the command id and look at a parked cancel in one step: a
         // cancel either landed before (parked, handled here) or lands after
@@ -495,9 +542,14 @@ impl WinrmExecutor {
             // `client::receive_wait`), so a terminal reply in hand was
             // produced within the budget.
             let receive = client.receive(&session, &mut defragmenter, command_id, pid, deadline);
+            // A cancel abandons the Receive in flight (#777) instead of
+            // waiting out its `OperationTimeout`: `stop` has already retired
+            // the session — the abandoned sealed reply never reaches a live
+            // one — and Signals the pipeline over a fresh connection.
             let received = match events.as_ref() {
                 Some(tx) => tokio::select! {
                     received = receive => received,
+                    () = active.wake.notified() => return Err(cancelled_error()),
                     () = tx.closed() => {
                         // The consumer left during a quiet Receive: abandon
                         // it (the session cannot be trusted afterwards) and
@@ -506,7 +558,10 @@ impl WinrmExecutor {
                         return Err(receiver_dropped_error());
                     }
                 },
-                None => receive.await,
+                None => tokio::select! {
+                    received = receive => received,
+                    () = active.wake.notified() => return Err(cancelled_error()),
+                },
             };
             let mut data = match received {
                 Ok(data) => data,
@@ -597,7 +652,7 @@ impl WinrmExecutor {
     /// outcome is reported as indeterminate. A credential rejection keeps
     /// its type so callers can tell it apart.
     fn after_dispatch_error(&self, error: CoreError, session: &Session, dispatched: bool) -> CoreError {
-        retire_session(session);
+        retire_session(session, &self.inner.connector);
         if matches!(error, CoreError::AccessDenied(_)) {
             return error;
         }
