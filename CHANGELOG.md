@@ -26,7 +26,7 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ### Fixed
 
-- Cancelling a WinRM command on an NTLM/Kerberos (sealed) session now stops it within seconds: the run abandons its pending Receive instead of waiting out the `OperationTimeout` (up to 20 s plus 15 s of HTTP slack), the session is retired at once so its sealed reply never reaches a live session, and the Signal and the shell Delete go over a newly authenticated connection; every cleanup of a retired session uses a fresh connection too, and a session keeps at most one idle HTTP connection ([#777](https://github.com/devlawey/filar/issues/777)).
+- Cancelling a WinRM command on an NTLM/Kerberos (sealed) session now returns at once: the run abandons its pending Receive instead of waiting out the `OperationTimeout` (up to 20 s plus 15 s of HTTP slack), and the session is retired at once so its sealed reply never reaches a live session. Stopping on the host stays best effort: the Signal and the shell Delete go over a newly authenticated connection that uses the password the session opened with, not a second lookup in its source. Every cleanup of a retired session uses a fresh connection too, and a session keeps at most one idle HTTP connection ([#777](https://github.com/devlawey/filar/issues/777)).
 
 ## [3.2.1] - 2026-12-01
 

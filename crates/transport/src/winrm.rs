@@ -180,7 +180,7 @@ fn retire_session(session: &Session, connector: &Arc<Connector>) {
 /// address a shell that no longer exists. Failures are logged; deleting the
 /// shell also stops a pipeline whose Signal was lost.
 async fn cleanup_shell(connector: &Connector, shell_id: &str, command_id: Option<Uuid>) {
-    let client = match connector.client().await {
+    let client = match connector.cleanup_client().await {
         Ok(client) => client,
         Err(error) => {
             warn!(target: "filar_transport::winrm", %error, "WinRM cleanup could not connect");
@@ -202,6 +202,12 @@ async fn cleanup_shell(connector: &Connector, shell_id: &str, command_id: Option
 pub(crate) struct Connector {
     target: WinrmTarget,
     secrets: Arc<dyn SecretProvider>,
+    /// The password the last session opened with, zeroized on drop. Cleanup
+    /// after a stop authenticates with it instead of asking the source again
+    /// (review of #777): a keyring that became unavailable, or an entry
+    /// removed after the session opened, must not leave a cancelled
+    /// pipeline running on the host.
+    session_password: StdMutex<Option<zeroize::Zeroizing<String>>>,
 }
 
 impl Connector {
@@ -226,10 +232,35 @@ impl Connector {
         Ok(zeroize::Zeroizing::new(password))
     }
 
-    /// Build a fresh HTTP/SSPI client for this target.
+    /// Build a fresh HTTP/SSPI client for a new session, with the password
+    /// read from its source now. The password is kept for cleanup.
     async fn client(&self) -> Result<Arc<WsmanClient>> {
-        let target = &self.target;
         let password = self.resolve_password()?;
+        *self
+            .session_password
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(password.clone());
+        self.client_with(password).await
+    }
+
+    /// Build a fresh client for Signal and Delete after a stop: a new
+    /// authentication with the password the session opened with, so cleanup
+    /// does not depend on the source still answering. Falls back to the
+    /// source only if no session has opened yet.
+    async fn cleanup_client(&self) -> Result<Arc<WsmanClient>> {
+        let known = self
+            .session_password
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match known {
+            Some(password) => self.client_with(password).await,
+            None => self.client_with(self.resolve_password()?).await,
+        }
+    }
+
+    async fn client_with(&self, password: zeroize::Zeroizing<String>) -> Result<Arc<WsmanClient>> {
+        let target = &self.target;
         let tls = target.transport == WinrmTransport::Https;
         let auth = AuthSession::new(target.auth, &target.username, password, &target.host, tls)?;
         let timeout = Duration::from_secs(target.timeout_secs);
@@ -291,6 +322,7 @@ impl WinrmExecutor {
                 connector: Arc::new(Connector {
                     target: target.clone(),
                     secrets,
+                    session_password: StdMutex::new(None),
                 }),
                 target,
                 session: tokio::sync::Mutex::new(None),

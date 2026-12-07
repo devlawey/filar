@@ -1087,6 +1087,60 @@ async fn mock_cancel_abandons_a_held_receive_and_cleans_up_with_a_fresh_client()
     assert!(violations.is_empty(), "wire violations: {violations:?}");
 }
 
+/// A password source that answers once and then fails, like a keyring that
+/// became unavailable after the session opened.
+struct OnceSecret {
+    calls: AtomicUsize,
+}
+
+impl filar_core::SecretProvider for OnceSecret {
+    fn get(&self, _name: &str) -> filar_core::Result<String> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok("test-password".into())
+        } else {
+            Err(filar_core::CoreError::Other("credential store unavailable".into()))
+        }
+    }
+
+    fn secret_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Cleanup after a cancel authenticates with the password the session
+/// opened with (review of #777): a source that stopped answering must not
+/// leave the pipeline running on the host.
+#[tokio::test]
+async fn mock_cancel_cleanup_does_not_ask_the_password_source_again() {
+    let server = MockServer::start(Mode::Timeout).await;
+    let secret = Arc::new(OnceSecret {
+        calls: AtomicUsize::new(0),
+    });
+    let executor = WinrmExecutor::new(
+        server.target(WinrmAuth::Basic, true, 60),
+        secret.clone() as Arc<dyn filar_core::SecretProvider>,
+    )
+    .expect("valid target");
+
+    let running = {
+        let executor = executor.clone();
+        tokio::spawn(async move { executor.run("Start-Sleep 600").await })
+    };
+    wait_for_count(&server.counters.receive, 2).await;
+    executor.cancel().await.expect("cancel accepted");
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), running)
+        .await
+        .expect("the run ends in seconds");
+
+    wait_for_count(&server.counters.signal, 1).await;
+    wait_for_count(&server.counters.delete, 1).await;
+    assert_eq!(
+        secret.calls.load(Ordering::SeqCst),
+        1,
+        "the source is read once, when the session opens"
+    );
+}
+
 /// The same for a streaming run: the consumer sees the run end promptly.
 #[tokio::test]
 async fn mock_cancel_abandons_a_held_receive_in_a_streaming_run() {

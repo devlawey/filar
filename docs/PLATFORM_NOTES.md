@@ -781,8 +781,14 @@ feature `winrm`); wire formats verified against the `pypsrp` source.
   that Receive, the session is retired at once (its sealed reply can never
   reach a live session), and Signal + Delete go over a newly authenticated
   client — a WinRM shell belongs to the user, not to the connection that
-  created it. The pipeline stops within the time of one authentication
-  instead of up to 20 s of `OperationTimeout` plus 15 s of HTTP slack. An unencrypted response to a sealed request,
+  created it. The cancel returns locally at once instead of after up to
+  20 s of `OperationTimeout` plus 15 s of HTTP slack; stopping on the host
+  is best effort and follows within one fresh authentication. The cleanup
+  authenticates with the password the session opened with (kept zeroized
+  in memory), so a password source that stopped answering does not block
+  it. If that authentication fails, neither Signal nor Delete is sent and
+  the shell lives until the server's idle timeout; if the Signal fails,
+  the Delete is still attempted. Both outcomes are logged. An unencrypted response to a sealed request,
   or any 200/500 reply while the handshake is incomplete, is rejected.
 - **Faults are HTTP 500.** WSMan returns SOAP faults with status 500, the
   benign Receive operation timeout (`2150858793`) included; on sealed
