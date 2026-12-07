@@ -118,6 +118,14 @@ pub struct Session {
     /// live connections are resolved again when the session is restored.
     #[serde(default)]
     pub kube: Option<KubeSessionSnapshot>,
+    /// Name of the `[[winrm_targets]]` entry of a WinRM tab (#711).
+    ///
+    /// Only the configured name is persisted: host, account, password source
+    /// and the password itself are resolved again from the config and the
+    /// credential store when the session is restored. `#[serde(default)]`:
+    /// sessions saved before it existed are not WinRM tabs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winrm: Option<String>,
 }
 
 /// The configured identity of a saved Kubernetes cluster tab (#575).
@@ -676,6 +684,7 @@ mod tests {
             confirm_mode: None,
             fleet: None,
             kube: None,
+            winrm: None,
         };
         let meta = SessionMeta::from(&session);
         assert_eq!(meta.id, "123");
@@ -705,6 +714,7 @@ mod tests {
             confirm_mode: None,
             fleet: None,
             kube: None,
+            winrm: None,
         };
         let meta = SessionMeta::from(&session);
         assert!(meta.preview.is_empty());
@@ -736,6 +746,7 @@ mod tests {
             confirm_mode: None,
             fleet: None,
             kube: None,
+            winrm: None,
         };
 
         store.save(&session).unwrap();
@@ -791,6 +802,7 @@ mod tests {
                 namespace: Some("shop".into()),
                 pod: None,
             }),
+            winrm: None,
         };
 
         store.save(&session).unwrap();
@@ -849,6 +861,7 @@ mod tests {
                 confirm_mode: None,
                 fleet: None,
                 kube: None,
+                winrm: None,
             };
             store.save(&session).unwrap();
         }
@@ -978,6 +991,7 @@ mod tests {
             confirm_mode: None,
             fleet: None,
             kube: None,
+            winrm: None,
         };
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.contains("tokens_in"), "must serialize tokens_in");
@@ -1025,6 +1039,7 @@ mod tests {
             confirm_mode: None,
             fleet: None,
             kube: None,
+            winrm: None,
         };
         let json = serde_json::to_string_pretty(&session).unwrap();
         assert!(
@@ -1093,6 +1108,7 @@ mod tests {
             confirm_mode: None,
             fleet: None,
             kube: None,
+            winrm: None,
         };
         let json = serde_json::to_string(&session).unwrap();
         let loaded: Session = serde_json::from_str(&json).unwrap();
@@ -1148,6 +1164,7 @@ mod tests {
             confirm_mode: None,
             fleet: None,
             kube: None,
+            winrm: None,
         };
         assert!(session.input_history.len() > MAX_INPUT_HISTORY);
         session.truncate_history();
@@ -1195,6 +1212,7 @@ mod tests {
             confirm_mode: None,
             fleet: None,
             kube: None,
+            winrm: None,
         };
         session
             .model_per_profile
@@ -1244,6 +1262,7 @@ mod tests {
                 namespace: Some("shop".into()),
                 pod: None,
             }),
+            winrm: None,
         };
         let json = serde_json::to_string(&session).unwrap();
         let restored: Session = serde_json::from_str(&json).unwrap();
@@ -1262,6 +1281,25 @@ mod tests {
             Some("https://open.bigmodel.cn/api/paas/v4")
         );
         assert_eq!(restored.confirm_mode, Some(CommandConfirmMode::Always));
+    }
+
+    #[test]
+    fn winrm_target_name_round_trips_and_old_sessions_have_none() {
+        let saved = r#"{"id":"1","timestamp":"t","target":"dc01","messages":[],"winrm":"dc01"}"#;
+        let session: Session = serde_json::from_str(saved).unwrap();
+        assert_eq!(session.winrm.as_deref(), Some("dc01"));
+        let json = serde_json::to_string(&session).unwrap();
+        let restored: Session = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.winrm.as_deref(), Some("dc01"));
+
+        let old: Session =
+            serde_json::from_str(r#"{"id":"1","timestamp":"t","target":"t","messages":[]}"#)
+                .unwrap();
+        assert_eq!(old.winrm, None, "sessions saved before #711 are not WinRM tabs");
+        assert!(
+            !serde_json::to_string(&old).unwrap().contains("winrm"),
+            "a non-WinRM session does not grow the field"
+        );
     }
 
     #[test]
@@ -1300,6 +1338,7 @@ mod tests {
             confirm_mode: Some(CommandConfirmMode::Allowlist),
             fleet: None,
             kube: None,
+            winrm: None,
         };
         let meta = SessionMeta::from(&session);
         assert_eq!(meta.ssh_info.as_deref(), Some("root@10.0.0.5:22"));

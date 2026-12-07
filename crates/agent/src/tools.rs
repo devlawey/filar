@@ -611,6 +611,46 @@ pub async fn execute_tool_call_with_meta(
     Ok((output, result.exit_code, duration_ms))
 }
 
+/// [`parse_tool_call`] for a PowerShell target (#711): `read_file` and
+/// `list_dir` become `Get-Content -LiteralPath` and
+/// `Get-ChildItem -Force -LiteralPath` instead of the POSIX `cat` and
+/// `ls -la`, with the path quoted for PowerShell. Every other tool is parsed
+/// exactly as [`parse_tool_call`] does.
+pub fn parse_tool_call_powershell(
+    id: &str,
+    name: &str,
+    arguments: &serde_json::Value,
+) -> Result<ParsedToolCall> {
+    let mut parsed = parse_tool_call(id, name, arguments)?;
+    let path = arguments.get("path").and_then(serde_json::Value::as_str);
+    match (parsed.kind, path) {
+        (ToolKind::ReadFile, Some(path)) => {
+            parsed.command = format!("Get-Content -LiteralPath {}", powershell_quote(path));
+        }
+        (ToolKind::ListDir, Some(path)) => {
+            parsed.command =
+                format!("Get-ChildItem -Force -LiteralPath {}", powershell_quote(path));
+        }
+        _ => {}
+    }
+    Ok(parsed)
+}
+
+/// A PowerShell single-quoted literal. PowerShell also closes such a string
+/// on the typographic single quotes, so each of them is doubled like `'`.
+fn powershell_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for c in value.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -764,6 +804,50 @@ mod tests {
             exec.commands.lock().unwrap().is_empty(),
             "the executor must not see the command"
         );
+    }
+
+    #[test]
+    fn powershell_forms_of_read_file_and_list_dir() {
+        let read = parse_tool_call_powershell(
+            "1",
+            TOOL_READ_FILE,
+            &serde_json::json!({"path": "C:\\Logs\\it's.log"}),
+        )
+        .unwrap();
+        assert_eq!(read.command, "Get-Content -LiteralPath 'C:\\Logs\\it''s.log'");
+        let list = parse_tool_call_powershell(
+            "2",
+            TOOL_LIST_DIR,
+            &serde_json::json!({"path": "C:\\Program Files"}),
+        )
+        .unwrap();
+        assert_eq!(list.command, "Get-ChildItem -Force -LiteralPath 'C:\\Program Files'");
+        let run = parse_tool_call_powershell(
+            "3",
+            TOOL_RUN_COMMAND,
+            &serde_json::json!({"command": "Get-Service", "explanation": "x"}),
+        )
+        .unwrap();
+        assert_eq!(run.command, "Get-Service", "other tools are untouched");
+    }
+
+    #[test]
+    fn powershell_quote_doubles_typographic_single_quotes() {
+        assert_eq!(powershell_quote("a\u{2019}b"), "'a\u{2019}\u{2019}b'");
+        assert_eq!(powershell_quote("plain"), "'plain'");
+    }
+
+    #[test]
+    fn powershell_forms_pass_the_read_only_allow_list() {
+        for command in [
+            "Get-Content -LiteralPath 'C:\\Windows\\win.ini'",
+            "Get-ChildItem -Force -LiteralPath 'C:\\Program Files'",
+        ] {
+            assert!(
+                filar_transport::readonly_powershell::check_read_only_powershell(command).is_ok(),
+                "{command} must pass the PowerShell read-only gate"
+            );
+        }
     }
 
     #[test]

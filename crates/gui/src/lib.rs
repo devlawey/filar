@@ -398,6 +398,12 @@ pub struct LaunchConfig {
     /// means "not said" and preserves the config-file fallback.
     #[serde(default)]
     pub kube_clusters: Option<Vec<filar_core::KubeCluster>>,
+    /// WinRM tab to open (#711): the name of a `[[winrm_targets]]` entry in
+    /// `config.toml`. Only the name crosses the handoff; the endpoint,
+    /// account and password source are read from the config, the password
+    /// from its source, when the tab connects.
+    #[serde(default)]
+    pub winrm: Option<String>,
     /// Model name (e.g. `"deepseek-chat"`).
     pub model: String,
     /// API base URL.
@@ -3105,6 +3111,12 @@ struct LauncherApp {
     /// Selected Kubernetes row. When set, `target_mode` is only the remembered
     /// SSH selection and does not describe the launch target.
     selected_kube: Option<usize>,
+    /// Selected `[[winrm_targets]]` entry (#711). While set, `target_mode`
+    /// is 0 and `selected_kube` is `None`, so no SSH or cluster path applies.
+    selected_winrm: Option<usize>,
+    /// WinRM targets from `config.toml` (#711), listed read-only: the
+    /// launcher does not edit them, only picks one to launch.
+    winrm_targets: Vec<filar_core::WinrmTarget>,
     ssh_slots: Vec<SshSlot>,
     kube_slots: Vec<KubeSlot>,
     next_kube_slot_id: u64,
@@ -3410,12 +3422,14 @@ impl LauncherApp {
         ui.label("Target:");
         let mut mode = self.target_mode;
         let mut kube_mode = self.selected_kube;
+        let mut winrm_mode = self.selected_winrm;
         if ui
-            .radio(kube_mode.is_none() && mode == 0, "Local")
+            .radio(kube_mode.is_none() && mode == 0 && winrm_mode.is_none(), "Local")
             .clicked()
         {
             mode = 0;
             kube_mode = None;
+            winrm_mode = None;
         }
 
         // While the collision dialog is open the host list must not change
@@ -3433,6 +3447,7 @@ impl LauncherApp {
                 self.add_host();
                 mode = self.target_mode;
                 kube_mode = None;
+                winrm_mode = None;
             }
             if ui
                 .add_enabled(!editing_locked, egui::Button::new("Import…"))
@@ -3476,6 +3491,7 @@ impl LauncherApp {
                             {
                                 mode = i + 1;
                                 kube_mode = None;
+                                winrm_mode = None;
                             }
                             let alias = slot.alias.trim();
                             let label = if alias.is_empty() {
@@ -3545,6 +3561,7 @@ impl LauncherApp {
             if ui.button("+ Add cluster").clicked() {
                 self.add_kube();
                 kube_mode = self.selected_kube;
+                winrm_mode = None;
             }
         });
         if self.kube_slots.is_empty() {
@@ -3555,6 +3572,7 @@ impl LauncherApp {
                 ui.horizontal(|ui| {
                     if ui.radio(kube_mode == Some(i), "").clicked() {
                         kube_mode = Some(i);
+                        winrm_mode = None;
                     }
                     ui.label(if slot.name.trim().is_empty() {
                         "(no name)"
@@ -3579,8 +3597,51 @@ impl LauncherApp {
                 kube_mode = self.selected_kube;
             }
         }
-        self.target_mode = mode;
-        self.selected_kube = kube_mode;
+
+        // WinRM targets (#711): picked here, edited in config.toml.
+        ui.label(format!("Windows — WinRM ({}):", self.winrm_targets.len()));
+        if self.winrm_targets.is_empty() {
+            ui.label(
+                egui::RichText::new("  (add [[winrm_targets]] to config.toml)").weak(),
+            );
+        }
+        for (i, target) in self.winrm_targets.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if ui.radio(winrm_mode == Some(i), "").clicked() {
+                    winrm_mode = Some(i);
+                }
+                ui.label(target.name.as_str());
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}@{}:{}",
+                        target.username, target.host, target.port
+                    ))
+                    .weak(),
+                );
+            });
+        }
+        self.set_target_selection(mode, kube_mode, winrm_mode);
+    }
+
+    /// Store the selector's choice, keeping the three kinds exclusive: a
+    /// WinRM pick leaves no SSH or cluster selection behind (#711).
+    fn set_target_selection(&mut self, mode: usize, kube: Option<usize>, winrm: Option<usize>) {
+        let winrm = winrm.filter(|i| *i < self.winrm_targets.len());
+        if winrm.is_some() {
+            self.target_mode = 0;
+            self.selected_kube = None;
+        } else {
+            self.target_mode = mode;
+            self.selected_kube = kube;
+        }
+        self.selected_winrm = winrm;
+    }
+
+    /// Name of the selected WinRM target (#711), if any.
+    fn selected_winrm_name(&self) -> Option<String> {
+        self.selected_winrm
+            .and_then(|i| self.winrm_targets.get(i))
+            .map(|target| target.name.clone())
     }
 
     fn render_ssh_fields(&mut self, ui: &mut egui::Ui) {
@@ -5815,6 +5876,10 @@ impl LauncherApp {
         if let Some(snapshot) = &kube {
             target = snapshot.target.clone();
         }
+        let winrm = self.selected_winrm_name();
+        if let Some(name) = &winrm {
+            target = name.clone();
+        }
 
         let settings = Settings {
             model: p.model.clone(), api_base_url: p.api_base_url.clone(),
@@ -5941,6 +6006,7 @@ impl LauncherApp {
             ssh,
             kube,
             kube_clusters: Some(kube_clusters),
+            winrm,
             model: p.model.clone(), api_base_url: p.api_base_url.clone(),
             api_key: sanitize_secret_clipboard(&p.api_key), session_id,
             temperature: p.temperature.clone(), extra_body: p.extra_body.clone(),
@@ -6202,6 +6268,8 @@ pub fn run_launcher(config: &Config) {
             0
         },
         selected_kube,
+        selected_winrm: None,
+        winrm_targets: config.winrm_targets.clone(),
         ssh_slots,
         kube_slots,
         next_kube_slot_id,
@@ -6316,7 +6384,7 @@ mod tests {
 
     #[test]
     fn launch_config_serialization_excludes_secrets() {
-        let cfg = LaunchConfig {
+        let cfg = LaunchConfig { winrm: None,
             target: "ssh".into(),
             ssh: Some(SshConnection {
                 host: "10.0.0.5".into(),
@@ -6385,7 +6453,7 @@ mod tests {
             default_namespace: Some("shop".into()),
             ..filar_core::KubeCluster::default()
         };
-        let cfg = LaunchConfig {
+        let cfg = LaunchConfig { winrm: None,
             target: "prod-eu".into(),
             ssh: None,
             kube: Some(filar_core::KubeSessionSnapshot {
@@ -6507,7 +6575,7 @@ mod tests {
         // Regression: SshAuth::Password { password: None } must NOT emit a
         // `"password":` key, otherwise load_pending_launch() mistakes the file
         // for an old-format plaintext-secret payload and deletes it (#258).
-        let cfg = LaunchConfig {
+        let cfg = LaunchConfig { winrm: None,
             target: "ssh".into(),
             ssh: None,
             kube: None,
@@ -6612,7 +6680,7 @@ mod tests {
     fn pending_launch_carries_max_tokens_and_top_p_to_the_tui() {
         // The handoff file is what the TUI actually reads (#255), so the
         // values have to arrive there, not only in settings.json.
-        let cfg = LaunchConfig {
+        let cfg = LaunchConfig { winrm: None,
             target: "local".into(),
             ssh: None,
             kube: None,
@@ -6865,7 +6933,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_config_round_trips_arbiter_profile() {        let cfg = LaunchConfig {
+    fn launch_config_round_trips_arbiter_profile() {        let cfg = LaunchConfig { winrm: None,
             target: "local".into(),
             ssh: None,
             kube: None,
@@ -7574,6 +7642,8 @@ mod tests {
         let (log_check_tx, log_check_rx) = std::sync::mpsc::channel();
         let (sp_check_tx, sp_check_rx) = std::sync::mpsc::channel();
         LauncherApp {
+            selected_winrm: None,
+            winrm_targets: Vec::new(),
             sessions: vec![meta],
             selected_session: None,
             target_mode: 0,
@@ -9151,6 +9221,48 @@ host_key_policy = \"strict\"
     }
 
     #[test]
+    fn winrm_selection_excludes_ssh_and_clusters() {
+        let mut app = make_app(make_meta(None, None, None, None));
+        app.winrm_targets = vec![filar_core::WinrmTarget {
+            name: "dc01".into(),
+            host: "dc01.corp".into(),
+            username: "admin".into(),
+            ..filar_core::WinrmTarget::default()
+        }];
+        app.set_target_selection(1, Some(0), Some(0));
+        assert_eq!(app.selected_winrm_name().as_deref(), Some("dc01"));
+        assert_eq!(app.target_mode, 0, "no SSH host is launched with a WinRM pick");
+        assert_eq!(app.selected_kube, None, "no cluster is launched with a WinRM pick");
+
+        app.set_target_selection(1, None, None);
+        assert_eq!(app.selected_winrm_name(), None);
+        assert_eq!(app.target_mode, 1);
+
+        app.set_target_selection(0, None, Some(5));
+        assert_eq!(app.selected_winrm, None, "an out-of-range row selects nothing");
+    }
+
+    #[test]
+    fn launch_config_without_winrm_field_still_loads() {
+        let cfg = LaunchConfig { winrm: Some("dc01".into()),
+            target: "dc01".into(), ssh: None, kube: None, kube_clusters: None,
+            model: String::new(), api_base_url: String::new(), api_key: String::new(),
+            session_id: None, temperature: String::new(), extra_body: String::new(),
+            selected_profile: None, key_env: String::new(), save_dir: None,
+            profiles: Vec::new(), ssh_targets: Vec::new(), arbiter_profile: None,
+            host_groups: None, risk_scorer: None, log_sources: None,
+            secret_provider: None, audit: None,
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: LaunchConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.winrm.as_deref(), Some("dc01"));
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value.as_object_mut().unwrap().remove("winrm");
+        let old: LaunchConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(old.winrm, None, "a pre-#711 handoff is not a WinRM launch");
+    }
+
+    #[test]
     fn validate_launch_refuses_duplicate_group_names() {
         let mut app = make_app(make_meta(None, None, None, None));
         app.host_groups = vec![group_draft("prod", "prod"), group_draft("prod", "work")];
@@ -9248,7 +9360,7 @@ host_key_policy = \"strict\"
         })
         .unwrap();
         assert!(toml_text.contains("[risk_scorer]") && !toml_text.contains("SECRET"), "{toml_text}");
-        let launch = LaunchConfig {
+        let launch = LaunchConfig { winrm: None,
             target: "local".into(),
             ssh: None,
             kube: None,
@@ -9369,7 +9481,7 @@ host_key_policy = \"strict\"
         };
         let toml_text = toml::to_string_pretty(&config).unwrap();
         assert!(toml_text.contains("[[log_sources]]") && !toml_text.contains("SECRET-LOG-KEY"), "{toml_text}");
-        let launch = LaunchConfig {
+        let launch = LaunchConfig { winrm: None,
             target: "local".into(),
             ssh: None,
             kube: None,
@@ -9692,7 +9804,7 @@ host_key_policy = \"strict\"
     #[test]
     fn pending_launch_carries_the_secret_provider_choice_without_secrets() {
         let choice = secret_draft().to_launch().unwrap();
-        let launch = LaunchConfig {
+        let launch = LaunchConfig { winrm: None,
             target: "local".into(),
             ssh: None,
             kube: None,
@@ -9942,7 +10054,7 @@ host_key_policy = \"strict\"
         assert!(text.contains("[audit]"), "{text}");
         assert!(text.contains("enabled = true"), "{text}");
 
-        let launch = LaunchConfig {
+        let launch = LaunchConfig { winrm: None,
             target: "local".into(),
             ssh: None, kube: None, kube_clusters: None,
             model: "m".into(), api_base_url: String::new(), api_key: String::new(),

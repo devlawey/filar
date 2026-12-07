@@ -15258,3 +15258,51 @@ PowerShell это алиасы `Get-Content`/`Get-ChildItem` с POSIX-опция
 `-LiteralPath`; на живом хосте это не проверено. Пути с `'` ломают
 POSIX-кавычки в любом случае. Нужны PowerShell-формы этих инструментов.
 
+
+## 2026-12-07 — #711: вкладка WinRM в TUI (веха 3.4.0)
+
+**Сделано.**
+- Вкладка WinRM идёт тем же путём, что SSH: `Ctrl+O` (раздел «windows —
+  winrm» после групп, плоские индексы `1 + ssh + kube + groups + i`, поиск
+  по имени/хосту/учётке/тегам, фильтр тегов), `--target winrm/<имя>` или
+  голое имя, лаунчер (read-only список `[[winrm_targets]]` из config.toml,
+  в handoff уходит только имя — `LaunchConfig::winrm`). Повторный выбор —
+  переподключение.
+- Runner: ветка WinRM в Ctrl+O-задаче строит `WinrmExecutor`, оборачивает
+  `ReadOnlyExecutor::powershell` для цели из read-only/canary группы
+  (`filar_core::is_read_only_winrm_target` — то же правило тегов, что для
+  SSH), подменяет executor вкладки и шлёт `TransportChanged { winrm: Some }`.
+  Неразвёрнутый executor держится в `ExecutorEntry::winrm_exec`: шелл
+  удаляется (`close()`) при уходе на другую цель и закрытии вкладки.
+  Источник пароля — env / keyring / цепочка `[secret_provider]` по
+  `password_source`; без цепочки `secret_provider` — понятная ошибка.
+- Агент во вкладке — `winrm_mode(info)`; `!команда` — с PowerShell-
+  синтаксисом секретов. `read_file`/`list_dir` на WinRM —
+  `Get-Content -LiteralPath` / `Get-ChildItem -Force -LiteralPath`
+  (`tools::parse_tool_call_powershell`, кавычки PowerShell с удвоением и
+  типографских `'`). Обе формы проходят read-only allow-list PowerShell.
+- Отказы: `Ctrl+T` (нет PTY) и `Ctrl+G` (нет SFTP) — с тем, что делать
+  вместо. Статус-бар: `имя · учётка@хост:порт · Windows [· read-only] [теги]`.
+  Теги цели складываются в `[[tag_policies]]` до подключения (pending floor)
+  и после. Аудит: `kind = "winrm"`, host — строка подключения.
+- Сессия хранит только имя цели (`Session::winrm`, serde default); F3 и
+  `--session` переподключаются через тот же Ctrl+O-путь, пропавшая цель —
+  ошибка в ленте.
+
+**Решения.** Подключение ленивое (`WinrmExecutor` открывает шелл первой
+командой): при выборе цели filar не шлёт на хост ничего без подтверждения,
+поэтому «подключено» в ленте сказано честно — сессия откроется с первой
+командой. Переход WinRM → кластер оставляет WinRM-шелл до следующей смены
+цели или закрытия вкладки (кластерная вкладка executor не использует).
+
+**Контракты.** `CommandExecutor` и `LlmClient` не менялись. Новое:
+`Session::winrm`, `LaunchConfig::winrm`, `TuiConfig::{winrm_targets,
+initial_winrm}`, `TuiEvent::TransportChanged::winrm`,
+`is_read_only_winrm_target`, `tools::parse_tool_call_powershell`. `filar-tui`
+включает фичу `winrm` у `filar-transport`.
+
+**Не проверено.** Прогон бинарника против живой Windows-цели (подключение,
+команда с подтверждением, отказ Ctrl+T) в окружении агента невозможен — нет
+Windows-хоста и управления десктопом.
+
+**Дальше.** #777 — SSPI: прерываемая отмена и одно соединение на контекст.

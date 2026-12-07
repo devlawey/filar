@@ -74,6 +74,9 @@ pub enum TuiEvent {
         /// Optional alias to use for the status bar target_name.
         /// When set, overrides the ssh_info-derived name.
         alias: Option<String>,
+        /// `Some` when the tab now runs on a WinRM target (#711); `None`
+        /// for local and SSH.
+        winrm: Option<crate::app::WinrmTabState>,
     },
 
     /// A pending transport swap ended without changing the transport — the
@@ -196,6 +199,7 @@ mod tests {
             is_local: false,
             ssh_info: Some("root@10.0.0.5:22".into()),
             alias: None,
+            winrm: None,
         };
         if let TuiEvent::TransportChanged { session_id, is_local, ref ssh_info, .. } = event {
             assert_eq!(session_id, SessionId(42));

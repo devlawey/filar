@@ -33,7 +33,7 @@ pub use compaction::{
     DEFAULT_KEEP_TURNS,
 };
 pub use config::{
-    is_read_only_target, select_hosts_for_group, tag_policy_floor, target_matches_group,
+    is_read_only_target, is_read_only_winrm_target, select_hosts_for_group, tag_policy_floor, target_matches_group,
     validate_canary_hosts,
     AuditConfig, CanaryRequirement, CanarySettings, CommandConfirmMode, Config, HostGroup,
     HostGroupPolicy, HostKeyPolicy,

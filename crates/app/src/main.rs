@@ -273,15 +273,31 @@ enum CliTarget {
     Local,
     Ssh(filar_core::SshTarget),
     Kube(filar_core::KubeSessionSnapshot),
+    /// A `[[winrm_targets]]` entry, by name (#711).
+    Winrm(String),
 }
 
-/// Resolve `local`, an SSH target, or `cluster[/namespace]` for `--target`.
+/// Resolve `local`, an SSH target, `cluster[/namespace]`, or a WinRM target
+/// (`winrm/<name>` or its bare name) for `--target`.
 fn resolve_cli_target(config: &Config, value: &str) -> filar_core::Result<CliTarget> {
     if value == "local" {
         return Ok(CliTarget::Local);
     }
+    // `winrm/<name>` names the transport explicitly (#711); target names are
+    // unique across kinds, so the bare name below resolves the same target.
+    if let Some(name) = value.strip_prefix("winrm/") {
+        return match config.winrm_target(name) {
+            Some(target) => Ok(CliTarget::Winrm(target.name.clone())),
+            None => Err(CoreError::Other(format!(
+                "WinRM target '{name}' not found in [[winrm_targets]]"
+            ))),
+        };
+    }
     if let Some(target) = config.ssh_target(value) {
         return Ok(CliTarget::Ssh(target.clone()));
+    }
+    if let Some(target) = config.winrm_target(value) {
+        return Ok(CliTarget::Winrm(target.name.clone()));
     }
     // `cluster[/namespace[/pod-or-selector]]`; a pod part opens a pod tab
     // (#565): a name, or a label selector when it contains `=`.
@@ -327,7 +343,7 @@ fn resolve_cli_target(config: &Config, value: &str) -> filar_core::Result<CliTar
         }));
     }
     Err(CoreError::Other(format!(
-        "Target '{value}' not found in [[ssh_targets]] or [[kube_clusters]]"
+        "Target '{value}' not found in [[ssh_targets]], [[kube_clusters]] or [[winrm_targets]]"
     )))
 }
 
@@ -845,6 +861,10 @@ async fn run() -> anyhow::Result<()> {
     let mut launch_log_sources: Option<Vec<filar_core::LogSourceConfig>> = None;
     // The launcher's `[audit]` section (#699); `None` = not said → config.toml.
     let mut launch_audit: Option<filar_core::AuditConfig> = None;
+    // A WinRM target to open the first tab on (#711), from `--target` or
+    // the launcher, by configured name. The tab starts on a local
+    // placeholder executor; the TUI swaps in the WinRM one at start-up.
+    let mut launch_winrm: Option<String> = None;
 
     // ── Determine launch parameters ──────────────────────────────────
     // When no CLI args, check for pending launch from a previous GUI
@@ -962,6 +982,7 @@ async fn run() -> anyhow::Result<()> {
                 launch_risk_scorer = launch.risk_scorer.clone();
                 launch_log_sources = launch.log_sources.clone();
                 launch_audit = launch.audit.clone();
+                launch_winrm = launch.winrm.clone();
                 (
                     target_name,
                     launch.session_id,
@@ -1016,6 +1037,10 @@ async fn run() -> anyhow::Result<()> {
                 CliTarget::Local => (target, None, None),
                 CliTarget::Ssh(ssh) => (ssh.name.clone(), Some(ssh), None),
                 CliTarget::Kube(snapshot) => (snapshot.target.clone(), None, Some(snapshot)),
+                CliTarget::Winrm(name) => {
+                    launch_winrm = Some(name.clone());
+                    (name, None, None)
+                }
             };
 
         (
@@ -1146,7 +1171,7 @@ async fn run() -> anyhow::Result<()> {
         } else {
             ssh
         }
-    } else if target_name == "local" || launch_kube.is_some() {
+    } else if target_name == "local" || launch_kube.is_some() || launch_winrm.is_some() {
         info!("initialising local command executor");
         Arc::new(
             LocalExecutor::with_timeout(command_timeout)
@@ -1180,6 +1205,8 @@ async fn run() -> anyhow::Result<()> {
         fleet: Option<filar_core::Session>,
         /// Cluster identity is resolved again from the current configuration (#575).
         kube: Option<filar_core::KubeSessionSnapshot>,
+        /// WinRM target name, resolved again from the configuration (#711).
+        winrm: Option<String>,
     }
     let loaded = if let Some(ref sid) = session_id {
         info!(session_id = %sid, "loading session");
@@ -1208,6 +1235,7 @@ async fn run() -> anyhow::Result<()> {
                         confirm_mode: session.confirm_mode,
                         fleet: None,
                         kube: session.kube,
+                        winrm: session.winrm,
                     }
                 }
                 Ok(None) => {
@@ -1280,6 +1308,8 @@ async fn run() -> anyhow::Result<()> {
         initial_group: cli_group,
         initial_fleet: loaded.fleet,
         initial_kube: launch_kube.or(loaded.kube),
+        winrm_targets: config.winrm_targets.clone(),
+        initial_winrm: launch_winrm.or(loaded.winrm),
         llm_profile: default_profile_name.clone(),
         initial_messages: loaded.messages,
         initial_input_history: loaded.input_history,
@@ -1458,6 +1488,31 @@ mod tests {
         assert!(resolve_cli_target(&config, "missing").is_err());
         assert!(resolve_cli_target(&config, "prod-eu/").is_err());
         assert!(resolve_cli_target(&config, "prod-eu/Shop").is_err());
+    }
+
+    /// `--target winrm/<name>` and the bare name both open a WinRM tab
+    /// (#711); an unknown `winrm/` name is an error, not a cluster lookup.
+    #[test]
+    fn cli_target_resolves_a_winrm_target() {
+        let config = filar_core::Config {
+            winrm_targets: vec![filar_core::WinrmTarget {
+                name: "dc01".into(),
+                host: "dc01.corp".into(),
+                username: "admin".into(),
+                ..filar_core::WinrmTarget::default()
+            }],
+            ..filar_core::Config::default()
+        };
+        for value in ["winrm/dc01", "dc01"] {
+            match resolve_cli_target(&config, value).unwrap() {
+                CliTarget::Winrm(name) => assert_eq!(name, "dc01"),
+                _ => panic!("expected a WinRM target for {value}"),
+            }
+        }
+        let missing = resolve_cli_target(&config, "winrm/dc02")
+            .err()
+            .expect("an unknown WinRM name is an error");
+        assert!(missing.to_string().contains("[[winrm_targets]]"), "{missing}");
     }
 
     /// `cluster/namespace/pod` opens a pod tab; a part with `=` is a label

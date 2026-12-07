@@ -277,6 +277,16 @@ pub fn session_target(session: &Session, ssh_targets: &[filar_core::SshTarget]) 
             tags: kube.target.tags.clone(),
         };
     }
+    // A WinRM tab journals like an SSH host (#711): its configured name,
+    // its connection line and its tags.
+    if let Some(winrm) = &session.winrm {
+        return AuditTarget {
+            kind: "winrm".into(),
+            name: winrm.target.name.clone(),
+            host: Some(winrm.info()),
+            tags: winrm.target.tags.clone(),
+        };
+    }
     if let Some(info) = &session.ssh_info {
         let tags = ssh_targets
             .iter()

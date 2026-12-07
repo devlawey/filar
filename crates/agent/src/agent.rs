@@ -1512,7 +1512,14 @@ impl Agent {
                 .await;
         }
         // Parse the tool call.
-        let parsed = match tools::parse_tool_call(&tc.id, &tc.name, &tc.arguments) {
+        // A WinRM target reads files and lists directories with cmdlets
+        // (#711), not the POSIX `cat` / `ls -la`.
+        let parsed = if self.winrm {
+            tools::parse_tool_call_powershell(&tc.id, &tc.name, &tc.arguments)
+        } else {
+            tools::parse_tool_call(&tc.id, &tc.name, &tc.arguments)
+        };
+        let parsed = match parsed {
             Ok(p) => p,
             Err(e) => {
                 warn!(tool = %tc.name, error = %e, "failed to parse tool call");
@@ -3537,6 +3544,34 @@ mod tests {
         let sent = executor.last_command.lock().unwrap().clone();
         assert!(sent.starts_with("$FILAR_SECRET_1 = 'pw-710'; $env:FILAR_SECRET_1 = 'pw-710'"), "{sent}");
         assert!(!sent.contains("export"), "no POSIX prelude on WinRM: {sent}");
+    }
+
+    #[tokio::test]
+    async fn winrm_agent_reads_files_and_lists_dirs_with_cmdlets() {
+        for (tool, expected) in [
+            ("read_file", "Get-Content -LiteralPath 'C:\\Logs\\app.log'"),
+            ("list_dir", "Get-ChildItem -Force -LiteralPath 'C:\\Logs\\app.log'"),
+        ] {
+            let call = ChatResponse::tool_calls("", vec![ToolCall {
+                id: "call_1".into(),
+                name: tool.into(),
+                arguments: serde_json::json!({ "path": "C:\\Logs\\app.log" }),
+            }]);
+            let executor =
+                Arc::new(MockExecutor { last_command: std::sync::Mutex::new(String::new()) });
+            let agent = Agent::builder()
+                .llm(Arc::new(MockLlm::new(vec![call, ChatResponse::text("ok")])))
+                .executor(executor.clone())
+                .confirmer(Arc::new(MockConfirmer { approve: true }))
+                .confirm_mode(CommandConfirmMode::Never)
+                .winrm_mode(None)
+                .build()
+                .unwrap();
+            agent.run("go", &[]).await.unwrap();
+            let sent = executor.last_command.lock().unwrap().clone();
+            assert!(sent.contains(expected), "{tool} on WinRM sent: {sent}");
+            assert!(!sent.contains("cat ") && !sent.contains("ls -la"), "{sent}");
+        }
     }
 
     #[tokio::test]
