@@ -81,6 +81,10 @@ struct Shared {
     /// each client has its own, so a cleanup on a fresh connection shows a
     /// SessionId the Create did not use (#777).
     session_ids: Vec<(&'static str, String)>,
+    /// Every (shell, WSMan command id) the server issued. A Signal may come
+    /// late, over a cleanup connection, for a command of a shell that is
+    /// still live while the next session already runs (#777).
+    issued_commands: Vec<(uuid::Uuid, uuid::Uuid)>,
 }
 
 /// Per-operation fault injection.
@@ -671,6 +675,16 @@ fn validate_operation(request: &str, shared: &Shared, operation: &str) -> Result
     // against the stored WSMan command id. A Receive without one is a pool
     // Receive and stays valid.
     match body_command_id(request) {
+        // A Signal addresses a command this live shell was issued, possibly
+        // an earlier one: cleanup after a stop runs on its own connection
+        // and may arrive after the next session started (#777).
+        Some(value) if operation == "Signal" => {
+            let issued = uuid::Uuid::parse_str(&value)
+                .is_ok_and(|id| shared.issued_commands.contains(&(shell, id)));
+            if !issued {
+                return Err(format!("Signal: CommandId {value} was not issued to shell {shell}"));
+            }
+        }
         Some(value) if operation != "Command" => {
             if uuid::Uuid::parse_str(&value).ok() != shared.command_id || shared.command_id.is_none() {
                 return Err(format!("{operation}: CommandId {value} != {:?}", shared.command_id));
@@ -738,6 +752,11 @@ fn handle_command(request: &str, shared: &Arc<Mutex<Shared>>) -> uuid::Uuid {
     let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
     let command_id = uuid::Uuid::new_v4();
     guard.command_id = Some(command_id);
+    if let Some(shell) = header_selector(request, "ShellId")
+        .and_then(|value| uuid::Uuid::parse_str(&value).ok())
+    {
+        guard.issued_commands.push((shell, command_id));
+    }
     guard.signalled = false;
     if let Some((message_type, _rpid, pid, payload, complete)) = parse_command_line_payload(request) {
         if message_type == protocol::MT_CREATE_PIPELINE {
