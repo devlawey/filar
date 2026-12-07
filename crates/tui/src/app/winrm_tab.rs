@@ -300,6 +300,11 @@ mod tests {
             b,
             ChatBlock::Error(text) if text.contains("'gone' from the saved session is not configured")
         )));
+        assert_eq!(
+            app.connecting.as_deref(),
+            Some("test"),
+            "a failed swap gives back the label of the host the tab still runs on"
+        );
     }
 
     /// Until the WinRM executor is swapped in — at start-up the tab still

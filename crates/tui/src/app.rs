@@ -4053,7 +4053,8 @@ impl App {
                     "WinRM target '{name}' from the saved session is not configured in \
                      [[winrm_targets]]; the tab switches to local"
                 ));
-                self.target_name = session.target.clone();
+                // `select_host` keeps the current label to give back if the
+                // swap fails: it must name the host the tab still runs on.
                 self.leave_remote_for_local();
             }
             return;
