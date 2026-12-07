@@ -776,10 +776,19 @@ feature `winrm`); wire formats verified against the `pypsrp` source.
   no network I/O). Sequence numbers are strict, and every sealed response —
   a Signal's included — advances the receive sequence (for NTLM, the RC4
   keystream), so no sealed response may be discarded undecrypted. Every
-  request, Signal too, therefore holds the context mutex for the full round
-  trip; a Signal on a sealed session waits for the in-flight Receive, whose
-  `OperationTimeout` is capped at 20 s. Basic has no per-session state and
-  sends a Signal concurrently. An unencrypted response to a sealed request,
+  request therefore holds the context mutex for the full round trip. A
+  cancel does not queue behind the in-flight Receive (#777): the run drops
+  that Receive, the session is retired at once (its sealed reply can never
+  reach a live session), and Signal + Delete go over a newly authenticated
+  client — a WinRM shell belongs to the user, not to the connection that
+  created it. The cancel returns locally at once instead of after up to
+  20 s of `OperationTimeout` plus 15 s of HTTP slack; stopping on the host
+  is best effort and follows within one fresh authentication. The cleanup
+  authenticates with the password the session opened with (kept zeroized
+  in memory), so a password source that stopped answering does not block
+  it. If that authentication fails, neither Signal nor Delete is sent and
+  the shell lives until the server's idle timeout; if the Signal fails,
+  the Delete is still attempted. Both outcomes are logged. An unencrypted response to a sealed request,
   or any 200/500 reply while the handshake is incomplete, is rejected.
 - **Faults are HTTP 500.** WSMan returns SOAP faults with status 500, the
   benign Receive operation timeout (`2150858793`) included; on sealed
@@ -792,6 +801,14 @@ feature `winrm`); wire formats verified against the `pypsrp` source.
   future, a client-side timeout) can leave a sealed session out of step with
   the server, so such a session is retired: its shell is deleted best-effort
   and the next command opens a new one.
+- **One connection per session (#777).** pypsrp and pywinrm keep one HTTP
+  connection per session; Windows may bind an authenticated SSPI context to
+  the TCP connection, so a request on a second connection could get a 401.
+  A session's requests are sequential, and the client keeps at most one idle
+  connection (`pool_max_idle_per_host(1)`). Whether the server really binds
+  the context is not verified on a live host yet: the manual check sends
+  parallel and sequential requests over HTTP+NTLM (and Kerberos) and reuses
+  connections.
 - **Status record.** Commands run as an Invoke-Expression wrapper that ends
   with a single line `__FILAR_<uuid>__<base64(ok|exit|cwd)>__END__`; the
   client strips that record from stdout and uses it for cwd/exit semantics.

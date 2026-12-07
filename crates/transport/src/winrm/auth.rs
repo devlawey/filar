@@ -15,9 +15,10 @@
 //! mutex. A sealed request holds it for the full round trip, including the
 //! decryption of the response: every sealed response advances the receive
 //! sequence (for NTLM, the RC4 keystream), so no response — a Signal's
-//! included — may be dropped undecrypted. A cancellation Signal therefore
-//! queues behind an in-flight Receive (the mutex is FIFO); the caller bounds
-//! that wait by giving each Receive a short WSMan `OperationTimeout`.
+//! included — may be dropped undecrypted. A cancellation therefore never
+//! sends its Signal through the session's context (#777): the run abandons
+//! its Receive, the session is retired, and Signal and Delete go over a new
+//! `AuthSession` on a connection of their own.
 //!
 //! Basic carries no per-session state: its requests never take the mutex,
 //! so a Signal over Basic goes out while a Receive is still pending.
