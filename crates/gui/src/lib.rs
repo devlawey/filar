@@ -3416,6 +3416,20 @@ impl LauncherApp {
                 self.clear_error();
             }
         }
+        // A WinRM pick made before belongs to no saved session (review of
+        // #711); a saved WinRM tab selects its own target again.
+        self.selected_winrm = None;
+        if let Some(name) = meta.winrm.as_deref() {
+            match self.winrm_targets.iter().position(|t| t.name == name) {
+                Some(i) => {
+                    self.set_target_selection(0, None, Some(i));
+                    self.clear_error();
+                }
+                None => self.set_other_error(format!(
+                    "WinRM target '{name}' from this session is not in config.toml. Select a target manually."
+                )),
+            }
+        }
     }
 
     fn render_target_selector(&mut self, ui: &mut egui::Ui) {
@@ -7634,6 +7648,7 @@ mod tests {
             api_base_url: api_base_url.map(str::to_string),
             preview: "hi".into(),
             fleet_group: None,
+            winrm: None,
         }
     }
 
@@ -9240,6 +9255,24 @@ host_key_policy = \"strict\"
 
         app.set_target_selection(0, None, Some(5));
         assert_eq!(app.selected_winrm, None, "an out-of-range row selects nothing");
+    }
+
+    #[test]
+    fn selecting_a_saved_session_replaces_a_previous_winrm_pick() {
+        let mut app = make_app(make_meta(None, None, None, None));
+        app.winrm_targets = vec![
+            filar_core::WinrmTarget { name: "dc01".into(), host: "dc01".into(), username: "a".into(), ..Default::default() },
+            filar_core::WinrmTarget { name: "fs01".into(), host: "fs01".into(), username: "a".into(), ..Default::default() },
+        ];
+        app.set_target_selection(0, None, Some(0));
+        // A local session: the earlier WinRM pick must not ride along.
+        app.on_session_selected(0);
+        assert_eq!(app.selected_winrm, None);
+        // A WinRM session selects its own target.
+        app.sessions[0].winrm = Some("fs01".into());
+        app.on_session_selected(0);
+        assert_eq!(app.selected_winrm_name().as_deref(), Some("fs01"));
+        assert_eq!(app.target_mode, 0);
     }
 
     #[test]

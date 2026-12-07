@@ -612,9 +612,11 @@ pub async fn execute_tool_call_with_meta(
 }
 
 /// [`parse_tool_call`] for a PowerShell target (#711): `read_file` and
-/// `list_dir` become `Get-Content -LiteralPath` and
-/// `Get-ChildItem -Force -LiteralPath` instead of the POSIX `cat` and
-/// `ls -la`, with the path quoted for PowerShell. Every other tool is parsed
+/// `list_dir` become `Get-Content -Raw -LiteralPath` and
+/// `Get-ChildItem -Force -LiteralPath … | Out-String -Width 4096` instead of
+/// the POSIX `cat` and `ls -la`, with the path quoted for PowerShell. Both
+/// return one string with its line breaks: WinRM delivers each pipeline
+/// object separately, without a separator. Every other tool is parsed
 /// exactly as [`parse_tool_call`] does.
 pub fn parse_tool_call_powershell(
     id: &str,
@@ -625,11 +627,13 @@ pub fn parse_tool_call_powershell(
     let path = arguments.get("path").and_then(serde_json::Value::as_str);
     match (parsed.kind, path) {
         (ToolKind::ReadFile, Some(path)) => {
-            parsed.command = format!("Get-Content -LiteralPath {}", powershell_quote(path));
+            parsed.command = format!("Get-Content -Raw -LiteralPath {}", powershell_quote(path));
         }
         (ToolKind::ListDir, Some(path)) => {
-            parsed.command =
-                format!("Get-ChildItem -Force -LiteralPath {}", powershell_quote(path));
+            parsed.command = format!(
+                "Get-ChildItem -Force -LiteralPath {} | Out-String -Width 4096",
+                powershell_quote(path)
+            );
         }
         _ => {}
     }
@@ -814,14 +818,17 @@ mod tests {
             &serde_json::json!({"path": "C:\\Logs\\it's.log"}),
         )
         .unwrap();
-        assert_eq!(read.command, "Get-Content -LiteralPath 'C:\\Logs\\it''s.log'");
+        assert_eq!(read.command, "Get-Content -Raw -LiteralPath 'C:\\Logs\\it''s.log'");
         let list = parse_tool_call_powershell(
             "2",
             TOOL_LIST_DIR,
             &serde_json::json!({"path": "C:\\Program Files"}),
         )
         .unwrap();
-        assert_eq!(list.command, "Get-ChildItem -Force -LiteralPath 'C:\\Program Files'");
+        assert_eq!(
+            list.command,
+            "Get-ChildItem -Force -LiteralPath 'C:\\Program Files' | Out-String -Width 4096"
+        );
         let run = parse_tool_call_powershell(
             "3",
             TOOL_RUN_COMMAND,
@@ -840,8 +847,8 @@ mod tests {
     #[test]
     fn powershell_forms_pass_the_read_only_allow_list() {
         for command in [
-            "Get-Content -LiteralPath 'C:\\Windows\\win.ini'",
-            "Get-ChildItem -Force -LiteralPath 'C:\\Program Files'",
+            "Get-Content -Raw -LiteralPath 'C:\\Windows\\win.ini'",
+            "Get-ChildItem -Force -LiteralPath 'C:\\Program Files' | Out-String -Width 4096",
         ] {
             assert!(
                 filar_transport::readonly_powershell::check_read_only_powershell(command).is_ok(),

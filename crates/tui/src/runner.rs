@@ -452,9 +452,18 @@ struct ExecutorEntry {
 
 /// Close the WinRM shell a tab is leaving (#711), off the event loop: the
 /// Delete is a network round trip and must not hold up the swap.
+///
+/// A command still running (a `!command` in a tab being closed) holds the
+/// executor, and `close()` would fail at once and leave the shell open
+/// (review of #711). The running command is cancelled first: a cancel stops
+/// it, retires its session and deletes its shell itself; on an idle
+/// executor it is a no-op and `close()` deletes the shell.
 async fn release_winrm(slot: &tokio::sync::RwLock<Option<filar_transport::WinrmExecutor>>) {
     if let Some(previous) = slot.write().await.take() {
         tokio::spawn(async move {
+            if let Err(error) = CommandExecutor::cancel(&previous).await {
+                debug!(error = %error, "cancelling a WinRM command on release failed");
+            }
             if let Err(error) = previous.close().await {
                 debug!(error = %error, "closing a WinRM shell failed");
             }

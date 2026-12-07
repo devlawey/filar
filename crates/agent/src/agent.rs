@@ -3549,8 +3549,11 @@ mod tests {
     #[tokio::test]
     async fn winrm_agent_reads_files_and_lists_dirs_with_cmdlets() {
         for (tool, expected) in [
-            ("read_file", "Get-Content -LiteralPath 'C:\\Logs\\app.log'"),
-            ("list_dir", "Get-ChildItem -Force -LiteralPath 'C:\\Logs\\app.log'"),
+            ("read_file", "Get-Content -Raw -LiteralPath 'C:\\Logs\\app.log'"),
+            (
+                "list_dir",
+                "Get-ChildItem -Force -LiteralPath 'C:\\Logs\\app.log' | Out-String -Width 4096",
+            ),
         ] {
             let call = ChatResponse::tool_calls("", vec![ToolCall {
                 id: "call_1".into(),

@@ -297,6 +297,9 @@ pub struct SessionMeta {
     /// Group name when the session was a fleet dialogue (#442).
     #[serde(default)]
     pub fleet_group: Option<String>,
+    /// WinRM target name of a WinRM tab (#711).
+    #[serde(default)]
+    pub winrm: Option<String>,
 }
 
 impl From<&Session> for SessionMeta {
@@ -318,6 +321,7 @@ impl From<&Session> for SessionMeta {
             api_base_url: s.api_base_url.clone(),
             preview,
             fleet_group: s.fleet.as_ref().map(|f| f.group.clone()),
+            winrm: s.winrm.clone(),
         }
     }
 }

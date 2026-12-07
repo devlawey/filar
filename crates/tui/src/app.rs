@@ -4042,8 +4042,20 @@ impl App {
         }
         // A WinRM tab reconnects by its configured name (#711): host,
         // account and password are resolved again, never read from the file.
+        // A target gone from the config leaves the tab on no remote host:
+        // the restored conversation must not continue on the previous one
+        // (review of #711).
         if let Some(name) = session.winrm.as_deref() {
-            self.connect_winrm_by_name(name);
+            if self.winrm_targets.iter().any(|t| t.name == name) {
+                self.connect_winrm_by_name(name);
+            } else {
+                self.push_error(format!(
+                    "WinRM target '{name}' from the saved session is not configured in \
+                     [[winrm_targets]]; the tab switches to local"
+                ));
+                self.target_name = session.target.clone();
+                self.leave_remote_for_local();
+            }
             return;
         }
 
@@ -4087,6 +4099,11 @@ impl App {
             self.ssh_info = None;
             self.target_name = session.target.clone();
             self.sync_confirm_mode();
+            // A local session restored over a WinRM tab: the WinRM executor
+            // is swapped out and its shell deleted (review of #711).
+            if self.winrm.is_some() {
+                self.leave_remote_for_local();
+            }
         }
     }
 
@@ -16511,6 +16528,7 @@ mod tests {
             api_base_url: None,
             preview: String::new(),
             fleet_group: None,
+            winrm: None,
         }];
         app.session_select_visible = true;
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

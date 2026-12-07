@@ -70,6 +70,18 @@ impl App {
         1 + self.ssh_targets.len() + self.kube_clusters.len() + self.host_groups.len()
     }
 
+    /// Move the active tab to the local machine through the ordinary Ctrl+O
+    /// path, so the runner swaps the executor and deletes a WinRM shell
+    /// (review of #711). Used when a restore leaves the tab with no remote
+    /// target to run on.
+    pub(crate) fn leave_remote_for_local(&mut self) {
+        self.host_select_query.clear();
+        self.host_select_tag_filter = None;
+        self.host_select_for_panel = None;
+        self.host_select_index = 0;
+        self.select_host();
+    }
+
     /// Select the configured WinRM target `name` for the active tab, the way
     /// Ctrl+O does: `--target`, the launcher and a restored session use it.
     /// Unknown names are reported in the feed and change nothing.
@@ -272,18 +284,53 @@ mod tests {
     }
 
     #[test]
-    fn restored_winrm_session_with_a_removed_target_says_so() {
+    fn restored_winrm_session_with_a_removed_target_goes_local_and_says_so() {
         let mut app = app_with_winrm();
         let saved: filar_core::Session = serde_json::from_str(
             r#"{"id":"1","timestamp":"t","target":"gone","messages":[],"winrm":"gone"}"#,
         )
         .expect("a saved WinRM session parses");
         app.apply_loaded_session(saved);
-        assert!(!app.ctrl_o_needs_connect);
+        assert_eq!(
+            app.ctrl_o_selection,
+            Some(0),
+            "the tab leaves the previous host instead of continuing there"
+        );
         assert!(app.messages.iter().any(|b| matches!(
             b,
-            ChatBlock::Error(text) if text.contains("'gone' is not configured")
+            ChatBlock::Error(text) if text.contains("'gone' from the saved session is not configured")
         )));
+    }
+
+    /// Until the WinRM executor is swapped in — at start-up the tab still
+    /// holds the local placeholder — nothing is sent from the tab: the
+    /// general connecting gate covers WinRM too (review of #711).
+    #[test]
+    fn input_waits_while_the_winrm_target_is_swapped_in() {
+        let mut app = app_with_winrm();
+        app.connect_winrm_by_name("dc01");
+        assert!(app.connecting.is_some());
+        for text in ["!Get-Service", "что с дисками?"] {
+            app.input = text.into();
+            app.cursor_pos = text.chars().count();
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert_eq!(app.input, text, "the input stays for a retry");
+            assert!(!app.agent_running, "nothing is sent for {text}");
+            assert!(last_system(&app).starts_with("Still connecting to dc01"));
+        }
+    }
+
+    #[test]
+    fn restoring_a_local_session_over_a_winrm_tab_switches_it_to_local() {
+        let mut app = app_with_winrm();
+        connected(&mut app, 0);
+        let saved: filar_core::Session = serde_json::from_str(
+            r#"{"id":"1","timestamp":"t","target":"local","messages":[]}"#,
+        )
+        .expect("a saved local session parses");
+        app.apply_loaded_session(saved);
+        assert!(app.ctrl_o_needs_connect, "the runner swaps the WinRM executor out");
+        assert_eq!(app.ctrl_o_selection, Some(0), "to the local machine");
     }
 
     #[test]

@@ -285,13 +285,17 @@ fn resolve_cli_target(config: &Config, value: &str) -> filar_core::Result<CliTar
     }
     // `winrm/<name>` names the transport explicitly (#711); target names are
     // unique across kinds, so the bare name below resolves the same target.
+    // A cluster may itself be called `winrm`: without a WinRM target of that
+    // name, `winrm/<namespace>` stays the cluster form (review of #711).
     if let Some(name) = value.strip_prefix("winrm/") {
-        return match config.winrm_target(name) {
-            Some(target) => Ok(CliTarget::Winrm(target.name.clone())),
-            None => Err(CoreError::Other(format!(
+        if let Some(target) = config.winrm_target(name) {
+            return Ok(CliTarget::Winrm(target.name.clone()));
+        }
+        if config.kube_cluster("winrm").is_none() {
+            return Err(CoreError::Other(format!(
                 "WinRM target '{name}' not found in [[winrm_targets]]"
-            ))),
-        };
+            )));
+        }
     }
     if let Some(target) = config.ssh_target(value) {
         return Ok(CliTarget::Ssh(target.clone()));
@@ -1296,6 +1300,17 @@ async fn run() -> anyhow::Result<()> {
                 .map_err(|e| anyhow::anyhow!("secret prefetch task failed: {e}"))?;
         secret_provider_notes.extend(notes);
     }
+    // A restored session's cluster or WinRM target opens only when the launch
+    // named no remote target of its own (review of #711): `--target prod
+    // --session <id>` stays on `prod`, `--session <id>` alone reconnects
+    // where the session was. One remote transport is chosen at start-up.
+    let launch_names_remote =
+        ssh_target.is_some() || launch_kube.is_some() || launch_winrm.is_some();
+    let (saved_kube, saved_winrm) = if launch_names_remote {
+        (None, None)
+    } else {
+        (loaded.kube, loaded.winrm)
+    };
     let tui_config = TuiConfig {
         target_name: target_name.clone(),
         confirm_mode: loaded.confirm_mode.unwrap_or(config.confirm_mode),
@@ -1307,9 +1322,9 @@ async fn run() -> anyhow::Result<()> {
         host_groups,
         initial_group: cli_group,
         initial_fleet: loaded.fleet,
-        initial_kube: launch_kube.or(loaded.kube),
+        initial_kube: launch_kube.or(saved_kube),
         winrm_targets: config.winrm_targets.clone(),
-        initial_winrm: launch_winrm.or(loaded.winrm),
+        initial_winrm: launch_winrm.or(saved_winrm),
         llm_profile: default_profile_name.clone(),
         initial_messages: loaded.messages,
         initial_input_history: loaded.input_history,
@@ -1513,6 +1528,23 @@ mod tests {
             .err()
             .expect("an unknown WinRM name is an error");
         assert!(missing.to_string().contains("[[winrm_targets]]"), "{missing}");
+    }
+
+    /// A cluster called `winrm` keeps its `winrm/<namespace>` form when no
+    /// WinRM target matches the part after the slash (review of #711).
+    #[test]
+    fn winrm_prefix_falls_back_to_a_cluster_named_winrm() {
+        let config = filar_core::Config {
+            kube_clusters: vec![cluster("winrm", Some("default"))],
+            ..filar_core::Config::default()
+        };
+        match resolve_cli_target(&config, "winrm/shop").unwrap() {
+            CliTarget::Kube(snapshot) => {
+                assert_eq!(snapshot.target, "winrm");
+                assert_eq!(snapshot.namespace.as_deref(), Some("shop"));
+            }
+            _ => panic!("expected the cluster named winrm"),
+        }
     }
 
     /// `cluster/namespace/pod` opens a pod tab; a part with `=` is a label
