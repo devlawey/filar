@@ -567,6 +567,11 @@ pub(crate) enum HostSelectRow {
     /// `selection` is its flat index after local, SSH targets and clusters,
     /// so the existing local and SSH indices keep their meaning.
     Group { group: usize, selection: usize },
+    /// Non-selectable header of the WinRM section (#711).
+    WinrmHeader { count: usize },
+    /// WinRM target at `winrm_targets[target]` (#711). `selection` is its
+    /// flat index after every host group.
+    Winrm { target: usize, selection: usize },
 }
 
 impl HostSelectRow {
@@ -577,19 +582,22 @@ impl HostSelectRow {
         match self {
             HostSelectRow::Header { .. }
             | HostSelectRow::KubeHeader { .. }
-            | HostSelectRow::GroupsHeader { .. } => None,
+            | HostSelectRow::GroupsHeader { .. }
+            | HostSelectRow::WinrmHeader { .. } => None,
             HostSelectRow::EnterPod => Some(ENTER_POD_SELECTION),
             HostSelectRow::Local => Some(0),
             HostSelectRow::Target(i) => Some(i + 1),
-            HostSelectRow::Kube { selection, .. } | HostSelectRow::Group { selection, .. } => {
-                Some(*selection)
-            }
+            HostSelectRow::Kube { selection, .. }
+            | HostSelectRow::Group { selection, .. }
+            | HostSelectRow::Winrm { selection, .. } => Some(*selection),
         }
     }
 }
 
 pub mod pod_tab;
 pub mod runbook_replay;
+pub mod winrm_tab;
+pub use winrm_tab::WinrmTabState;
 pub use pod_tab::{DebugProposal, KubePodConnectRequest, KubePodListRequest, KubePodSelect, PodChoice};
 
 /// Flat Ctrl+O selection index of [`HostSelectRow::EnterPod`]: outside the
@@ -850,6 +858,9 @@ pub struct App {
     pub ssh_targets: Vec<filar_core::SshTarget>,
     /// Configured Kubernetes clusters, selectable via the Ctrl+O overlay (#575).
     pub kube_clusters: Vec<filar_core::KubeCluster>,
+    /// Configured WinRM targets, selectable via the Ctrl+O overlay (#711).
+    /// Their flat selection indices follow the host groups.
+    pub winrm_targets: Vec<filar_core::WinrmTarget>,
     /// Cluster connections and namespace discoveries awaiting the runner.
     pub pending_kube_connects: Vec<KubeConnectRequest>,
     /// Pod lists for the pod chooser, consumed by the runner (#565).
@@ -1159,6 +1170,9 @@ pub struct Session {
     pub ssh_info: Option<String>,
     /// Selected Kubernetes cluster and namespace; mutually exclusive with SSH (#575).
     pub kube: Option<KubeTabState>,
+    /// The WinRM target this tab runs on (#711); mutually exclusive with SSH
+    /// and Kubernetes. Set when the runner has swapped in its executor.
+    pub winrm: Option<WinrmTabState>,
     /// Last known working directory for the status bar (`None` = unknown).
     /// Local tabs start from the process cwd; SSH is filled from OSC 7,
     /// a POSIX `pwd` probe on Ctrl+T leave, or the SSH command marker `$PWD`.
@@ -1312,6 +1326,7 @@ impl App {
             key_checker: None,
             ssh_targets: Vec::new(),
             kube_clusters: Vec::new(),
+            winrm_targets: Vec::new(),
             pending_kube_connects: Vec::new(),
             pending_kube_pod_lists: Vec::new(),
             pending_kube_pod_connects: Vec::new(),
@@ -1672,6 +1687,7 @@ impl Session {
             awaiting_confirmation: false,
             ssh_info: None,
             kube: None,
+            winrm: None,
             cwd: local_cwd(),
             pty_prompt_cwd: None,
             llm_profile: None,
@@ -2886,6 +2902,9 @@ impl App {
         if let Some(kube) = &self.kube {
             return kube.target.tags.clone();
         }
+        if let Some(winrm) = &self.winrm {
+            return winrm.target.tags.clone();
+        }
         let Some(info) = self.ssh_info.as_deref() else {
             return Vec::new();
         };
@@ -2976,11 +2995,13 @@ impl App {
         // the full grouped list.
         self.host_select_query.clear();
         self.host_select_tag_filter = None;
-        if self.ssh_targets.is_empty() && self.kube_clusters.is_empty() {
+        if self.ssh_targets.is_empty()
+            && self.kube_clusters.is_empty()
+            && self.winrm_targets.is_empty()
+        {
             self.push_message(ChatBlock::System("No [[ssh_targets]] configured. Add targets in config.toml, then restart filar.\nSyntax: [[ssh_targets]] + name/host/user + [ssh_targets.auth] type = \"agent\"".into()));
         }
-        let list_size =
-            1 + self.ssh_targets.len() + self.kube_clusters.len() + self.host_groups.len();
+        let list_size = self.winrm_selection_base() + self.winrm_targets.len();
         // Derive current position from the active SSH target — or, in the
         // fleet layer, from the fleet's group (#432).
         let fleet_group = self.sessions[self.active].fleet.as_ref().and_then(|f| {
@@ -2995,6 +3016,12 @@ impl App {
                 .iter()
                 .position(|target| target.name == kube.target.name)
                 .map(|i| 1 + self.ssh_targets.len() + i)
+                .unwrap_or(0)
+        } else if let Some(winrm) = &self.winrm {
+            self.winrm_targets
+                .iter()
+                .position(|target| target.name == winrm.target.name)
+                .map(|i| self.winrm_selection_base() + i)
                 .unwrap_or(0)
         } else if let Some(ref info) = self.ssh_info {
             self.ssh_targets
@@ -3184,6 +3211,31 @@ impl App {
                 selection: base + group,
             }));
         }
+        // WinRM targets (#711): agent targets like clusters — never fleet
+        // hosts or file-panel sources (no SFTP over WinRM).
+        let winrm: Vec<usize> = self
+            .winrm_targets
+            .iter()
+            .enumerate()
+            .filter(|_| fleet.is_none() && !for_panel)
+            .filter(|(_, target)| {
+                tag.is_none_or(|tf| target.tags.iter().any(|t| t.eq_ignore_ascii_case(tf)))
+                    && (q.is_empty()
+                        || target.name.to_lowercase().contains(&q)
+                        || target.host.to_lowercase().contains(&q)
+                        || target.username.to_lowercase().contains(&q)
+                        || target.tags.iter().any(|t| t.to_lowercase().contains(&q)))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if !winrm.is_empty() {
+            rows.push(HostSelectRow::WinrmHeader { count: winrm.len() });
+            let base = self.winrm_selection_base();
+            rows.extend(winrm.into_iter().map(|target| HostSelectRow::Winrm {
+                target,
+                selection: base + target,
+            }));
+        }
         rows
     }
 
@@ -3314,13 +3366,15 @@ impl App {
             self.ctrl_o_pending_tags = None;
             self.ctrl_o_selection = None;
             self.ssh_info = None;
+            self.winrm = None;
             self.cwd = None;
             self.connecting = None;
             self.activate_kube_target(target);
             return;
         }
+        let winrm_base = self.winrm_selection_base();
         // A host group enters the fleet layer (#432).
-        if let Some(group) = idx.checked_sub(group_base) {
+        if let Some(group) = idx.checked_sub(group_base).filter(|_| idx < winrm_base) {
             if let Some(name) = self.host_groups.get(group).map(|g| g.name.clone()) {
                 self.enter_fleet(&name);
             }
@@ -3335,8 +3389,15 @@ impl App {
         }
         self.ctrl_o_selection = Some(idx);
 
+        // A WinRM target (#711) connects like an SSH host: the runner swaps
+        // the tab's executor and reports `TransportChanged`.
+        let winrm = idx
+            .checked_sub(winrm_base)
+            .and_then(|i| self.winrm_targets.get(i));
         let tags = if idx == 0 {
             Vec::new()
+        } else if let Some(target) = winrm {
+            target.tags.clone()
         } else {
             self.ssh_targets
                 .get(idx - 1)
@@ -3345,6 +3406,8 @@ impl App {
         };
         let alias = if idx == 0 {
             "~local".to_string()
+        } else if let Some(target) = winrm {
+            format!("~{}", target.name)
         } else {
             match self.ssh_targets.get(idx - 1) {
                 Some(t) => format!("~{}", t.name),
@@ -3440,6 +3503,7 @@ impl App {
         let connection_id = self.next_kube_id();
         self.target_name = target.name.clone();
         self.ssh_info = None;
+        self.winrm = None;
         self.cwd = None;
         self.kube = Some(KubeTabState {
             target: target.clone(),
@@ -3589,6 +3653,10 @@ impl App {
     pub fn open_file_panels(&mut self) {
         if self.kube.is_some() {
             self.refuse_kube_action(pod_tab::KUBE_POD_PANELS_REFUSAL);
+            return;
+        }
+        if self.in_winrm_tab() {
+            self.refuse_winrm_action(winrm_tab::WINRM_PANELS_REFUSAL);
             return;
         }
         use crate::file_panels::{FilePanels, PanelSource, Side};
@@ -3972,6 +4040,25 @@ impl App {
             self.restore_kube_snapshot(snapshot);
             return;
         }
+        // A WinRM tab reconnects by its configured name (#711): host,
+        // account and password are resolved again, never read from the file.
+        // A target gone from the config leaves the tab on no remote host:
+        // the restored conversation must not continue on the previous one
+        // (review of #711).
+        if let Some(name) = session.winrm.as_deref() {
+            if self.winrm_targets.iter().any(|t| t.name == name) {
+                self.connect_winrm_by_name(name);
+            } else {
+                self.push_error(format!(
+                    "WinRM target '{name}' from the saved session is not configured in \
+                     [[winrm_targets]]; the tab switches to local"
+                ));
+                // `select_host` keeps the current label to give back if the
+                // swap fails: it must name the host the tab still runs on.
+                self.leave_remote_for_local();
+            }
+            return;
+        }
 
         // SSH reconnect: parse the saved `ssh_info` and reconnect to the remote
         // host. If it matches a configured SSH target, route through the Ctrl+O
@@ -4013,6 +4100,11 @@ impl App {
             self.ssh_info = None;
             self.target_name = session.target.clone();
             self.sync_confirm_mode();
+            // A local session restored over a WinRM tab: the WinRM executor
+            // is swapped out and its shell deleted (review of #711).
+            if self.winrm.is_some() {
+                self.leave_remote_for_local();
+            }
         }
     }
 
@@ -5467,6 +5559,10 @@ impl App {
                         self.refuse_kube_shell();
                         return;
                     }
+                    if self.in_winrm_tab() {
+                        self.refuse_winrm_action(winrm_tab::WINRM_TERMINAL_REFUSAL);
+                        return;
+                    }
                     if self.in_pod_tab() && self.pod_agent_target().is_none() {
                         self.push_message(ChatBlock::System(format!(
                             "Под {} ещё подключается: терминал откроется после подключения.",
@@ -6278,6 +6374,8 @@ impl App {
             HelpAction::Terminal => {
                 if self.in_cluster_tab() {
                     self.refuse_kube_shell();
+                } else if self.in_winrm_tab() {
+                    self.refuse_winrm_action(winrm_tab::WINRM_TERMINAL_REFUSAL);
                 } else if self.in_fleet() {
                     self.fleet_refusal(FleetRefusal::Terminal);
                 } else if self.connecting.is_some() {
@@ -16431,6 +16529,7 @@ mod tests {
             api_base_url: None,
             preview: String::new(),
             fleet_group: None,
+            winrm: None,
         }];
         app.session_select_visible = true;
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -16473,6 +16572,7 @@ mod tests {
             confirm_mode: None,
             fleet: None,
             kube: None,
+            winrm: None,
         };
         app.apply_loaded_session(session);
         assert!(app
@@ -16533,6 +16633,7 @@ mod tests {
             confirm_mode: None,
             fleet: None,
             kube: None,
+            winrm: None,
         };
         app.apply_loaded_session(session);
 
@@ -16577,6 +16678,7 @@ mod tests {
             confirm_mode: None,
             fleet: None,
             kube: None,
+            winrm: None,
         };
         app.apply_loaded_session(session);
         assert_eq!(
@@ -16618,6 +16720,7 @@ mod tests {
             confirm_mode: None,
             fleet: None,
             kube: None,
+            winrm: None,
         };
         app.apply_loaded_session(session);
         assert!(
@@ -16661,6 +16764,7 @@ mod tests {
             confirm_mode: None,
             fleet: None,
             kube: None,
+            winrm: None,
         };
         app.apply_loaded_session(session);
         assert!(
@@ -16701,6 +16805,7 @@ mod tests {
             confirm_mode: None,
             fleet: None,
             kube: None,
+            winrm: None,
         };
         app.apply_loaded_session(session);
         assert!(
@@ -16745,6 +16850,7 @@ mod tests {
             confirm_mode: None,
             fleet: None,
             kube: None,
+            winrm: None,
         };
         app.apply_loaded_session(session);
         // Matching target → routed through the Ctrl+O connect path (password
@@ -16795,6 +16901,7 @@ mod tests {
             confirm_mode: None,
             fleet: None,
             kube: None,
+            winrm: None,
         };
         app.apply_loaded_session(session);
         assert_eq!(app.llm_profile.as_deref(), Some("glm"));
@@ -17101,6 +17208,7 @@ mod tests {
                     .collect(),
             }),
             kube: None,
+            winrm: None,
         }
     }
 

@@ -231,7 +231,10 @@ fn row_line(app: &App, row: &HostSelectRow, glyphs: &Glyphs) -> Line<'static> {
             cursor_span(app, glyphs, 0),
             current_span(
                 glyphs,
-                app.ssh_info.is_none() && app.kube.is_none() && !app.in_fleet(),
+                app.ssh_info.is_none()
+                    && app.kube.is_none()
+                    && app.winrm.is_none()
+                    && !app.in_fleet(),
             ),
             Span::raw(" "),
             Span::styled(
@@ -313,6 +316,41 @@ fn row_line(app: &App, row: &HostSelectRow, glyphs: &Glyphs) -> Line<'static> {
                 ),
                 Span::styled(tags, app.theme.dim()),
             ])
+        }
+        HostSelectRow::WinrmHeader { count } => Line::from(vec![
+            Span::raw(format!(" {}{} ", glyphs.separator, glyphs.separator)),
+            Span::styled(
+                format!("windows — winrm ({count})"),
+                Style::default()
+                    .fg(app.theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        HostSelectRow::Winrm { target, selection } => {
+            let Some(t) = app.winrm_targets.get(*target) else {
+                return Line::default();
+            };
+            let is_current = app
+                .winrm
+                .as_ref()
+                .is_some_and(|active| active.target.name == t.name);
+            let mut spans = vec![
+                cursor_span(app, glyphs, *selection),
+                current_span(glyphs, is_current),
+                Span::raw(" "),
+                Span::styled(
+                    t.name.clone(),
+                    Style::default()
+                        .fg(app.theme.fg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(crate::app::winrm_tab::winrm_info(t), app.theme.muted()),
+            ];
+            for tag in &t.tags {
+                spans.push(Span::styled(format!("  #{}", tag), app.theme.dim()));
+            }
+            Line::from(spans)
         }
         HostSelectRow::GroupsHeader { count } => Line::from(vec![
             Span::raw(format!(" {}{} ", glyphs.separator, glyphs.separator)),

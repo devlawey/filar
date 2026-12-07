@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 filar-core = { workspace = true }
 filar-agent = { workspace = true }
-filar-transport = { workspace = true, features = ["local", "kube"] }
+filar-transport = { workspace = true, features = ["local", "kube", "winrm"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

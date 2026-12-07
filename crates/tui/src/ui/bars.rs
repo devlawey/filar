@@ -411,6 +411,37 @@ fn kube_component(value: &str, max_cells: usize, glyphs: &Glyphs) -> String {
     out
 }
 
+/// Status-bar target of a WinRM tab (#711): name, endpoint, OS and, when
+/// set, the read-only policy and the target's tags.
+///
+/// Only the endpoint (`user@host:port`) is shortened: to a third of the bar,
+/// so the confirmation mode on the right is never pushed out on an 80-column
+/// terminal (review of #711). The name, `Windows`, `read-only` and the tags
+/// are what the segment exists to show and stay whole.
+fn winrm_segment(
+    winrm: &crate::app::WinrmTabState,
+    tags: Option<&str>,
+    glyphs: &Glyphs,
+    bar_width: usize,
+) -> String {
+    let dot = glyphs.middle_dot;
+    let target = &winrm.target;
+    let endpoint = kube_component(
+        &format!("{}@{}:{}", target.username, target.host, target.port),
+        (bar_width / 3).max(12),
+        glyphs,
+    );
+    let mut out = format!("{} {dot} {endpoint} {dot} Windows", target.name);
+    if winrm.read_only {
+        out.push_str(&format!(" {dot} read-only"));
+    }
+    if let Some(tags) = tags {
+        out.push(' ');
+        out.push_str(tags);
+    }
+    out
+}
+
 /// Cluster identity in the status bar: `⎈ prod-eu › shop [prod]` (#575).
 ///
 /// A pod tab adds the pod and container: `⎈ prod-eu › shop › web-7f9c… ›
@@ -493,6 +524,7 @@ pub(crate) fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
             app.kube
                 .as_ref()
                 .map(|kube| kube_segment(kube, None, glyphs))
+                .or_else(|| app.winrm.as_ref().map(|w| winrm_segment(w, None, glyphs, available)))
                 .unwrap_or_else(|| app.status_target()),
             None,
         ),
@@ -677,6 +709,7 @@ pub(crate) fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
             .kube
             .as_ref()
             .map(|kube| kube_segment(kube, Some(t), glyphs))
+            .or_else(|| app.winrm.as_ref().map(|w| winrm_segment(w, Some(t), glyphs, available)))
             .unwrap_or_else(|| app.status_target_with_tags(Some(t))),
         _ => target,
     };
@@ -1146,6 +1179,47 @@ mod tests {
             !row.contains('$'),
             "absent cost must omit $ amount, got: {row}"
         );
+    }
+
+    #[test]
+    fn status_bar_winrm_shows_target_endpoint_os_and_tags() {
+        let mut app = App::new("dc01".into(), CommandConfirmMode::Always);
+        app.winrm = Some(crate::app::WinrmTabState {
+            target: filar_core::WinrmTarget {
+                name: "dc01".into(),
+                host: "dc01.corp".into(),
+                port: 5986,
+                username: "admin".into(),
+                tags: vec!["win".into()],
+                ..filar_core::WinrmTarget::default()
+            },
+            read_only: true,
+        });
+        let row = render_status_row(&mut app, 160);
+        assert!(row.contains("dc01"), "target name, got: {row}");
+        assert!(row.contains("admin@dc01.corp:5986"), "endpoint, got: {row}");
+        assert!(row.contains("Windows"), "OS, got: {row}");
+        assert!(row.contains("read-only"), "read-only policy, got: {row}");
+        assert!(row.contains("[win]"), "tags, got: {row}");
+    }
+
+    #[test]
+    fn status_bar_winrm_keeps_mode_and_policy_on_80_columns() {
+        let mut app = App::new("dc01".into(), CommandConfirmMode::Always);
+        app.winrm = Some(crate::app::WinrmTabState {
+            target: filar_core::WinrmTarget {
+                name: "dc01".into(),
+                host: "dc01.corp.example.com".into(),
+                port: 5986,
+                username: "CORP\\Administrator".into(),
+                ..filar_core::WinrmTarget::default()
+            },
+            read_only: true,
+        });
+        let row = render_status_row(&mut app, 80);
+        assert!(row.contains("Windows"), "OS, got: {row}");
+        assert!(row.contains("read-only"), "policy, got: {row}");
+        assert!(row.trim_end().ends_with(" Always"), "confirm mode, got: {row}");
     }
 
     #[test]

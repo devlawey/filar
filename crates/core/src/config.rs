@@ -1605,11 +1605,29 @@ pub fn select_hosts_for_group<'a>(
 /// An empty rule matches nothing — an unfinished rule must never widen the
 /// blast radius (#418).
 pub fn target_matches_group(group: &HostGroup, target: &SshTarget) -> bool {
+    tags_match_group(group, &target.tags)
+}
+
+/// Whether a target carrying `tags` is a member of `group`: the same rule as
+/// [`target_matches_group`], for targets that are not SSH hosts (#711).
+fn tags_match_group(group: &HostGroup, tags: &[String]) -> bool {
     !group.match_tags.is_empty()
         && group
             .match_tags
             .iter()
-            .all(|tag| target.tags.iter().any(|t| t == tag))
+            .all(|tag| tags.iter().any(|t| t == tag))
+}
+
+/// Whether a WinRM target falls under a read-only policy (#711): it carries
+/// every tag of at least one [`HostGroupPolicy::ReadOnly`] or
+/// [`HostGroupPolicy::Canary`] group — the rule [`is_read_only_target`]
+/// applies to SSH hosts. Fleets never include WinRM targets; only this
+/// transport block applies to them.
+pub fn is_read_only_winrm_target(groups: &[HostGroup], target: &WinrmTarget) -> bool {
+    groups.iter().any(|g| {
+        matches!(g.policy, HostGroupPolicy::ReadOnly | HostGroupPolicy::Canary)
+            && tags_match_group(g, &target.tags)
+    })
 }
 
 /// Check every canary group against the targets the session will actually
@@ -3720,6 +3738,28 @@ stage_confirm = true
         assert!(!is_read_only_target(&[], &member), "no groups = no read-only policy");
         assert!(
             !is_read_only_target(&[group("draft", &[])], &member),
+            "an empty rule must not silently cover everyone"
+        );
+    }
+
+    #[test]
+    fn read_only_winrm_target_follows_the_same_group_rule() {
+        let groups = [group("prod", &["win", "prod"])];
+        let winrm = |tags: &[&str]| WinrmTarget {
+            name: "dc01".into(),
+            host: "dc01.corp".into(),
+            username: "CORP\\admin".into(),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            ..WinrmTarget::default()
+        };
+        assert!(is_read_only_winrm_target(&groups, &winrm(&["win", "prod"])));
+        assert!(
+            !is_read_only_winrm_target(&groups, &winrm(&["win"])),
+            "all tags are required"
+        );
+        assert!(!is_read_only_winrm_target(&[], &winrm(&["win", "prod"])));
+        assert!(
+            !is_read_only_winrm_target(&[group("draft", &[])], &winrm(&["win"])),
             "an empty rule must not silently cover everyone"
         );
     }

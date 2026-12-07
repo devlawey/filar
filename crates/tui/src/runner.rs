@@ -444,7 +444,57 @@ struct ExecutorEntry {
     /// tab's host can open an SFTP channel on its connection (#535). `None`
     /// for local tabs. Kept next to `ssh_target` at every swap.
     ssh_exec: Arc<tokio::sync::RwLock<Option<Arc<SshExecutor>>>>,
+    /// The tab's WinRM executor (#711), unwrapped, so its remote shell is
+    /// deleted when the tab moves to another target or closes. `None`
+    /// unless the tab runs on a WinRM target.
+    winrm_exec: Arc<tokio::sync::RwLock<Option<filar_transport::WinrmExecutor>>>,
 }
+
+/// Close the WinRM shell a tab is leaving (#711), off the event loop: the
+/// Delete is a network round trip and must not hold up the swap.
+///
+/// A command still running (a `!command` in a tab being closed) holds the
+/// executor, and `close()` would fail at once and leave the shell open
+/// (review of #711). The running command is cancelled first: a cancel stops
+/// it, retires its session and deletes its shell itself; on an idle
+/// executor it is a no-op and `close()` deletes the shell.
+async fn release_winrm(slot: &tokio::sync::RwLock<Option<filar_transport::WinrmExecutor>>) {
+    if let Some(previous) = slot.write().await.take() {
+        tokio::spawn(async move {
+            if let Err(error) = CommandExecutor::cancel(&previous).await {
+                debug!(error = %error, "cancelling a WinRM command on release failed");
+            }
+            if let Err(error) = previous.close().await {
+                debug!(error = %error, "closing a WinRM shell failed");
+            }
+        });
+    }
+}
+
+/// The password source of a WinRM target (#711), as the executor asks for
+/// it by `WINRM_PASSWORD` or `winrm_target:<name>`. Nothing is resolved
+/// here: the executor looks the password up per command and never keeps it.
+fn winrm_secret_provider(
+    target: &filar_core::WinrmTarget,
+    chain: Option<&Arc<dyn SecretProvider>>,
+) -> std::result::Result<Arc<dyn SecretProvider>, String> {
+    match target.password_source {
+        filar_core::WinrmPasswordSource::Env => {
+            Ok(Arc::new(filar_core::EnvSecretProvider::new()))
+        }
+        filar_core::WinrmPasswordSource::Keyring => {
+            Ok(Arc::new(filar_core::KeyringSecretProvider::new()))
+        }
+        filar_core::WinrmPasswordSource::SecretProvider => chain.cloned().ok_or_else(|| {
+            format!(
+                "WinRM target \"{}\": password_source = \"secret_provider\" needs a \
+                 [secret_provider] chain in config.toml",
+                target.name
+            )
+        }),
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // Panic hook guard
@@ -611,6 +661,11 @@ pub struct TuiConfig {
     pub kube_clusters: Vec<filar_core::KubeCluster>,
     /// Cluster identity restored by configured target name; reconnection is asynchronous.
     pub initial_kube: Option<filar_core::KubeSessionSnapshot>,
+    /// Named WinRM targets available in Ctrl+O (#711).
+    pub winrm_targets: Vec<filar_core::WinrmTarget>,
+    /// WinRM target to connect the first tab to at start-up (`--target`,
+    /// the launcher or a restored session), by configured name (#711).
+    pub initial_winrm: Option<String>,
     /// Receiver for WARN/ERROR log lines forwarded from the tracing subscriber
     /// (see [`crate::log_layer`]). The runner polls it and shows each line as a
     /// `System` block, so important logs surface in the chat instead of being
@@ -803,6 +858,7 @@ async fn create_pending_local_executors(
                         }),
                         ssh_target: Arc::new(tokio::sync::RwLock::new(None)),
                         ssh_exec: Arc::new(tokio::sync::RwLock::new(None)),
+                        winrm_exec: Arc::new(tokio::sync::RwLock::new(None)),
                     },
                 );
             }
@@ -1969,6 +2025,7 @@ async fn run_app(
         a.default_profile_name = default_for_restore;
         a.ssh_targets = config.ssh_targets.clone();
         a.kube_clusters = config.kube_clusters.clone();
+        a.winrm_targets = config.winrm_targets.clone();
         a.save_dir = config.save_dir.clone();
         a
     } else {
@@ -1977,6 +2034,7 @@ async fn run_app(
         a.default_profile_name = default_for_restore;
         a.ssh_targets = config.ssh_targets.clone();
         a.kube_clusters = config.kube_clusters.clone();
+        a.winrm_targets = config.winrm_targets.clone();
         a.save_dir = config.save_dir.clone();
         if let Some(s) = a.sessions.first_mut() {
             s.llm_profile = Some(config.llm_profile.clone());
@@ -2181,6 +2239,7 @@ async fn run_app(
             ssh_exec: Arc::new(tokio::sync::RwLock::new(
                 config.initial_ssh_executor.clone(),
             )),
+            winrm_exec: Arc::new(tokio::sync::RwLock::new(None)),
         },
     );
     // Set initial ssh_info on the first session.
@@ -2198,6 +2257,11 @@ async fn run_app(
     }
     if let Some(snapshot) = config.initial_kube.take() {
         app.restore_kube_snapshot(snapshot);
+    }
+    // A WinRM start-up target goes through the Ctrl+O connect path (#711):
+    // the loop below swaps the first tab's executor on its first pass.
+    if let Some(name) = config.initial_winrm.take() {
+        app.connect_winrm_by_name(&name);
     }
     start_pending_kube_connects(&mut app, &mut kube_apis, &kube_tx);
     start_pending_kube_fleets(&mut app, &mut kube_fleets, &kube_fleet_tx);
@@ -2826,7 +2890,10 @@ async fn run_app(
                             // A local (non-SSH, non-pod, non-fleet) tab on
                             // Windows runs PowerShell; the secret variable
                             // must be set in that syntax (#749).
+                            // A WinRM tab always runs PowerShell (#711).
+                            let winrm_tab = !fleet_tab && app.in_winrm_tab();
                             let local_tab = !fleet_tab
+                                && !winrm_tab
                                 && !app.in_pod_tab()
                                 && app.sessions[app.active].ssh_info.is_none();
                             tokio::spawn(async move {
@@ -2834,7 +2901,7 @@ async fn run_app(
                                     exec,
                                     provider as Arc<dyn SecretProvider>,
                                 );
-                                let wrapped = if local_tab && cfg!(windows) {
+                                let wrapped = if winrm_tab || (local_tab && cfg!(windows)) {
                                     wrapped.with_syntax(filar_transport::ShellSyntax::PowerShell)
                                 } else {
                                     wrapped
@@ -2883,6 +2950,9 @@ async fn run_app(
                         let in_fleet = app.in_fleet();
                         let session = &app.sessions[app.active];
                         let mut canary: Option<filar_agent::CanaryFleet> = None;
+                        // A WinRM tab (#711): the agent gets the PowerShell
+                        // prompt and arbiter context over the same executor.
+                        let winrm_tab = session.fleet.is_none() && session.winrm.is_some();
                         let (agent_exec, is_local, ssh_info) = if let (Some(fleet), Some(creds)) =
                             (session.fleet.as_ref(), session.fleet_credentials.as_ref())
                         {
@@ -2952,6 +3022,10 @@ async fn run_app(
                             }
                         } else {
                             match executors.get(&sid) {
+                                Some(e) if winrm_tab => {
+                                    let info = app.sessions[app.active].winrm.as_ref().map(|w| w.info());
+                                    (e.executor.clone() as Arc<dyn CommandExecutor>, false, info)
+                                }
                                 Some(e) => {
                                     let info = app.sessions[app.active].ssh_info.clone();
                                     (e.executor.clone() as Arc<dyn CommandExecutor>, info.is_none(), info)
@@ -3023,6 +3097,7 @@ async fn run_app(
                             in_fleet,
                             canary,
                             app.pod_agent_target(),
+                            winrm_tab,
                             config.log_sources.clone(),
                             app.replay_runs.get(&sid).is_some_and(|r| {
                                 r.phase == crate::app::runbook_replay::ReplayPhase::Running
@@ -3106,6 +3181,7 @@ async fn run_app(
                                         is_local: false,
                                         ssh_info: Some(new_ssh_info),
                                         alias: None,
+                                        winrm: None,
                                     });
                                     let _ = tx.send(TuiEvent::Agent {
                                         session_id: sid,
@@ -3213,6 +3289,7 @@ async fn run_app(
                             }
                             let _ = tx.send(TuiEvent::TransportChanged {
                                 session_id: sid, is_local: false, ssh_info: Some(new_info), alias: Some(alias.clone()),
+                                winrm: None,
                             });
                             let how = if is_key { "key" } else { "password" };
                             let _ = tx.send(TuiEvent::Agent {
@@ -3242,11 +3319,13 @@ async fn run_app(
             app.ctrl_o_cancel = Some(token.clone());
             let selection = app.ctrl_o_selection;
             let targets = app.ssh_targets.clone();
+            let winrm_targets = app.winrm_targets.clone();
+            let winrm_base = app.winrm_selection_base();
             // Read-only wrap targets for this session (#419).
             let host_groups = host_groups.clone();
             let sid = app.sessions[app.active].id;
             let exec_entry = executors.get(&sid)
-                .map(|e| (e.executor.clone(), e.ssh_target.clone(), e.ssh_exec.clone()));
+                .map(|e| (e.executor.clone(), e.ssh_target.clone(), e.ssh_exec.clone(), e.winrm_exec.clone()));
             if exec_entry.is_none() {
                 app.push_error("Tab executor not ready yet — host not switched".into());
                 app.settle_pending_swap();
@@ -3261,6 +3340,66 @@ async fn run_app(
                     _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
                 }
                 if let Some(idx) = selection {
+                    // A WinRM target (#711): the executor opens its remote
+                    // shell lazily, on the first (confirmed) command.
+                    if let Some(target) = idx
+                        .checked_sub(winrm_base)
+                        .and_then(|i| winrm_targets.get(i))
+                        .cloned()
+                    {
+                        let fail = |message: String| {
+                            let _ = tx.send(TuiEvent::Agent {
+                                session_id: sid,
+                                event: filar_agent::AgentEvent::Error(format!(
+                                    "WinRM connection failed: {message}"
+                                )),
+                            });
+                            let _ = tx.send(TuiEvent::TransportSwapFailed { session_id: sid });
+                        };
+                        let secrets = match winrm_secret_provider(&target, chain_for_swap.as_ref()) {
+                            Ok(secrets) => secrets,
+                            Err(message) => return fail(message),
+                        };
+                        let winrm_exec = match filar_transport::WinrmExecutor::new(target.clone(), secrets) {
+                            Ok(exec) => exec,
+                            Err(e) => return fail(e.to_string()),
+                        };
+                        // A member of a read-only group gets the PowerShell
+                        // allow-list (#709), as an SSH host gets the POSIX one.
+                        let read_only = filar_core::is_read_only_winrm_target(&host_groups, &target);
+                        let exec_arc: Arc<dyn CommandExecutor> = Arc::new(winrm_exec.clone());
+                        let exec_arc: Arc<dyn CommandExecutor> = if read_only {
+                            Arc::new(filar_transport::ReadOnlyExecutor::powershell(exec_arc))
+                        } else {
+                            exec_arc
+                        };
+                        if let Some((ref exec, ref st, ref se, ref we)) = exec_entry {
+                            exec.swap_executor(sid, exec_arc).await;
+                            *st.write().await = None;
+                            *se.write().await = None;
+                            release_winrm(we).await;
+                            *we.write().await = Some(winrm_exec);
+                        }
+                        let state = crate::app::WinrmTabState { target: target.clone(), read_only };
+                        let info = state.info();
+                        let _ = tx.send(TuiEvent::TransportChanged {
+                            session_id: sid,
+                            is_local: false,
+                            ssh_info: None,
+                            alias: Some(target.name.clone()),
+                            winrm: Some(state),
+                        });
+                        let read_only_note = if read_only { ", read-only" } else { "" };
+                        let _ = tx.send(TuiEvent::Agent {
+                            session_id: sid,
+                            event: filar_agent::AgentEvent::Finished(format!(
+                                "WinRM target {} selected: {info}, Windows{read_only_note}. \
+                                 The remote PowerShell session opens with the first command.",
+                                target.name
+                            )),
+                        });
+                        return;
+                    }
                     if idx == 0 {
                         // Switch to local.
                         let local_exec = match filar_transport::LocalExecutor::with_timeout(
@@ -3277,13 +3416,14 @@ async fn run_app(
                                 return;
                             }
                         };
-                        if let Some((ref exec, ref st, ref se)) = exec_entry {
+                        if let Some((ref exec, ref st, ref se, _)) = exec_entry {
                             exec.swap_executor(sid, Arc::new(local_exec) as Arc<dyn CommandExecutor>).await;
                             *st.write().await = None;
                             *se.write().await = None;
                         }
                         let _ = tx.send(TuiEvent::TransportChanged {
                             session_id: sid, is_local: true, ssh_info: None, alias: Some("local".into()),
+                            winrm: None,
                         });
                         return;
                     }
@@ -3313,7 +3453,7 @@ async fn run_app(
                         )
                         .await {
                             Ok(ssh_exec) => {
-                                if let Some((ref exec, ref st, ref se)) = exec_entry {
+                                if let Some((ref exec, ref st, ref se, _)) = exec_entry {
                                     let ssh_exec = Arc::new(ssh_exec);
                                     let exec_arc: Arc<dyn CommandExecutor> = ssh_exec.clone();
                                     let exec_arc =
@@ -3325,6 +3465,7 @@ async fn run_app(
                                 let alias = t.name.clone();
                                 let _ = tx.send(TuiEvent::TransportChanged {
                                     session_id: sid, is_local: false, ssh_info: Some(new_info), alias: Some(alias.clone()),
+                                    winrm: None,
                                 });
                                 let _ = tx.send(TuiEvent::Agent {
                                     session_id: sid,
@@ -3352,8 +3493,11 @@ async fn run_app(
                 let _ = term.close().await;
                 handle.abort();
             }
-            // Release the tab's executor so SSH connections don't leak.
-            executors.remove(&sid);
+            // Release the tab's executor so SSH connections don't leak; a
+            // WinRM tab also deletes its remote shell (#711).
+            if let Some(entry) = executors.remove(&sid) {
+                release_winrm(&entry.winrm_exec).await;
+            }
             // A closed fleet drops its group-level executor and with it
             // every host connection it held (#435).
             fleet_executors.remove(&sid);
@@ -3573,7 +3717,13 @@ async fn run_app(
             } => {
                 if let Some(event) = maybe_agent_event {
                     // Intercept TransportChanged to update per-session info.
-                    if let TuiEvent::TransportChanged { session_id, is_local, ref ssh_info, ref alias, .. } = &event {
+                    if let TuiEvent::TransportChanged { session_id, is_local, ref ssh_info, ref alias, ref winrm } = &event {
+                        // Leaving WinRM: delete the remote shell the tab held (#711).
+                        if winrm.is_none() {
+                            if let Some(entry) = executors.get(session_id) {
+                                release_winrm(&entry.winrm_exec).await;
+                            }
+                        }
                         kube_apis.remove(session_id);
                         kube_writers.remove(session_id);
                         if app.kube_namespace_select.as_ref().is_some_and(|select| {
@@ -3583,6 +3733,7 @@ async fn run_app(
                         }
                         if let Some(idx) = app.find_session_idx(*session_id) {
                             app.sessions[idx].kube = None;
+                            app.sessions[idx].winrm = winrm.clone();
                             app.sessions[idx].ssh_info = ssh_info.clone();
                             app.sessions[idx].target_name =
                                 alias.clone().unwrap_or_else(|| {
@@ -4116,6 +4267,7 @@ fn session_snapshot_of(
                 namespace: kube.namespace.clone(),
                 pod: kube.pod.as_ref().map(App::pod_snapshot),
             }),
+        winrm: tab.winrm.as_ref().map(|winrm| winrm.target.name.clone()),
     };
     session.truncate_history();
     session
@@ -4701,6 +4853,9 @@ fn spawn_agent(
     // A pod tab (#565): `executor` is the pod's shell and the agent gets the
     // pod prompt, arbiter context and safety target.
     pod_target: Option<filar_agent::KubePodTarget>,
+    // A WinRM tab (#711): `ssh_info` is the WinRM connection line and the
+    // agent gets the PowerShell prompt, arbiter context and secret syntax.
+    winrm: bool,
     // `query_logs` (#579); the builder drops it for a fleet.
     log_sources: Option<Arc<filar_agent::LogSources>>,
     // The turn is a step of a runbook replay (#669): the prompt gets the
@@ -4782,6 +4937,8 @@ fn spawn_agent(
                 .log_sources(log_sources.clone());
             if let Some(target) = pod_target.as_ref() {
                 builder = builder.kube_pod_mode(target);
+            } else if winrm {
+                builder = builder.winrm_mode(ssh_info.as_deref());
             } else if is_local {
                 builder = builder.local_mode().arbiter_local_context();
             } else {
@@ -6237,6 +6394,30 @@ mod tests {
         assert!(!json.contains("secret-path"));
     }
 
+    #[test]
+    fn winrm_session_snapshot_keeps_only_the_target_name() {
+        use filar_core::CommandConfirmMode;
+        let mut app = App::new("dc01".into(), CommandConfirmMode::Always);
+        app.sessions[0].winrm = Some(crate::app::WinrmTabState {
+            target: filar_core::WinrmTarget {
+                name: "dc01".into(),
+                host: "dc01.private.corp".into(),
+                username: "CORP\\svc-filar".into(),
+                ca_file: Some("secret-path/ca.pem".into()),
+                ..Default::default()
+            },
+            read_only: false,
+        });
+
+        let snapshot = session_snapshot(&app, "dc01", "123456", "2026-12-07 00:00:00");
+        assert_eq!(snapshot.winrm.as_deref(), Some("dc01"));
+        assert_eq!(snapshot.ssh_info, None);
+        let json = serde_json::to_string(&snapshot).expect("snapshot serialises");
+        assert!(!json.contains("private.corp"), "no endpoint in the file: {json}");
+        assert!(!json.contains("svc-filar"), "no account in the file: {json}");
+        assert!(!json.contains("secret-path"), "no CA path in the file: {json}");
+    }
+
     #[tokio::test]
     async fn restored_cluster_connect_starts_without_terminal_input() {
         let target = filar_core::KubeCluster {
@@ -6917,6 +7098,8 @@ mod tests {
             ssh_targets: Vec::new(),
             kube_clusters: Vec::new(),
             initial_kube: None,
+            winrm_targets: Vec::new(),
+            initial_winrm: None,
             log_rx: None,
             save_dir: None,
             save_runbook: true,
