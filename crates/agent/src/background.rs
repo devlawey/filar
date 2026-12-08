@@ -1496,16 +1496,16 @@ mod tests {
     }
 
     /// A job that does not settle fails in the helper with its state, not
-    /// on the caller's assertion about the output (#783).
-    #[cfg(unix)]
+    /// on the caller's assertion about the output (#783). The fixture is a
+    /// remote job on the mock executor: nothing polls it, so it stays
+    /// `Running` whatever the scheduler does — no real process could finish
+    /// before the deadline is checked (review of #783).
     #[tokio::test]
     #[should_panic(expected = "background job did not settle within")]
     async fn settled_snapshot_reports_a_job_that_does_not_settle() {
         let sid = test_session();
-        let exec = mock(vec![]);
-        start_job_with_secrets(&sid, "sleep 3", true, &exec, None)
-            .await
-            .unwrap();
+        let exec = mock(vec![ok("__FILAR_LOGDIR__=/tmp\n"), ok("__FILAR_PID__=4242\n")]);
+        start_job(&sid, "sleep 100", false, &exec).await.unwrap();
         settled_snapshot_within(&sid, Duration::from_millis(200)).await;
     }
 
