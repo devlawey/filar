@@ -809,6 +809,15 @@ feature `winrm`); wire formats verified against the `pypsrp` source.
   the context is not verified on a live host yet: the manual check sends
   parallel and sequential requests over HTTP+NTLM (and Kerberos) and reuses
   connections.
+- **Output objects (#782).** WinRM delivers a pipeline's output as
+  objects, one PSRP `PIPELINE_OUTPUT` message each, with no separator
+  between them, whereas an SSH shell delivers a byte stream. The executor
+  ends each object's text with `\n` unless it already ends with one, as the
+  PowerShell console prints every object on its own line: `Get-Service |
+  Select -ExpandProperty Name` gives one name per line, and `Out-String`
+  output keeps its own line breaks without an extra empty line. Formatting
+  (tables, `Format-List`) is not applied to objects: a complex object shows
+  its `ToString()`, so `list_dir` keeps `| Out-String` for the table.
 - **Status record.** Commands run as an Invoke-Expression wrapper that ends
   with a single line `__FILAR_<uuid>__<base64(ok|exit|cwd)>__END__`; the
   client strips that record from stdout and uses it for cwd/exit semantics.

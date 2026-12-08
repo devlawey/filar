@@ -605,9 +605,14 @@ impl WinrmExecutor {
             if let Some(text) = data.failure.take() {
                 failure = Some(text);
             }
+            // Each PIPELINE_OUTPUT value is one pipeline object; PowerShell
+            // prints every object on its own line, so each ends in '\n'
+            // here unless it already does (`Out-String` output) — #782.
+            // The status record is an object too and reaches the filter as
+            // a complete line.
             let stdout_values = std::mem::take(&mut data.stdout);
             for value in stdout_values {
-                let cleaned = filter.feed(&value);
+                let cleaned = filter.feed(&ensure_newline(&value));
                 Self::emit(&events, &cleaned, false, &active, &budget).await?;
                 stdout.push_str(&cleaned);
             }
