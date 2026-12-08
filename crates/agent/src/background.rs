@@ -1458,17 +1458,55 @@ mod tests {
 
     // --- #749: secrets in local background jobs -----------------------------
 
-    /// Wait (bounded) for a local job to exit and its readers to finish.
+    /// How long a test waits for a local job to exit and its readers to
+    /// finish (#783). `powershell` on a CI runner can take seconds to start,
+    /// and the old 2 s budget made the Windows test flaky; a healthy job
+    /// returns as soon as it settles, so the long budget only costs time
+    /// when a job really hangs.
+    const SETTLE_DEADLINE: Duration = Duration::from_secs(30);
+
+    /// Wait for the session's first local job to exit and its readers to
+    /// finish, up to [`SETTLE_DEADLINE`].
     async fn settled_snapshot(sid: &str) -> JobSnapshot {
-        let mut snap = snapshot(sid, 10).remove(0);
-        for _ in 0..200 {
+        settled_snapshot_within(sid, SETTLE_DEADLINE).await
+    }
+
+    /// [`settled_snapshot`] with an explicit budget. Past it the test fails
+    /// here, saying what the job was doing, rather than on a later
+    /// assertion about its output.
+    async fn settled_snapshot_within(sid: &str, budget: Duration) -> JobSnapshot {
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            let snap = snapshot(sid, 10)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("session {sid} has no background job"));
             if snap.output_settled && snap.state != JobState::Running {
-                break;
+                return snap;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            snap = snapshot(sid, 10).remove(0);
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "background job did not settle within {budget:?}: state {:?}, \
+                     output_settled {}, output so far: {:?}",
+                    snap.state, snap.output_settled, snap.output_tail
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        snap
+    }
+
+    /// A job that does not settle fails in the helper with its state, not
+    /// on the caller's assertion about the output (#783).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[should_panic(expected = "background job did not settle within")]
+    async fn settled_snapshot_reports_a_job_that_does_not_settle() {
+        let sid = test_session();
+        let exec = mock(vec![]);
+        start_job_with_secrets(&sid, "sleep 3", true, &exec, None)
+            .await
+            .unwrap();
+        settled_snapshot_within(&sid, Duration::from_millis(200)).await;
     }
 
     #[cfg(unix)]
