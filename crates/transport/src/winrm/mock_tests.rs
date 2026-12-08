@@ -118,6 +118,10 @@ struct Faults {
     protocol_2_2: bool,
     /// Extra stdout values in the first output message (stream flooding).
     extra_outputs: usize,
+    /// Replace the default `hello`/`world` output with these pipeline
+    /// objects, one PIPELINE_OUTPUT message each, as a real server sends
+    /// them (#782). CLIXML escapes such as `_x000A_` are allowed.
+    output_objects: Vec<&'static str>,
 }
 
 struct MockServer {
@@ -896,21 +900,38 @@ fn handle_receive(shared: &Arc<Mutex<Shared>>, for_command: bool) -> String {
                     format!("{marker}{record}__END__")
                 })
                 .unwrap_or_default();
+            let stdout_streams = if guard.faults.output_objects.is_empty() {
+                format!(
+                    "<rsp:Stream Name=\"stdout\" CommandId=\"{command_id}\">{}</rsp:Stream>",
+                    psrp_message_for(
+                        rpid,
+                        protocol::MT_PIPELINE_OUTPUT,
+                        pid,
+                        &format!("<S>hello</S><S>world</S>{}", "<S>x</S>".repeat(guard.faults.extra_outputs))
+                    )
+                )
+            } else {
+                guard
+                    .faults
+                    .output_objects
+                    .iter()
+                    .map(|object| {
+                        format!(
+                            "<rsp:Stream Name=\"stdout\" CommandId=\"{command_id}\">{}</rsp:Stream>",
+                            psrp_message_for(rpid, protocol::MT_PIPELINE_OUTPUT, pid, &format!("<S>{object}</S>"))
+                        )
+                    })
+                    .collect::<String>()
+            };
             format!(
                 "<rsp:ReceiveResponse>\
-                   <rsp:Stream Name=\"stdout\" CommandId=\"{command_id}\">{}</rsp:Stream>\
+                   {stdout_streams}\
                    <rsp:Stream Name=\"stderr\" CommandId=\"{command_id}\">{}</rsp:Stream>\
                    <rsp:Stream Name=\"stdout\" CommandId=\"{command_id}\">{}</rsp:Stream>\
                    <rsp:CommandState State=\"http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done\" CommandId=\"{command_id}\">\
                      <rsp:ExitCode>3</rsp:ExitCode>\
                    </rsp:CommandState>\
                  </rsp:ReceiveResponse>",
-                psrp_message_for(
-                    rpid,
-                    protocol::MT_PIPELINE_OUTPUT,
-                    pid,
-                    &format!("<S>hello</S><S>world</S>{}", "<S>x</S>".repeat(guard.faults.extra_outputs))
-                ),
                 psrp_message_for(
                     rpid,
                     protocol::MT_ERROR_RECORD,
@@ -939,6 +960,46 @@ async fn wait_for_count(counter: &AtomicUsize, expected: usize) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     panic!("counter did not reach {expected}");
+}
+
+/// Every pipeline object is its own line, as on a PowerShell console
+/// (#782): three objects without a trailing newline are three lines, in
+/// `run` and in `run_streaming`, and the status record still parses.
+#[tokio::test]
+async fn mock_stdout_objects_each_end_a_line() {
+    let server = MockServer::start(Mode::Success).await;
+    server.configure(|faults| faults.output_objects = vec!["AJRouter", "ALG", "AppIDSvc"]);
+    let executor = server.executor(WinrmAuth::Basic, true, 30);
+
+    let result = executor.run("Get-Service").await.expect("command succeeds");
+    assert_eq!(result.stdout, "AJRouter\nALG\nAppIDSvc\n");
+    assert_eq!(result.exit_code, Some(3), "the status record still parses");
+    assert_eq!(result.cwd.as_deref(), Some("C:\\dir"));
+
+    let mut events = executor.run_streaming("Get-Service").await.expect("streaming");
+    let mut streamed = String::new();
+    while let Some(event) = events.recv().await {
+        if let StreamEvent::Stdout(text) = event {
+            streamed.push_str(&text);
+        }
+    }
+    assert_eq!(streamed, "AJRouter\nALG\nAppIDSvc\n");
+    server.assert_no_violations();
+}
+
+/// An object that already ends its line — `Out-String` output — gets no
+/// extra empty line (#782).
+#[tokio::test]
+async fn mock_stdout_object_with_its_own_newline_is_not_doubled() {
+    let server = MockServer::start(Mode::Success).await;
+    server.configure(|faults| {
+        faults.output_objects = vec!["Name  Length_x000D__x000A_a.log 10_x000D__x000A_", "tail"]
+    });
+    let executor = server.executor(WinrmAuth::Basic, true, 30);
+
+    let result = executor.run("Get-ChildItem | Out-String").await.expect("command succeeds");
+    assert_eq!(result.stdout, "Name  Length\r\na.log 10\r\ntail\n");
+    server.assert_no_violations();
 }
 
 #[tokio::test]
