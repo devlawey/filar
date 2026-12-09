@@ -11,6 +11,8 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ## [Unreleased]
 
+## [3.4.0] - 2026-12-09
+
 ### Added
 
 - WinRM tabs in the TUI: `[[winrm_targets]]` appear in Ctrl+O (searchable, tag-filterable), open with `--target winrm/<name>` (or the bare name) or from the launcher, and run the PowerShell agent over `WinrmExecutor` with the usual confirmation window, tag policies, arbiter, risk rating and audit (`kind = "winrm"`); members of read-only or canary host groups get the PowerShell read-only allow-list; the status bar shows the target, endpoint, `Windows` and tags; `read_file`/`list_dir` use `Get-Content -Raw` and `Get-ChildItem … | Out-String`; Ctrl+T and Ctrl+G are refused with what to use instead; a saved session keeps only the target name and reconnects by it unless the launch names another remote target; the remote shell is deleted when the tab switches target or closes ([#711](https://github.com/devlawey/filar/issues/711)).
@@ -1622,7 +1624,8 @@ TUI modernization: the mouse becomes a first-class input alongside the keyboard.
 - Layout stability: no flicker or artifacts on mode change, and graceful
   degradation when mouse capture is unavailable (#23).
 
-[Unreleased]: https://github.com/devlawey/filar/compare/v3.2.1...HEAD
+[Unreleased]: https://github.com/devlawey/filar/compare/v3.4.0...HEAD
+[3.4.0]: https://github.com/devlawey/filar/compare/v3.2.1...v3.4.0
 [3.2.1]: https://github.com/devlawey/filar/compare/v3.0.7...v3.2.1
 [3.0.7]: https://github.com/devlawey/filar/compare/v3.0.6...v3.0.7
 [3.0.6]: https://github.com/devlawey/filar/compare/v3.0.5...v3.0.6
