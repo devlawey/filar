@@ -4056,6 +4056,8 @@ async fn run_app(
                             app.sessions[idx].kube = None;
                             app.sessions[idx].winrm = winrm.clone();
                             app.sessions[idx].net = net.clone();
+                            // A new executor is in: not detached any more.
+                            app.sessions[idx].executor_detached = false;
                             app.sessions[idx].ssh_info = ssh_info.clone();
                             app.sessions[idx].target_name =
                                 alias.clone().unwrap_or_else(|| {
