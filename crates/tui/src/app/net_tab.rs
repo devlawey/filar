@@ -455,4 +455,49 @@ mod tests {
             assert_eq!(app.take_pending_net_releases(), [sid], "confirm={confirm}");
         }
     }
+
+    #[test]
+    fn restoring_a_local_session_after_the_device_was_detached_reconnects_local() {
+        let mut app = app_with_net();
+        app.kube_clusters = vec![filar_core::KubeCluster {
+            name: "prod-eu".into(),
+            context: "ctx".into(),
+            namespaces: vec!["a".into(), "b".into()],
+            ..Default::default()
+        }];
+        connected(&mut app, 0);
+        // Ctrl+O → cluster → Esc in the chooser: the executor is detached.
+        app.handle_key(ctrl('o'));
+        app.host_select_index = 1 + app.ssh_targets.len();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.executor_detached);
+        app.ctrl_o_needs_connect = false;
+        // F3 restore of a local session asks the runner for a local executor.
+        app.apply_loaded_session(filar_core::Session {
+            folded_history: Vec::new(),
+            id: "1".into(),
+            timestamp: "t".into(),
+            target: "local".into(),
+            llm_profile: None,
+            messages: Vec::new(),
+            input_history: Vec::new(),
+            tokens_in: 0,
+            tokens_out: 0,
+            cost_usd: None,
+            per_profile: std::collections::HashMap::new(),
+            last_served_model: None,
+            model_per_profile: std::collections::HashMap::new(),
+            ssh_info: None,
+            model: None,
+            api_base_url: None,
+            confirm_mode: None,
+            fleet: None,
+            kube: None,
+            winrm: None,
+            net: None,
+        });
+        assert!(app.ctrl_o_needs_connect, "a local connect is queued");
+        assert_eq!(app.target_name, "~local");
+    }
 }

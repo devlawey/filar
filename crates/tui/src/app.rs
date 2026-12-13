@@ -1194,6 +1194,10 @@ pub struct Session {
     /// The network device this tab runs on (#717); mutually exclusive with
     /// SSH, Kubernetes and WinRM. Set when the runner has swapped it in.
     pub net: Option<NetTabState>,
+    /// The tab's executor was detached from a network device it left for a
+    /// cluster (#717 review): it refuses commands until the tab connects
+    /// elsewhere, so a restored local session must swap a local one in.
+    pub executor_detached: bool,
     /// Last known working directory for the status bar (`None` = unknown).
     /// Local tabs start from the process cwd; SSH is filled from OSC 7,
     /// a POSIX `pwd` probe on Ctrl+T leave, or the SSH command marker `$PWD`.
@@ -1713,6 +1717,7 @@ impl Session {
             kube: None,
             winrm: None,
             net: None,
+            executor_detached: false,
             cwd: local_cwd(),
             pty_prompt_cwd: None,
             llm_profile: None,
@@ -3585,6 +3590,7 @@ impl App {
     fn leave_net_for_kube(&mut self, sid: SessionId) {
         if self.net.take().is_some() {
             self.pending_net_releases.push(sid);
+            self.executor_detached = true;
         }
     }
 
@@ -4220,7 +4226,9 @@ impl App {
             self.sync_confirm_mode();
             // A local session restored over a WinRM tab: the WinRM executor
             // is swapped out and its shell deleted (review of #711).
-            if self.winrm.is_some() || self.net.is_some() {
+            // The same after a tab left a device for a cluster: its executor
+            // was detached and refuses commands (#717 review).
+            if self.winrm.is_some() || self.net.is_some() || self.executor_detached {
                 self.leave_remote_for_local();
             }
         }

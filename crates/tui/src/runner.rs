@@ -453,6 +453,36 @@ struct ExecutorEntry {
     net_exec: Arc<tokio::sync::RwLock<Option<Arc<filar_transport::PromptExecutor>>>>,
 }
 
+/// Stand-in executor of a tab that left a network device for a cluster
+/// (#717 review): refuses every command until the tab connects elsewhere.
+/// A cluster tab runs nothing through it.
+struct DetachedExecutor;
+
+#[async_trait::async_trait]
+impl CommandExecutor for DetachedExecutor {
+    async fn run(&self, _command: &str) -> Result<filar_transport::CommandResult> {
+        Err(CoreError::Other("this tab is not connected to a host".into()))
+    }
+
+    async fn cancel(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Detach tab `sid` from the network device it left (#717 review). The
+/// tab's executor is replaced **now**, inside the event loop, before any
+/// later input can run — so no command can reach the device behind the
+/// cluster tab, and a swap made later (Ctrl+O, a restored session) is never
+/// overwritten. Only closing the device session runs in the background.
+async fn detach_released_net(entry: &ExecutorEntry, sid: SessionId) {
+    entry
+        .executor
+        .swap_executor(sid, Arc::new(DetachedExecutor) as Arc<dyn CommandExecutor>)
+        .await;
+    let net = entry.net_exec.clone();
+    tokio::spawn(async move { release_net(&net).await });
+}
+
 /// Close the WinRM shell a tab is leaving (#711), off the event loop: the
 /// Delete is a network round trip and must not hold up the swap.
 ///
@@ -3383,8 +3413,7 @@ async fn run_app(
         // close the device session, as a swap to SSH or local does.
         for sid in app.take_pending_net_releases() {
             if let Some(entry) = executors.get(&sid) {
-                let net = entry.net_exec.clone();
-                tokio::spawn(async move { release_net(&net).await });
+                detach_released_net(entry, sid).await;
             }
         }
 
@@ -4081,6 +4110,8 @@ async fn run_app(
                             app.sessions[idx].kube = None;
                             app.sessions[idx].winrm = winrm.clone();
                             app.sessions[idx].net = net.clone();
+                            // A new executor is in: not detached any more.
+                            app.sessions[idx].executor_detached = false;
                             app.sessions[idx].ssh_info = ssh_info.clone();
                             app.sessions[idx].target_name =
                                 alias.clone().unwrap_or_else(|| {
@@ -4152,13 +4183,16 @@ async fn run_app(
                             audit.send(input);
                         }
                     }
-                    // A finished command in a network tab (#717 review): the
-                    // device session may have been replaced meanwhile (after
-                    // a cancel or a timeout), back at the login prompt.
+                    // A finished or cancelled command in a network tab (#717
+                    // review): the device session may have been replaced
+                    // meanwhile (after a cancel or a timeout), back at the
+                    // login prompt.
                     let finished_in = match &event {
                         TuiEvent::Agent {
                             session_id,
-                            event: filar_agent::AgentEvent::CommandFinished { .. },
+                            event:
+                                filar_agent::AgentEvent::CommandFinished { .. }
+                                | filar_agent::AgentEvent::Cancelled { .. },
                         }
                         | TuiEvent::Shell { session_id, .. } => Some(*session_id),
                         _ => None,
@@ -6806,6 +6840,45 @@ mod tests {
         let json = serde_json::to_string(&snapshot).expect("snapshot serialises");
         assert!(!json.contains("private-context"));
         assert!(!json.contains("secret-path"));
+    }
+
+    #[tokio::test]
+    async fn a_released_device_is_detached_at_once_and_a_later_swap_stands() {
+        struct Named(&'static str);
+        #[async_trait::async_trait]
+        impl CommandExecutor for Named {
+            async fn run(&self, _c: &str) -> Result<filar_transport::CommandResult> {
+                Ok(filar_transport::CommandResult {
+                    stdout: self.0.into(),
+                    stderr: String::new(),
+                    exit_code: Some(0),
+                    duration: Duration::ZERO,
+                    cwd: None,
+                })
+            }
+            async fn cancel(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let entry = ExecutorEntry {
+            executor: Arc::new(TuiExecutor {
+                inner: Arc::new(tokio::sync::RwLock::new(Arc::new(Named("device")) as Arc<dyn CommandExecutor>)),
+            }),
+            ssh_target: Arc::new(tokio::sync::RwLock::new(None)),
+            ssh_exec: Arc::new(tokio::sync::RwLock::new(None)),
+            winrm_exec: Arc::new(tokio::sync::RwLock::new(None)),
+            net_exec: Arc::new(tokio::sync::RwLock::new(None)),
+        };
+        let sid = SessionId(3);
+        detach_released_net(&entry, sid).await;
+        // Nothing reaches the device, before any background work ran.
+        assert!(entry.executor.run("show run").await.is_err());
+        // A session restored right after keeps its own executor.
+        entry.executor.swap_executor(sid, Arc::new(Named("local"))).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(entry.executor.run("ls").await.unwrap().stdout, "local");
     }
 
     #[test]
