@@ -3,14 +3,14 @@
 //! A profile is data — prompt, pager, setup and error patterns, destructive
 //! commands, privileged mode and the configuration model — never a branch
 //! in the executor. This module holds the profiles for Cisco IOS, IOS-XE,
-//! NX-OS and Juniper Junos; MikroTik RouterOS comes with #715.
+//! NX-OS, Juniper Junos (#714) and MikroTik RouterOS (#715).
 //!
 //! Vendor differences worth knowing are recorded in `docs/PLATFORM_NOTES.md`
 //! ("Network device CLIs").
 
-use filar_core::{CoreError, NetTarget, NetVendor, Result};
+use filar_core::{NetTarget, NetVendor, Result};
 
-use super::{ConfigModel, EnableSpec, PromptProfile};
+use super::{ConfigModel, EnableSpec, IdentifySpec, PromptProfile};
 
 /// Cisco prompt: host name, an optional mode in parentheses
 /// (`(config-if)`), then `>` (user EXEC) or `#` (privileged EXEC).
@@ -40,29 +40,22 @@ const CISCO_DESTRUCTIVE: &[&str] = &[
 ];
 
 impl PromptProfile {
-    /// The built-in profile for `vendor`, or `None` when it is not
-    /// available yet (RouterOS, #715).
-    pub fn for_vendor(vendor: NetVendor) -> Option<Self> {
+    /// The built-in profile for `vendor`.
+    pub fn for_vendor(vendor: NetVendor) -> Self {
         match vendor {
-            NetVendor::Ios => Some(cisco_ios("cisco-ios")),
-            NetVendor::Iosxe => Some(cisco_ios("cisco-iosxe")),
-            NetVendor::Nxos => Some(cisco_nxos()),
-            NetVendor::Junos => Some(juniper_junos()),
-            NetVendor::Routeros => None,
+            NetVendor::Ios => cisco_ios("cisco-ios"),
+            NetVendor::Iosxe => cisco_ios("cisco-iosxe"),
+            NetVendor::Nxos => cisco_nxos(),
+            NetVendor::Junos => juniper_junos(),
+            NetVendor::Routeros => mikrotik_routeros(),
         }
     }
 
     /// The profile for a configured `[[net_targets]]` entry: the vendor's
     /// built-in profile with the target's `prompt_regex`, if set, replacing
-    /// the vendor prompt. Errors for a vendor without a profile yet.
+    /// the vendor prompt. Errors when the resulting profile is invalid.
     pub fn for_target(target: &NetTarget) -> Result<Self> {
-        let mut profile = Self::for_vendor(target.vendor).ok_or_else(|| {
-            CoreError::Config(format!(
-                "net_targets: \"{}\": vendor: {} is not supported yet",
-                target.name,
-                target.vendor.as_str()
-            ))
-        })?;
+        let mut profile = Self::for_vendor(target.vendor);
         if let Some(prompt) = &target.prompt_regex {
             profile.prompt_patterns = vec![prompt.clone()];
         }
@@ -96,6 +89,8 @@ fn cisco_ios(name: &str) -> PromptProfile {
             privileged_prompt: r"# ?$".into(),
         }),
         config_model: ConfigModel::Running,
+        login_suffix: None,
+        identify: None,
     }
 }
 
@@ -128,6 +123,8 @@ fn cisco_nxos() -> PromptProfile {
         ],
         enable: None,
         config_model: ConfigModel::Running,
+        login_suffix: None,
+        identify: None,
     }
 }
 
@@ -161,6 +158,59 @@ fn juniper_junos() -> PromptProfile {
             discard: "rollback 0".into(),
             leave: "exit".into(),
         },
+        login_suffix: None,
+        identify: None,
+    }
+}
+
+/// RouterOS prompt: `[user@identity] >`, with an optional menu path
+/// (`[admin@MikroTik] /ip address>`, `/ip/route>` on v7). In safe mode the
+/// marker `<SAFE>` takes the place of the final `>`
+/// (`[admin@MikroTik] /ip/route<SAFE>`, `[admin@MikroTik] <SAFE>`).
+const ROUTEROS_PROMPT: &str = r"^\[[^\]@\s]+@[^\]]+\] ?(/[\w/ -]*?)?(>|<SAFE>) ?$";
+
+/// MikroTik RouterOS: `/path command` syntax, no in-session pager command
+/// (terminal options travel in the login name), plain-text errors without a
+/// prefix, changes that apply at once with an optional safe mode.
+fn mikrotik_routeros() -> PromptProfile {
+    PromptProfile {
+        name: "mikrotik-routeros".into(),
+        prompt_patterns: vec![ROUTEROS_PROMPT.into()],
+        // Shown by `print` when output exceeds the terminal height; the
+        // login suffix sets a tall terminal, so this is only a fallback.
+        pager_patterns: vec![r"-- \[Q quit\|D dump\|(down|C-z pause)[^\]]*\]".into()],
+        // `d` dumps the rest without further pages.
+        pager_continue: "d".into(),
+        pager_quit: "q".into(),
+        setup_commands: Vec::new(),
+        error_patterns: vec![
+            r"^(bad command name|no such (item|command|command prefix)|input does not match)\b".into(),
+            r"^(expected end of command|syntax error|invalid value|ambiguous value|failure:|missing value)".into(),
+            r"^(not enough permissions|action timed out)".into(),
+        ],
+        interrupt: "\u{3}".into(),
+        line_ending: "\r\n".into(),
+        strip_patterns: Vec::new(),
+        // Path components may be separated by spaces or slashes
+        // (`/system package downgrade` = `/system/package/downgrade`).
+        destructive_patterns: vec![
+            r"(^|[/\s])(reboot|shutdown|reset-configuration)([/\s]|$)".into(),
+            r"(^|[/\s])(remove|disable|enable)([/\s]|$)".into(),
+            r"^/?system[/\s]+package[/\s]+(downgrade|uninstall)\b".into(),
+            r"^/?system[/\s]+routerboard[/\s]+upgrade\b".into(),
+            r"^/?(user|password)\b.*[/\s](set|add)([/\s]|$)".into(),
+            r"^/?password([/\s]|$)".into(),
+        ],
+        enable: None,
+        config_model: ConfigModel::SafeMode {
+            toggle: "\u{18}".into(),
+        },
+        login_suffix: Some("+ct511w4098h".into()),
+        identify: Some(IdentifySpec {
+            command: "/system resource print".into(),
+            model_pattern: r"(?m)^\s*board-name:\s*(.+?)\s*$".into(),
+            version_pattern: r"(?m)^\s*version:\s*(.+?)\s*$".into(),
+        }),
     }
 }
 
@@ -171,16 +221,15 @@ mod tests {
     #[test]
     fn every_built_in_profile_is_valid() {
         for vendor in NetVendor::ALL {
-            match PromptProfile::for_vendor(vendor) {
-                Some(p) => p.validate().unwrap_or_else(|e| panic!("{vendor:?}: {e}")),
-                None => assert_eq!(vendor, NetVendor::Routeros),
-            }
+            PromptProfile::for_vendor(vendor)
+                .validate()
+                .unwrap_or_else(|e| panic!("{vendor:?}: {e}"));
         }
     }
 
     #[test]
     fn cisco_prompts() {
-        let p = PromptProfile::for_vendor(NetVendor::Ios).unwrap().compile().unwrap();
+        let p = PromptProfile::for_vendor(NetVendor::Ios).compile().unwrap();
         for ok in ["core-sw1>", "core-sw1#", "core-sw1(config)#", "core-sw1(config-if)#", "R1# "] {
             assert!(p.is_prompt(ok), "{ok}");
         }
@@ -192,7 +241,7 @@ mod tests {
 
     #[test]
     fn nxos_prompts_have_no_user_mode() {
-        let p = PromptProfile::for_vendor(NetVendor::Nxos).unwrap().compile().unwrap();
+        let p = PromptProfile::for_vendor(NetVendor::Nxos).compile().unwrap();
         assert!(p.is_prompt("nx1#"));
         assert!(p.is_prompt("nx1(config-if)# "));
         assert!(!p.is_prompt("nx1>"));
@@ -200,7 +249,7 @@ mod tests {
 
     #[test]
     fn junos_prompts_and_pager() {
-        let p = PromptProfile::for_vendor(NetVendor::Junos).unwrap().compile().unwrap();
+        let p = PromptProfile::for_vendor(NetVendor::Junos).compile().unwrap();
         assert!(p.is_prompt("netops@mx1> "));
         assert!(p.is_prompt("netops@mx1# "));
         assert!(!p.is_prompt("mx1>"));
@@ -213,21 +262,21 @@ mod tests {
 
     #[test]
     fn destructive_commands_per_vendor() {
-        let ios = PromptProfile::for_vendor(NetVendor::Ios).unwrap();
+        let ios = PromptProfile::for_vendor(NetVendor::Ios);
         for cmd in ["write memory", "wr", "wr mem", "copy running-config startup-config", "reload", "write erase"] {
             assert!(ios.is_destructive(cmd), "{cmd}");
         }
         for cmd in ["show running-config", "configure terminal", "write-something"] {
             assert!(!ios.is_destructive(cmd), "{cmd}");
         }
-        let junos = PromptProfile::for_vendor(NetVendor::Junos).unwrap();
+        let junos = PromptProfile::for_vendor(NetVendor::Junos);
         for cmd in ["commit", "commit confirmed 5", "commit and-quit", "request system reboot"] {
             assert!(junos.is_destructive(cmd), "{cmd}");
         }
         for cmd in ["show | compare", "set system host-name x", "rollback 0", "configure"] {
             assert!(!junos.is_destructive(cmd), "{cmd}");
         }
-        let nxos = PromptProfile::for_vendor(NetVendor::Nxos).unwrap();
+        let nxos = PromptProfile::for_vendor(NetVendor::Nxos);
         assert!(nxos.is_destructive("copy running-config startup-config"));
         assert!(nxos.is_destructive("write memory"));
         assert!(!nxos.is_destructive("show running-config"));
@@ -235,17 +284,17 @@ mod tests {
 
     #[test]
     fn config_models() {
-        assert_eq!(PromptProfile::for_vendor(NetVendor::Ios).unwrap().config_model, ConfigModel::Running);
-        assert_eq!(PromptProfile::for_vendor(NetVendor::Nxos).unwrap().config_model, ConfigModel::Running);
-        match PromptProfile::for_vendor(NetVendor::Junos).unwrap().config_model {
+        assert_eq!(PromptProfile::for_vendor(NetVendor::Ios).config_model, ConfigModel::Running);
+        assert_eq!(PromptProfile::for_vendor(NetVendor::Nxos).config_model, ConfigModel::Running);
+        match PromptProfile::for_vendor(NetVendor::Junos).config_model {
             ConfigModel::Candidate { enter, compare, commit, .. } => {
                 assert_eq!((enter.as_str(), compare.as_str(), commit.as_str()), ("configure", "show | compare", "commit"));
             }
             other => panic!("{other:?}"),
         }
-        assert!(PromptProfile::for_vendor(NetVendor::Ios).unwrap().enable.is_some());
-        assert!(PromptProfile::for_vendor(NetVendor::Nxos).unwrap().enable.is_none());
-        assert!(PromptProfile::for_vendor(NetVendor::Junos).unwrap().enable.is_none());
+        assert!(PromptProfile::for_vendor(NetVendor::Ios).enable.is_some());
+        assert!(PromptProfile::for_vendor(NetVendor::Nxos).enable.is_none());
+        assert!(PromptProfile::for_vendor(NetVendor::Junos).enable.is_none());
     }
 
     #[test]
@@ -256,13 +305,95 @@ mod tests {
         let p = PromptProfile::for_target(&target).unwrap();
         assert_eq!(p.prompt_patterns, vec![r"^EDGE-\d+[>#]$".to_string()]);
         let routeros = NetTarget::new("rb", "10.0.0.9", NetVendor::Routeros, "admin");
-        let err = PromptProfile::for_target(&routeros).unwrap_err().to_string();
-        assert!(err.contains("rb") && err.contains("routeros"), "{err}");
+        assert_eq!(PromptProfile::for_target(&routeros).unwrap().name, "mikrotik-routeros");
+    }
+
+    #[test]
+    fn routeros_prompts_pager_and_errors() {
+        let p = PromptProfile::for_vendor(NetVendor::Routeros).compile().unwrap();
+        for ok in [
+            "[admin@MikroTik] > ",
+            "[admin@MikroTik] >",
+            "[admin@edge-rb4011] /ip address> ",
+            "[admin@MikroTik] /ip/route<SAFE>",
+            "[admin@MikroTik] <SAFE>",
+            "[admin@MikroTik] /ip/route> ",
+            "[admin@MikroTik] /interface bridge port> ",
+        ] {
+            assert!(p.is_prompt(ok), "{ok}");
+        }
+        for no in [
+            "[admin@MikroTik] > /ip address print",
+            "admin@MikroTik >",
+            "[admin@MikroTik] <SAFE> >",
+            "R1#",
+            "50%",
+        ] {
+            assert!(!p.is_prompt(no), "{no}");
+        }
+        assert!(p.pager_start("-- [Q quit|D dump|down]").is_some());
+        assert!(p.pager_start("-- [Q quit|D dump|C-z pause]").is_some());
+        for err in [
+            "bad command name adress (line 1 column 5)",
+            "no such item",
+            "input does not match any value of type",
+            "expected end of command (line 1 column 14)",
+            "failure: already have such address",
+        ] {
+            assert!(p.is_error(err), "{err}");
+        }
+        assert!(!p.is_error("Flags: D - DYNAMIC"));
+    }
+
+    #[test]
+    fn routeros_destructive_and_read_only_commands() {
+        let p = PromptProfile::for_vendor(NetVendor::Routeros);
+        for cmd in [
+            "/system reboot",
+            "/system reset-configuration no-defaults=yes",
+            "/ip address remove 0",
+            "/interface disable ether2",
+            "/system package downgrade",
+            "/system/package/downgrade",
+            "/system/reboot",
+            "/ip/address/remove 0",
+            "/user enable 0",
+            "/user/set admin group=read",
+            "/password",
+            "system shutdown",
+        ] {
+            assert!(p.is_destructive(cmd), "{cmd}");
+        }
+        for cmd in [
+            "/ip address print",
+            "/system resource print",
+            "/system/resource/print",
+            "/interface print detail",
+            "/export",
+            "/user print",
+        ] {
+            assert!(!p.is_destructive(cmd), "{cmd}");
+        }
+        assert_eq!(p.config_model, ConfigModel::SafeMode { toggle: "\u{18}".into() });
+        assert_eq!(p.login_suffix.as_deref(), Some("+ct511w4098h"));
+        assert!(p.enable.is_none());
+    }
+
+    #[test]
+    fn identify_parses_model_and_version() {
+        let p = PromptProfile::for_vendor(NetVendor::Routeros).compile().unwrap();
+        let spec = p.identify.as_ref().unwrap();
+        let info = spec.parse(
+            "                   uptime: 3d4h12m\n                  version: 7.12.1 (stable)\n               board-name: CHR\n",
+        );
+        assert_eq!(info.model.as_deref(), Some("CHR"));
+        assert_eq!(info.version.as_deref(), Some("7.12.1 (stable)"));
+        assert_eq!(spec.parse("nothing here"), super::super::DeviceInfo::default());
     }
 
     /// Manual check against real hardware or an emulator (vrnetlab,
     /// Containerlab). Set `FILAR_TEST_NET_HOST`, `FILAR_TEST_NET_USER`,
-    /// `FILAR_TEST_NET_VENDOR` (`ios`, `iosxe`, `nxos`, `junos`),
+    /// `FILAR_TEST_NET_VENDOR` (`ios`, `iosxe`, `nxos`, `junos`, `routeros`),
     /// optionally `FILAR_TEST_NET_PORT`, and `SSH_PASSWORD`; with
     /// `FILAR_TEST_NET_ENABLE` (an environment variable *name* holding the
     /// enable secret) the Cisco enable path is exercised too.
@@ -288,7 +419,7 @@ mod tests {
             host_key_policy: HostKeyPolicy::AcceptNew,
             tags: Vec::new(),
         };
-        let profile = PromptProfile::for_vendor(vendor).expect("profile");
+        let profile = PromptProfile::for_vendor(vendor);
         let exec = PromptExecutor::connect(
             target,
             profile,
@@ -297,7 +428,9 @@ mod tests {
         )
         .await
         .expect("connect");
-        let r = exec.run("show version").await.expect("show version");
+        // RouterOS has no `show`; its version probe is the identify command.
+        let probe = if vendor == NetVendor::Routeros { "/system resource print" } else { "show version" };
+        let r = exec.run(probe).await.expect("version probe");
         assert!(!r.stdout.is_empty());
         assert_eq!(r.stderr, "", "{}", r.stdout);
         let r = exec.run("show filar-no-such-command").await.expect("bad command");

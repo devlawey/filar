@@ -1,0 +1,10 @@
+
+
+
+  MMM      MMM       KKK                          TTTTTTTTTTT      KKK
+  MMMM    MMMM       KKK                          TTTTTTTTTTT      KKK
+  MMM MMMM MMM  III  KKK  KKK  RRRRRR     OOOOOO      TTT     III  KKK  KKK
+
+  MikroTik RouterOS 7.12.1 (c) 1999-2023       https://www.mikrotik.com/
+
+[?25h[admin@MikroTik] > 

@@ -1,0 +1,4 @@
+/log print
+ 2026-12-13 10:00:01 system,info router rebooted
+ 2026-12-13 10:00:02 interface,info ether1 link up (speed 1G, full duplex)
+-- [Q quit|D dump|down]

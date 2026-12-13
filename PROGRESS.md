@@ -15703,6 +15703,49 @@ backspace- и `\r`-стиранием, enable (успех, отказ, повт�
 прежде чем отказаться от ожидания `Password:` (эхо с префиксом промпта
 по пакетам); `write memory` деструктивен и в NX-OS (на случай `cli alias`).
 
+## 2026-12-13 — #715: профиль MikroTik RouterOS (веха 3.5.0)
+
+**Сделано.** `mikrotik_routeros()` в `net/profiles.rs`; `for_vendor` теперь
+возвращает профиль для каждого вендора (без `Option`). Новые данные
+профиля: `login_suffix` (применяется в `PromptExecutor::connect` через
+`apply_login_suffix`, один раз) и `identify: Option<IdentifySpec>`;
+`ConfigModel::SafeMode { toggle }`; `PromptExecutor::identify() ->
+Option<DeviceInfo { model, version }>`, `identify_command()`.
+
+**Решения.**
+- Пейджер RouterOS выключается не командой (её нет), а опциями терминала в
+  имени пользователя `+ct511w4098h`; `-- [Q quit|D dump|down]` остаётся
+  запасным вариантом (`d` — выгрузить остальное).
+- Ошибки RouterOS без префикса — перечислены поимённо; неизвестное
+  сообщение считается выводом.
+- Деструктивные: `remove`, `disable`, `enable`, `reboot`, `shutdown`,
+  `reset-configuration`, `system package downgrade|uninstall`,
+  `routerboard upgrade`, `/user … set|add`, `/password` — с пробелами или
+  `/` между частями пути (`/system/package/downgrade`). Read-only (`print`,
+  `/system resource print`, `/export`) — нет. Read-only каталог и
+  объяснение safe mode — #716.
+- Перевод строки `\r\n`.
+- `identify` — общий механизм (команда + два regex с группой); задан пока
+  только для RouterOS, прочим вендорам — по мере надобности (#717).
+
+**Тесты.** Фикстуры `net/fixtures/routeros`: промпт (в т.ч. меню
+`/ip address>`), `print`, три вида ошибок, identify (CHR, 7.12.1),
+пейджер со стиранием `\r`. Юнит: промпты/пейджер/ошибки, деструктивные и
+read-only команды, safe mode, разбор identify, `login_suffix` один раз.
+`net::` — 70. Живой CHR — `live_device_roundtrip` с
+`FILAR_TEST_NET_VENDOR=routeros` (`#[ignore]`).
+
+**Не проверено.** Реальный RouterOS/CHR; фикстуры составлены по
+документации.
+
+**Дальше.** #716.
+
+Ревью PR #789 (CodeRabbit, round 1): промпт safe mode — `<SAFE>` вместо
+последнего `>` (`[admin@MikroTik] /ip/route<SAFE>`); деструктивные правила
+понимают `/` между частями пути и `enable`; ограничения safe mode
+(команды с перезагрузкой, предел 100 изменений) в доке `SafeMode` и
+PLATFORM_NOTES; live-тест для RouterOS берёт `/system resource print`
+вместо `show version`.
 ## 2026-12-13 — #716: read-only каталог и системный промпт сетевого устройства (веха 3.5.0)
 
 **Сделано.**
