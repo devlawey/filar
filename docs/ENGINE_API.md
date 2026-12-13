@@ -123,8 +123,13 @@ exec.close().await?;
   `cwd` is `None`; lines matching the profile's error patterns are copied to
   `stderr`. A prompt-shaped last line ends a command only after a short
   quiet period (50 ms for the last confirmed prompt, 300 ms for a new one,
-  such as a mode change), so an output fragment like `50%` does not end it
-  early. `run_streaming` yields completed lines as they arrive (never
+  such as a mode change) with no output queued behind it, and a new prompt
+  must carry the host name of the last confirmed one (`R1(config)#` after
+  `R1#`), so an output fragment like `50%` does not end a command however
+  long the device pauses. A command that renames the host therefore ends in
+  a timeout once; the next session learns the new prompt. Known limit
+  without markers: an output line that begins with the exact current prompt
+  and pauses more than 50 ms right after it can still end a command early. `run_streaming` yields completed lines as they arrive (never
   dropped for a slow reader), then the error lines as `Stderr`, then
   `Exit(None)`; a failure is reported as `Stderr` before `Exit(None)`.
 - **Setup.** The server must accept the PTY and shell requests; a refusal is
@@ -135,11 +140,13 @@ exec.close().await?;
   `run_streaming` (such a command is not sent at all) — and never one
   requested later. The running command sends the profile's interrupt
   (Ctrl-C), or the pager's quit key when it sits at an answered pager,
-  waits for the prompt, then resyncs with an empty line and a fresh prompt,
-  and returns its partial output. On `command_timeout` the command is
-  interrupted the same way and fails. If the device does not come back
-  within a few seconds, the session is closed and the next command
-  reconnects. An unrepresentable `command_timeout` is a configuration error.
+  waits briefly for the prompt and returns its partial output; waiting for
+  room to queue the command or a pager reply gives way to the cancel too
+  (an unqueued command is not sent at all). On `command_timeout` the
+  command is interrupted the same way and fails. After any interrupt the
+  session is closed and the next command reconnects: a prompt that predates
+  the interrupt cannot be told from the one it causes. An unrepresentable
+  `command_timeout` is a configuration error.
 - **Buffering.** At most 8 MiB of device output is queued unread; output
   printed while idle beyond that is dropped, and a command whose output
   overflowed fails (and closes the session) instead of returning it
