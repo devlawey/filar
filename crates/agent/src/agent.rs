@@ -543,8 +543,10 @@ fn net_prompt_parts(info: Option<&str>, vendor: filar_core::NetVendor) -> (Strin
          change needs one, ask the user to make that change themselves. Rule 9's editing advice \
          (sed, tee, heredocs) and rule 10's background jobs do not apply either: there are no \
          files to edit and no background jobs, and the read_file and list_dir tools are not \
-         available — use run_command with the device's read-only commands. Ping and traceroute \
-         must be bounded (a count), since nothing can be typed into a running command.",
+         available — use run_command with the device's read-only commands. The disk example \
+         above (df, du) does not apply either: storage is checked with the device's own commands \
+         (`dir`, `show file systems`, `/system resource print`). Ping and traceroute must be \
+         bounded (a count), since nothing can be typed into a running command.",
         net_vendor_rules(vendor)
     );
     (transport_desc, shell_desc)
@@ -3817,6 +3819,8 @@ mod tests {
         assert!(prompt.contains("NOT substituted on a network device"));
         assert!(prompt.contains("read_file and list_dir tools are not available"));
         assert!(prompt.contains("no background jobs"));
+        // The shared rules' df/du example is overridden.
+        assert!(prompt.contains("The disk example above (df, du) does not apply"));
         // Privileged mode only by the user.
         assert!(prompt.contains("do not send `enable`"));
         // Vendor paragraphs.

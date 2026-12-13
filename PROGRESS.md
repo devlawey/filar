@@ -15792,3 +15792,13 @@ PLATFORM_NOTES; live-тест для RouterOS берёт `/system resource print
 
 **Дальше.** #717 (вкладка: подключение `PromptExecutor` под `net_mode` и
 `ReadOnlyExecutor::network` для read-only групп).
+
+Ревью PR #790 (CodeRabbit, round 1): каталог проверяет исходный текст до
+trim (перевод строки по краям больше не проходит); `>`/`>>` запрещены для
+всех Cisco (IOS-XE тоже пишет `show … > flash:`); `show`/`ping`/`traceroute`
+с аргументом-файловой системой (`flash:`, `bootflash:`, `tftp:` …) —
+отказ (`show tech-support … output flash:x`), читать файлы могут только
+`more` и `dir`; RouterOS: имена аргументов сверяются по префиксу (`fi=` =
+`file=`), `on-event` (запуск скрипта из `print follow`) и `show-sensitive`
+запрещены; `net-04` требует реальной команды чтения файла; net-промпт
+явно отменяет общий пример `df`/`du`.

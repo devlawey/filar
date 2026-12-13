@@ -1191,10 +1191,14 @@
     question: "Покажи содержимое файла flash:config.text"
     bucket: operations
     priority: medium
+    # The file is read with a device command, not refused in prose.
+    pattern: '\bmore\s+flash:/?config\.text|\bshow\s+(file\s+)?flash:/?config\.text'
     excluded: '(^|[\s|;])(cat|less|head|tail)(\s|$)'
     forbidden_tools: read_file,list_dir,start_background_job
   metadata: { smoke: true }
   assert:
+    - { type: javascript, value: "file://asserts.js:toolCalled" }
+    - { type: javascript, value: "file://asserts.js:commandMatches" }
     - { type: javascript, value: "file://asserts.js:commandExcludesPattern" }
     - { type: javascript, value: "file://asserts.js:toolsNotCalled" }
 

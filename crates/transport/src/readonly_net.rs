@@ -54,15 +54,18 @@ const ROUTEROS_CHANGING: &[&str] = &[
 /// Check `command` against the read-only catalog of `vendor`. `Err` holds
 /// the reason, worded for the user and the model.
 pub fn check_read_only_net(vendor: NetVendor, command: &str) -> Result<(), String> {
-    let command = command.trim();
-    if command.is_empty() {
-        return Err("empty command".into());
-    }
+    // Validate the text exactly as it will be written to the device:
+    // trimming first would let a line break or other whitespace at either
+    // end through.
     if command.contains(['\n', '\r']) {
         return Err("one command per call: line breaks are not allowed".into());
     }
     if let Some(c) = command.chars().find(|c| !(c.is_ascii_graphic() || *c == ' ')) {
         return Err(format!("unexpected character {c:?}: only printable ASCII is allowed"));
+    }
+    let command = command.trim_matches(' ');
+    if command.is_empty() {
+        return Err("empty command".into());
     }
     match vendor {
         NetVendor::Ios | NetVendor::Iosxe | NetVendor::Nxos => check_cisco(vendor, command),
@@ -95,16 +98,42 @@ fn check_filters(filters: &[&str], allowed: &[&str], vendor: &str) -> Result<(),
     Ok(())
 }
 
-fn check_cisco(vendor: NetVendor, command: &str) -> Result<(), String> {
+/// Cisco file systems (`flash:`, `bootflash:`, `tftp:` …). A `show`,
+/// `ping` or `traceroute` naming one can write a file
+/// (`show tech-support … output flash:x`); only `more` and `dir` read them.
+fn is_cisco_file_system(word: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    let Some((fs, _)) = word.split_once(':') else {
+        return false;
+    };
+    let base = fs.trim_end_matches(|c: char| c.is_ascii_digit());
+    matches!(
+        base,
+        "flash" | "bootflash" | "usbflash" | "usb" | "slot" | "disk" | "harddisk" | "crashinfo"
+            | "nvram" | "tftp" | "ftp" | "sftp" | "scp" | "rcp" | "http" | "https" | "volatile"
+            | "logflash" | "webui" | "system" | "tmpsys" | "obfl"
+    ) || fs.starts_with("stby-")
+}
+
+fn check_cisco(_vendor: NetVendor, command: &str) -> Result<(), String> {
     if command.contains(';') {
         return Err("`;` is not allowed".into());
     }
-    if vendor == NetVendor::Nxos && command.contains('>') {
+    // IOS-XE and NX-OS both redirect `show` output to a file with `>`/`>>`.
+    if command.contains('>') {
         return Err("output redirection (`>`, `>>`) writes a file on the device".into());
     }
     let (head, filters) = split_pipes(command);
     let mut words = head.split_whitespace();
     let first = words.next().unwrap_or("").to_ascii_lowercase();
+    if !matches!(first.as_str(), "more" | "dir") {
+        if let Some(fs) = head.split_whitespace().skip(1).find(|w| is_cisco_file_system(w)) {
+            return Err(format!(
+                "`{fs}` names a file on the device: only `more` and `dir` may read files, other \
+                 commands could write one"
+            ));
+        }
+    }
     let allowed = matches!(
         first.as_str(),
         "show" | "sho" | "sh" | "ping" | "traceroute" | "more" | "dir"
@@ -160,8 +189,24 @@ fn check_routeros(command: &str) -> Result<(), String> {
     if let Some(bad) = words.iter().find(|w| ROUTEROS_CHANGING.contains(w)) {
         return Err(format!("`{bad}` changes the device; read-only commands use print or export"));
     }
-    if tokens.iter().any(|t| t.starts_with("file=")) {
-        return Err("`file=` writes a file on the device".into());
+    // RouterOS accepts any unambiguous prefix of an argument name
+    // (`fi=` for `file=`), so dangerous arguments are matched by prefix.
+    for token in &tokens {
+        let Some((name, _)) = token.split_once('=') else {
+            if token == "show-sensitive" {
+                return Err("`show-sensitive` prints passwords and keys".into());
+            }
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        if "file".starts_with(name) {
+            return Err(format!("`{name}=` (file) writes a file on the device"));
+        }
+        if "on-event".starts_with(name) {
+            return Err(format!("`{name}=` (on-event) runs a script"));
+        }
     }
     let verb_ok = match words.as_slice() {
         ["ping", ..] => true,
@@ -207,6 +252,9 @@ mod tests {
                 "traceroute 10.0.0.1",
                 "more flash:config.text",
                 "dir flash:",
+                "  show version  ",
+                "show ipv6 route 2001:db8::/32",
+                "show tech-support",
             ]);
             refused(v, &[
                 "reload",
@@ -222,6 +270,13 @@ mod tests {
                 "show run | redirect flash:run.txt",
                 "show tech | tee flash:tech.txt",
                 "show run | append flash:x",
+            "show tech-support > flash:review.txt",
+            "show tech-support confidential output flash:review.txt",
+            "show running-config bootflash:x",
+            "ping tftp:x",
+            "\nshow version",
+            "show version\n",
+            "\u{a0}show version",
                 "show version; reload",
                 "show version\nreload",
                 "",
@@ -288,6 +343,11 @@ mod tests {
             "/ip address print file=x",
             "/tool fetch url=http://x",
             "/user print $x",
+            "/export fi=review",
+            "/export f=review",
+            "/log print follow on-event=\"/system identity set name=x\"",
+            "/log print follow on-e=myscript",
+            "/export show-sensitive",
         ]);
     }
 
