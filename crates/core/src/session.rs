@@ -199,6 +199,9 @@ mod fleet_snapshot_targets {
             cluster: &'a str,
             namespace: &'a str,
         },
+        Net {
+            name: &'a str,
+        },
     }
 
     #[derive(Deserialize)]
@@ -224,6 +227,9 @@ mod fleet_snapshot_targets {
             cluster: String,
             namespace: String,
         },
+        Net {
+            name: String,
+        },
     }
 
     pub fn serialize<S>(targets: &[FleetTarget], serializer: S) -> Result<S::Ok, S::Error>
@@ -245,6 +251,9 @@ mod fleet_snapshot_targets {
                 FleetTarget::KubeCluster(target) => TargetRef::KubeCluster {
                     cluster: &target.cluster,
                     namespace: &target.namespace,
+                },
+                FleetTarget::Net(member) => TargetRef::Net {
+                    name: &member.target.name,
                 },
             })
             .collect();
@@ -277,6 +286,7 @@ mod fleet_snapshot_targets {
                 StoredTarget::Current(TaggedTarget::KubeCluster { cluster, namespace }) => {
                     FleetTarget::KubeCluster(crate::fleet_op::KubeScopeRef { cluster, namespace })
                 }
+                StoredTarget::Current(TaggedTarget::Net { name }) => FleetTarget::saved_net(name),
             })
             .collect())
     }
@@ -670,6 +680,30 @@ mod tests {
         assert!(ssh.user.is_empty());
         assert_eq!(restored.targets[1], snapshot.targets[1]);
         assert_eq!(restored.targets[2], snapshot.targets[2]);
+    }
+
+    #[test]
+    fn a_network_member_is_saved_by_name_only() {
+        let mut device = crate::config::NetTarget::new(
+            "core-sw1",
+            "secret-address.example",
+            crate::config::NetVendor::Junos,
+            "netops",
+        );
+        device.tags = vec!["core".into()];
+        let snapshot = FleetSnapshot {
+            group: "core".into(),
+            targets: vec![device.into()],
+        };
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(json.contains(r#"{"type":"net","name":"core-sw1"}"#), "{json}");
+        for private in ["secret-address.example", "netops"] {
+            assert!(!json.contains(private), "snapshot leaked {private}: {json}");
+        }
+        let restored: FleetSnapshot = serde_json::from_str(&json).unwrap();
+        let member = restored.targets[0].as_net().expect("a network member");
+        assert_eq!(member.target.name, "core-sw1");
+        assert!(member.target.host.is_empty());
     }
 
     #[test]

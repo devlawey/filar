@@ -1961,6 +1961,12 @@ pub fn target_matches_group(group: &HostGroup, target: &SshTarget) -> bool {
     tags_match_group(group, &target.tags)
 }
 
+/// Whether a network device is a member of `group` (#718): the same tag
+/// rule as [`target_matches_group`].
+pub fn net_target_matches_group(group: &HostGroup, target: &NetTarget) -> bool {
+    tags_match_group(group, &target.tags)
+}
+
 /// Whether a target carrying `tags` is a member of `group`: the same rule as
 /// [`target_matches_group`], for targets that are not SSH hosts (#711).
 fn tags_match_group(group: &HostGroup, tags: &[String]) -> bool {

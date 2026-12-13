@@ -1,0 +1,12 @@
+# 2026-12-11 14:02:11 by RouterOS 7.16
+# software id = ABCD-1234
+#
+# model = RB5009UG+S+
+# serial number = HFF0000000
+/interface bridge
+add name=bridge1
+/ip address
+add address=192.168.88.1/24 comment="lan side of the \
+    office" interface=bridge1 network=192.168.88.0
+/ip service
+set telnet disabled=yes

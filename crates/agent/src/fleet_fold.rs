@@ -344,7 +344,7 @@ impl Failure {
     /// The line is stderr's first non-empty one, or stdout's when stderr
     /// has none; a line that cannot be quoted leaves the exit code alone —
     /// it never falls through to the other stream.
-    fn of(result: &filar_transport::CommandResult) -> Self {
+    pub(crate) fn of(result: &filar_transport::CommandResult) -> Self {
         let line = first_line(&result.stderr).or_else(|| first_line(&result.stdout));
         Self { exit_code: result.exit_code, reason: line.and_then(|l| short_text(l)?.into_iter().next()) }
     }

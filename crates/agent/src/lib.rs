@@ -52,6 +52,7 @@ pub mod kube_redact;
 pub mod kube_tools;
 pub mod kube_write;
 pub mod logs;
+pub mod net_config;
 pub mod long_wait;
 pub mod openai_compat;
 pub mod os_probe;

@@ -1131,7 +1131,7 @@ fn start_pending_kube_fleets(
                 let name = match member.target() {
                     filar_core::FleetTarget::KubePod(pod) => &pod.cluster,
                     filar_core::FleetTarget::KubeCluster(scope) => &scope.cluster,
-                    filar_core::FleetTarget::Ssh(_) => continue,
+                    filar_core::FleetTarget::Ssh(_) | filar_core::FleetTarget::Net(_) => continue,
                 };
                 if !names.contains(name) {
                     names.push(name.clone());
@@ -1919,9 +1919,28 @@ fn wrap_if_read_only(
 fn fleet_connector(command_timeout: Duration) -> filar_agent::fleet_exec::HostConnector {
     Arc::new(move |target: filar_core::FleetTarget| {
         Box::pin(async move {
+            // A network device (#718): its CLI over `PromptExecutor`, behind
+            // the vendor's read-only catalog, with an exit code read from
+            // its error lines so the fleet can classify its answers.
+            if let filar_core::FleetTarget::Net(member) = target {
+                let profile = filar_transport::PromptProfile::for_target(&member.target)?;
+                let exec = filar_transport::PromptExecutor::connect(
+                    member.ssh.clone(),
+                    profile,
+                    ssh_transport_config(Duration::from_secs(member.target.timeout_secs)),
+                    Arc::new(StaticSecretProvider::new()),
+                )
+                .await?;
+                let answers: Arc<dyn CommandExecutor> =
+                    Arc::new(filar_agent::net_config::DeviceAnswers::new(Arc::new(exec)));
+                return Ok(Arc::new(filar_transport::ReadOnlyExecutor::network(
+                    answers,
+                    member.target.vendor,
+                )) as Arc<dyn CommandExecutor>);
+            }
             let filar_core::FleetTarget::Ssh(target) = target else {
                 return Err(CoreError::Other(
-                    "this connector supports SSH fleet members only".into(),
+                    "this connector supports SSH and network fleet members only".into(),
                 ));
             };
             let ssh = SshExecutor::connect_with_provider(
@@ -1947,6 +1966,7 @@ fn fleet_write_connector(command_timeout: Duration) -> filar_agent::fleet_exec::
     Arc::new(move |target: filar_core::FleetTarget| {
         Box::pin(async move {
             let filar_core::FleetTarget::Ssh(target) = target else {
+                // Network devices included (#718): a fleet never writes to them.
                 return Err(CoreError::Other(
                     "canary writes support SSH fleet members only".into(),
                 ));
@@ -1960,6 +1980,31 @@ fn fleet_write_connector(command_timeout: Duration) -> filar_agent::fleet_exec::
             Ok(Arc::new(ssh) as Arc<dyn CommandExecutor>)
         })
     })
+}
+
+/// The members of a fleet as the agent needs them (#718): the vendors when
+/// every member is a network device (empty otherwise — a mixed fleet keeps
+/// the shell prompt), and the distinct read-only catalogs the gate checks a
+/// command against. `None` (no fleet) gives neither.
+fn fleet_member_kinds(
+    fleet: Option<&filar_core::FleetOperation>,
+) -> (Vec<filar_core::NetVendor>, Vec<filar_transport::ReadOnlyCatalog>) {
+    let Some(fleet) = fleet else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut catalogs = Vec::new();
+    for member in fleet.members() {
+        let catalog = filar_agent::fleet_exec::member_catalog(member.target());
+        if !catalogs.contains(&catalog) {
+            catalogs.push(catalog);
+        }
+    }
+    let vendors: Option<Vec<filar_core::NetVendor>> = fleet
+        .members()
+        .iter()
+        .map(|m| m.target().as_net().map(|n| n.target.vendor))
+        .collect();
+    (vendors.unwrap_or_default(), catalogs)
 }
 
 /// The group-level executor for the fleet session `sid` (#435).
@@ -3049,6 +3094,10 @@ async fn run_app(
                     } else {
                         let sid = app.sessions[app.active].id;
                         let in_fleet = app.in_fleet();
+                        // Who the fleet is made of (#718): network devices
+                        // only → the network fleet agent; the members'
+                        // read-only catalogs → the gate.
+                        let fleet_kind = fleet_member_kinds(app.sessions[app.active].fleet.as_ref());
                         let session = &app.sessions[app.active];
                         let mut canary: Option<filar_agent::CanaryFleet> = None;
                         // A WinRM tab (#711): the agent gets the PowerShell
@@ -3112,7 +3161,11 @@ async fn run_app(
                             } else {
                                 None
                             };
-                            let info = format!("fleet {} ({} hosts)", fleet.group_name(), fleet.len());
+                            let info = if fleet_kind.0.is_empty() {
+                                format!("fleet {} ({} hosts)", fleet.group_name(), fleet.len())
+                            } else {
+                                format!("fleet {} ({} network devices)", fleet.group_name(), fleet.len())
+                            };
                             (exec as Arc<dyn CommandExecutor>, false, Some(info))
                         } else if app.in_pod_tab() {
                             // The tab's executor is the pod's `KubeExecutor`;
@@ -3211,6 +3264,7 @@ async fn run_app(
                             app.pod_agent_target(),
                             winrm_tab,
                             net_vendor,
+                            fleet_kind,
                             config.log_sources.clone(),
                             app.replay_runs.get(&sid).is_some_and(|r| {
                                 r.phase == crate::app::runbook_replay::ReplayPhase::Running
@@ -5165,6 +5219,9 @@ fn spawn_agent(
     // A network tab (#717): the device's vendor; the agent gets the network
     // prompt, arbiter context and no secret substitution.
     net: Option<filar_core::NetVendor>,
+    // A fleet's members (#718): their vendors when every member is a
+    // network device (empty otherwise), and their read-only catalogs.
+    fleet_kind: (Vec<filar_core::NetVendor>, Vec<filar_transport::ReadOnlyCatalog>),
     // `query_logs` (#579); the builder drops it for a fleet.
     log_sources: Option<Arc<filar_agent::LogSources>>,
     // The turn is a step of a runbook replay (#669): the prompt gets the
@@ -5250,6 +5307,8 @@ fn spawn_agent(
                 builder = builder.winrm_mode(ssh_info.as_deref());
             } else if let Some(vendor) = net {
                 builder = builder.net_mode(ssh_info.as_deref().unwrap_or("network device"), vendor);
+            } else if fleet && !fleet_kind.0.is_empty() {
+                builder = builder.net_fleet_mode(ssh_info.as_deref().unwrap_or("fleet"), &fleet_kind.0);
             } else if is_local {
                 builder = builder.local_mode().arbiter_local_context();
             } else {
@@ -5261,6 +5320,9 @@ fn spawn_agent(
                 .session_id(sid.0.to_string())
                 .fleet(fleet)
                 .runbook_replay(runbook_replay);
+            if fleet && !fleet_kind.1.is_empty() {
+                builder = builder.fleet_catalogs(fleet_kind.1.clone());
+            }
             if let Some(canary) = canary.clone() {
                 builder = builder.canary_fleet(canary);
             }
@@ -5734,6 +5796,45 @@ async fn load_path_picker_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fleet_of_devices_gets_the_network_agent_and_a_mixed_one_does_not() {
+        let mut sw1 = filar_core::NetTarget::new("sw1", "10.0.0.2", filar_core::NetVendor::Iosxe, "netops");
+        sw1.tags = vec!["core".into()];
+        let mut sw2 = filar_core::NetTarget::new("sw2", "10.0.0.3", filar_core::NetVendor::Junos, "netops");
+        sw2.tags = vec!["core".into()];
+        let group = filar_core::HostGroup {
+            name: "core".into(),
+            match_tags: vec!["core".into()],
+            ..Default::default()
+        };
+        let devices: Vec<filar_core::FleetTarget> = vec![sw1.into(), sw2.into()];
+        let op = filar_core::FleetOperation::open(&group, &devices);
+        let (vendors, catalogs) = fleet_member_kinds(Some(&op));
+        assert_eq!(vendors, [filar_core::NetVendor::Iosxe, filar_core::NetVendor::Junos]);
+        assert_eq!(
+            catalogs,
+            [
+                filar_transport::ReadOnlyCatalog::Network(filar_core::NetVendor::Iosxe),
+                filar_transport::ReadOnlyCatalog::Network(filar_core::NetVendor::Junos),
+            ]
+        );
+        let mut mixed_targets = devices.clone();
+        mixed_targets.push(filar_core::FleetTarget::Ssh(filar_core::SshTarget {
+            name: "jump".into(),
+            host: "jump.example".into(),
+            port: 22,
+            user: "admin".into(),
+            auth: filar_core::SshAuth::Agent,
+            host_key_policy: Default::default(),
+            tags: vec!["core".into()],
+        }));
+        let mixed = filar_core::FleetOperation::open(&group, &mixed_targets);
+        let (vendors, catalogs) = fleet_member_kinds(Some(&mixed));
+        assert!(vendors.is_empty(), "a mixed fleet keeps the shell prompt");
+        assert_eq!(catalogs.len(), 3);
+        assert!(fleet_member_kinds(None).1.is_empty());
+    }
 
     #[test]
     fn a_fleet_executor_is_reused_only_for_the_operation_it_was_built_from() {

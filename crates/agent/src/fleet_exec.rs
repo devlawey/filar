@@ -81,7 +81,7 @@ use filar_core::config::SshTarget;
 use filar_core::error::{CoreError, Result};
 use filar_core::fleet_checks::FleetCheck;
 use filar_core::fleet_op::{FleetOperation, FleetTarget, OperationId};
-use filar_transport::readonly::check_read_only;
+use filar_transport::ReadOnlyCatalog;
 use filar_transport::{is_connection_lost, CommandExecutor, CommandResult};
 
 use crate::fleet_creds::FleetCredentials;
@@ -342,11 +342,31 @@ impl FleetExecutor {
     /// [`run_file_check`](Self::run_file_check), which differ only in how
     /// they fold.
     async fn operate(&self, command: &str) -> Result<Operated<'_>> {
-        check_read_only(command).map_err(|reason| {
-            CoreError::Other(format!(
+        // Each member is held to its own read-only catalog (#718): the
+        // shell's for a host, its vendor's for a network device. A member
+        // whose catalog does not take the command is not applicable to it —
+        // `uname` means nothing to a switch — and is not asked; a command no
+        // member's catalog takes is refused before anyone is contacted.
+        let applicable: Vec<bool> = self
+            .fleet
+            .members()
+            .iter()
+            .map(|m| member_catalog(m.target()).check(command).is_ok())
+            .collect();
+        if !applicable.iter().any(|ok| *ok) {
+            let reason = self
+                .fleet
+                .members()
+                .first()
+                .map(|m| member_catalog(m.target()))
+                .unwrap_or(ReadOnlyCatalog::Posix)
+                .check(command)
+                .err()
+                .unwrap_or_else(|| "no member of the fleet".into());
+            return Err(CoreError::Other(format!(
                 "read-only policy: {reason} — command not sent to any host of the fleet"
-            ))
-        })?;
+            )));
+        }
 
         let started = std::time::Instant::now();
         let (current, cancel) = self.begin_run();
@@ -368,8 +388,9 @@ impl FleetExecutor {
         let handles: Vec<_> = op.handles().collect();
         let mut tasks = Vec::new();
         let mut not_asked = Vec::new();
-        for (handle, exec) in handles.iter().zip(executors.iter()) {
+        for ((handle, exec), applies) in handles.iter().zip(executors.iter()).zip(&applicable) {
             match exec {
+                _ if !applies => not_asked.push((*handle, NotAsked::NotApplicable)),
                 Some(exec) => tasks.push(HostTask::new(*handle, Arc::clone(exec), command)),
                 None => not_asked.push((*handle, NotAsked::Skipped)),
             }
@@ -445,9 +466,59 @@ impl FleetExecutor {
     }
 }
 
+impl FleetExecutor {
+    /// Whether `command` captures the configuration of every member (#718):
+    /// the fleet is made of network devices only, and the command is each
+    /// one's vendor capture command ([`crate::net_config::is_config_capture`]).
+    fn is_config_capture(&self, command: &str) -> bool {
+        let members = self.fleet.members();
+        !members.is_empty()
+            && members.iter().all(|m| {
+                m.target()
+                    .as_net()
+                    .is_some_and(|n| crate::net_config::is_config_capture(n.target.vendor, command))
+            })
+    }
+
+    /// Ask every device for its configuration and compare them (#718).
+    ///
+    /// The command is the one the user approved, sent as it is. What comes
+    /// back for the model is the summary headline and the comparison's
+    /// counts ([`ConfigFold`](crate::net_config::ConfigFold)) — no
+    /// configuration line; the diff goes to the observer, i.e. the UI.
+    async fn run_config_comparison(&self, command: &str) -> Result<CommandResult> {
+        let mut done = self.operate(command).await?;
+        let fold = crate::net_config::fold_configs(command, &done.op, &done.report, &mut done.result)?;
+        let summary = done.result.summary();
+        if let Some(observer) = &self.observer {
+            observer(FleetView::config_comparison(&done.op, self.source, &fold, &summary));
+        }
+        Ok(CommandResult {
+            stdout: format!("{}\n{}", summary.headline(), fold),
+            stderr: String::new(),
+            exit_code: Some(if summary.is_failed() { 1 } else { 0 }),
+            duration: done.started.elapsed(),
+            cwd: None,
+        })
+    }
+}
+
+/// The read-only catalog a fleet member is held to (#718).
+pub fn member_catalog(target: &FleetTarget) -> ReadOnlyCatalog {
+    match target {
+        FleetTarget::Net(member) => ReadOnlyCatalog::Network(member.target.vendor),
+        FleetTarget::Ssh(_) | FleetTarget::KubePod(_) | FleetTarget::KubeCluster(_) => {
+            ReadOnlyCatalog::Posix
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl CommandExecutor for FleetExecutor {
     async fn run(&self, command: &str) -> Result<CommandResult> {
+        if self.is_config_capture(command) {
+            return self.run_config_comparison(command).await;
+        }
         let check = FleetCheck::ad_hoc(command).map_err(CoreError::Other)?;
         let mut done = self.operate(command).await?;
         let registry = PreprocessorRegistry::with_builtins();
@@ -581,6 +652,78 @@ mod tests {
                 Ok(Arc::new(Fixed { stdout, runs }) as Arc<dyn CommandExecutor>)
             })
         })
+    }
+
+    /// A fleet of network devices (#718) under key auth, plus `ssh` hosts.
+    fn device_fleet(devices: &[&str], ssh: &[&str]) -> FleetOperation {
+        let group = HostGroup {
+            name: "core".into(),
+            match_tags: vec!["core".into()],
+            per_host_timeout_secs: 5,
+            ..HostGroup::default()
+        };
+        let mut targets: Vec<FleetTarget> = devices
+            .iter()
+            .map(|n| {
+                let mut t = filar_core::NetTarget::new(*n, format!("{n}.example"), filar_core::NetVendor::Iosxe, "netops");
+                t.auth = filar_core::NetAuth::Agent;
+                t.tags = vec!["core".into()];
+                t.into()
+            })
+            .collect();
+        targets.extend(ssh.iter().map(|n| {
+            FleetTarget::Ssh(SshTarget {
+                name: (*n).into(),
+                host: format!("{n}.example"),
+                port: 22,
+                user: "admin".into(),
+                auth: SshAuth::Agent,
+                host_key_policy: Default::default(),
+                tags: vec!["core".into()],
+            })
+        }));
+        FleetOperation::open(&group, &targets)
+    }
+
+    #[tokio::test]
+    async fn a_configuration_capture_is_compared_and_only_counts_reach_the_model() {
+        const BASE: &str = "Building configuration...\n! Last configuration change at 1\nhostname x\nvlan 10\nend\n";
+        const DRIFT: &str = "Building configuration...\n! Last configuration change at 2\nhostname x\nvlan 10\nvlan 99\nend\n";
+        let op = device_fleet(&["sw1", "sw2", "sw3"], &[]);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let views = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&views);
+        let exec = executor(
+            &op,
+            connector(&[], &[("sw1", BASE), ("sw2", BASE), ("sw3", DRIFT)], Arc::new(AtomicUsize::new(0)), Arc::clone(&runs)),
+        )
+        .with_observer(Arc::new(move |v| seen.lock().unwrap().push(v)));
+        let out = exec.run("show running-config").await.expect("ran");
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        assert!(out.stdout.contains("1 differs"), "{}", out.stdout);
+        assert!(out.stdout.contains("sw3: differs from the reference: +1 / -0 lines"), "{}", out.stdout);
+        assert!(!out.stdout.contains("vlan 99"), "configuration lines never reach the model");
+        let diff = views.lock().unwrap()[0].config_diff.clone().expect("the person gets the diff");
+        assert!(diff.contains("+ vlan 99"), "{diff}");
+        // Any other command is folded as before.
+        let other = exec.run("show clock").await.expect("ran");
+        assert!(!other.stdout.contains("configuration comparison"));
+    }
+
+    #[tokio::test]
+    async fn a_member_whose_catalog_refuses_the_command_is_not_applicable() {
+        let op = device_fleet(&["sw1"], &["web-1"]);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let exec = executor(&op, connector(&[], &[], Arc::new(AtomicUsize::new(0)), Arc::clone(&runs)));
+        let out = exec.run("uname -r").await.expect("the shell host answers");
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the switch is not asked");
+        assert!(out.stdout.contains("1 n/a"), "{}", out.stdout);
+        let out = exec.run("show version").await.expect("the switch answers");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert!(out.stdout.contains("1 n/a"), "{}", out.stdout);
+        // Nobody's catalog takes a write: refused before anyone is asked.
+        assert!(exec.run("reload").await.is_err());
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
     /// More lines than a short answer may have (#505): digest only.

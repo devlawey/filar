@@ -688,6 +688,22 @@ network tab. Every vendor profile has an `identify` spec
 (`show version`, `/system resource print`); `IdentifySpec::parse(output)`
 reads model and version from that command's output without running it.
 
+Fleets of network devices (#718): `FleetTarget::Net(NetMember)` (the
+`NetTarget` and its `SshTarget`; saved by name only), selected by
+`net_target_matches_group`. `FleetCredentials` resolves a device's password
+only from the store under `net_target:<name>`
+(`MissingCredentials::PasswordSourceNotForFleet` for `env` /
+`secret_provider`). `HostState::AuthRejected` (from
+`filar_transport::is_auth_rejected`) is apart from `NoContact` and not
+retried. `FleetExecutor` holds every member to its own catalog
+(`fleet_exec::member_catalog`; refused members are `NotApplicable`) and
+answers a capture command of an all-device fleet with
+`net_config::fold_configs` — `ConfigFold`'s `Display` (counts) for the
+model, `FleetView::config_diff` for the UI. `net_config::DeviceAnswers`
+gives a device executor an exit code from its error lines.
+`AgentBuilder::net_fleet_mode(info, vendors)` and `fleet_catalogs(..)`;
+`fleet_gate::fleet_gate_over(command, ctx, catalogs)`.
+
 ## SSH credentials (password auth)
 
 For `SshAuth::Password`, the SSH password is resolved in this order:

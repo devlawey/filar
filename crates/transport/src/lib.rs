@@ -67,7 +67,7 @@ pub use cwd::{
     posix_cd_input, posix_shell_quote, shell_flavor, usable_proc_cwd, ForegroundCwd, ShellFlavor,
     OSC7_PWD_PROBE, OSC7_RAW_HOST, POWERSHELL_OSC7_PROMPT, PTY_CWD_COMMAND,
 };
-pub use error::is_connection_lost;
+pub use error::{is_auth_rejected, is_connection_lost};
 pub use file_transfer::{
     DirEntry, EntryKind, FileTransfer, LocalFileTransfer, Metadata, PathStyle, TransferReader,
     TransferWriter,

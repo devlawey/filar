@@ -92,6 +92,12 @@ pub enum HostState {
     PodDisappeared,
     /// Asked, and its own deadline expired before an answer (#427).
     TimedOut,
+    /// Reached, and the login was refused (#718): a wrong or stale
+    /// password, a key the device does not accept. Apart from
+    /// [`NoContact`][Self::NoContact] because asking again would be refused
+    /// the same way — it is not worth retrying — and because what to fix is
+    /// the credential, not the network.
+    AuthRejected,
     /// Never reached — the connection was lost or could not be made.
     ///
     /// Separated from [`ExecutionError`][Self::ExecutionError] because
@@ -110,13 +116,14 @@ pub enum HostState {
 
 impl HostState {
     /// Every state, in the order a summary lists them.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Success,
         Self::Divergent,
         Self::ExecutionError,
         Self::AccessDenied,
         Self::PodDisappeared,
         Self::TimedOut,
+        Self::AuthRejected,
         Self::NoContact,
         Self::NotApplicable,
         Self::Skipped,
@@ -142,6 +149,11 @@ impl HostState {
             HostRun::Failed(CoreError::AccessDenied(_)) => Self::AccessDenied,
             HostRun::Failed(CoreError::NotFound(_)) => Self::PodDisappeared,
             HostRun::Failed(CoreError::Unavailable(_)) => Self::NoContact,
+            // Before the connection-lost check: a fleet wraps a refused
+            // login into a lost connection, and it is not one (#718).
+            HostRun::Failed(error) if filar_transport::is_auth_rejected(error) => {
+                Self::AuthRejected
+            }
             HostRun::Failed(error) => {
                 if is_connection_lost(error) {
                     Self::NoContact
@@ -164,9 +176,10 @@ impl HostState {
         )
     }
 
-    /// Whether the host was asked and said nothing.
+    /// Whether the host was asked and said nothing — a refused login
+    /// included: the command never ran (#718).
     pub fn unanswered(&self) -> bool {
-        matches!(self, Self::TimedOut | Self::NoContact)
+        matches!(self, Self::TimedOut | Self::NoContact | Self::AuthRejected)
     }
 
     /// Whether the host was never asked.
@@ -185,7 +198,8 @@ impl HostState {
     /// Only silence is worth repeating. An execution error would fail the
     /// same way, and a host nobody asked has nothing to repeat.
     pub fn worth_retrying(&self) -> bool {
-        self.unanswered()
+        // A refused login is refused again (#718).
+        matches!(self, Self::TimedOut | Self::NoContact)
     }
 
     /// Short label for a panel cell or a log line.
@@ -197,6 +211,7 @@ impl HostState {
             Self::AccessDenied => "access denied",
             Self::PodDisappeared => "pod disappeared",
             Self::TimedOut => "timeout",
+            Self::AuthRejected => "auth rejected",
             Self::NoContact => "no contact",
             Self::NotApplicable => "n/a",
             Self::Skipped => "skipped",

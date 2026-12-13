@@ -158,9 +158,9 @@ impl KubeFleet {
             let cluster = match member.target() {
                 FleetTarget::KubePod(pod) => &pod.cluster,
                 FleetTarget::KubeCluster(scope) => &scope.cluster,
-                FleetTarget::Ssh(_) => {
+                FleetTarget::Ssh(_) | FleetTarget::Net(_) => {
                     return Err(CoreError::Other(
-                        "SSH member found in a Kubernetes fleet".into(),
+                        "SSH or network member found in a Kubernetes fleet".into(),
                     ));
                 }
             };
@@ -256,9 +256,9 @@ impl KubeFleet {
             let cluster_name = match &target {
                 FleetTarget::KubePod(pod) => &pod.cluster,
                 FleetTarget::KubeCluster(scope) => &scope.cluster,
-                FleetTarget::Ssh(_) => {
+                FleetTarget::Ssh(_) | FleetTarget::Net(_) => {
                     return Err(CoreError::Other(
-                        "SSH member found in a Kubernetes fleet".into(),
+                        "SSH or network member found in a Kubernetes fleet".into(),
                     ));
                 }
             };

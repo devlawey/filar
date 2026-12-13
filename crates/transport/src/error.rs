@@ -42,9 +42,35 @@ pub fn is_connection_lost(err: &CoreError) -> bool {
     }
 }
 
+/// Marker every login refusal of this crate carries: `password
+/// authentication rejected`, `publickey authentication rejected`, `SSH agent
+/// authentication rejected: …` ([`crate::auth`]).
+pub const AUTH_REJECTED_MARKER: &str = "authentication rejected";
+
+/// Whether `err` says the server refused the login (#718) — as opposed to a
+/// host that could not be reached at all. A fleet reports the two as
+/// different outcomes. The message is matched whatever variant carries it,
+/// since a fleet wraps a failed connection into a connection-lost error.
+pub fn is_auth_rejected(err: &CoreError) -> bool {
+    err.to_string().to_ascii_lowercase().contains(AUTH_REJECTED_MARKER)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_login_is_told_apart_from_a_lost_connection() {
+        for msg in [
+            "password authentication rejected",
+            "publickey authentication rejected",
+            "SSH agent authentication rejected: the server accepted none of the agent's 2 key(s)",
+        ] {
+            assert!(is_auth_rejected(&CoreError::Other(msg.into())), "{msg}");
+            assert!(is_auth_rejected(&CoreError::ConnectionLost(format!("connection lost: {msg}"))));
+        }
+        assert!(!is_auth_rejected(&CoreError::ConnectionLost("connection refused".into())));
+    }
 
     #[test]
     fn typed_connection_lost_is_detected() {

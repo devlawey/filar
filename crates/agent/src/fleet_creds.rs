@@ -68,6 +68,12 @@ pub enum MissingCredentials {
     /// Key auth with an encrypted key, and the OS credential store holds no
     /// passphrase for this host (#480).
     NoPassphrase,
+    /// A network device whose `password_source` is `env` or
+    /// `secret_provider` (#718). `NET_PASSWORD` is one variable for every
+    /// device — a group-wide password, which a fleet never sends — and the
+    /// fleet resolves only from the OS credential store, under the
+    /// device's own `net_target:<name>`.
+    PasswordSourceNotForFleet,
 }
 
 impl fmt::Display for MissingCredentials {
@@ -76,6 +82,9 @@ impl fmt::Display for MissingCredentials {
             Self::NoPassword => "no password in the OS credential store",
             Self::StoreUnavailable => "OS credential store unavailable",
             Self::NoPassphrase => "encrypted SSH key, no passphrase in the OS credential store",
+            Self::PasswordSourceNotForFleet => {
+                "password_source is env or secret_provider; a fleet reads only the OS credential store"
+            }
         })
     }
 }
@@ -149,11 +158,38 @@ fn resolve_one(
     target: &FleetTarget,
     store: &dyn SecretProvider,
 ) -> Result<FleetTarget, MissingCredentials> {
-    let FleetTarget::Ssh(target) = target else {
+    match target {
+        FleetTarget::Ssh(target) => resolve_ssh(target, store).map(FleetTarget::Ssh),
+        FleetTarget::Net(member) => resolve_net(member, store).map(FleetTarget::Net),
         // Kubernetes access comes from kubeconfig, never keyring.
-        return Ok(target.clone());
-    };
-    resolve_ssh(target, store).map(FleetTarget::Ssh)
+        FleetTarget::KubePod(_) | FleetTarget::KubeCluster(_) => Ok(target.clone()),
+    }
+}
+
+/// A network device's own credentials (#718). A key or the SSH agent
+/// resolves like an SSH member; a password comes only from the OS
+/// credential store, under the device's own `net_target:<name>`.
+fn resolve_net(
+    member: &filar_core::NetMember,
+    store: &dyn SecretProvider,
+) -> Result<filar_core::NetMember, MissingCredentials> {
+    use filar_core::{NetAuth, NetPasswordSource};
+    let mut ready = member.clone();
+    match member.target.auth {
+        NetAuth::Key | NetAuth::Agent => {
+            ready.ssh = resolve_ssh(&member.ssh, store)?;
+        }
+        NetAuth::Password => {
+            if member.target.password_source != NetPasswordSource::Keyring {
+                return Err(MissingCredentials::PasswordSourceNotForFleet);
+            }
+            let password = stored(store, &member.target.password_secret_name())?;
+            ready.ssh.auth = SshAuth::Password {
+                password: Some(password),
+            };
+        }
+    }
+    Ok(ready)
 }
 
 fn resolve_ssh(
@@ -213,6 +249,42 @@ mod tests {
     use filar_core::secrets::StaticSecretProvider;
 
     use super::*;
+
+    #[test]
+    fn a_network_device_takes_only_its_own_stored_password() {
+        use filar_core::{NetPasswordSource, NetTarget, NetVendor};
+        let mut sw1 = NetTarget::new("sw1", "10.0.0.1", NetVendor::Iosxe, "netops");
+        sw1.tags = vec!["core".into()];
+        let mut sw2 = sw1.clone();
+        sw2.name = "sw2".into();
+        let mut sw3 = sw1.clone();
+        sw3.name = "sw3".into();
+        sw3.password_source = NetPasswordSource::Env;
+        let group = HostGroup {
+            name: "core".into(),
+            match_tags: vec!["core".into()],
+            ..Default::default()
+        };
+        let targets: Vec<FleetTarget> = [sw1, sw2, sw3].into_iter().map(Into::into).collect();
+        let op = FleetOperation::open(&group, &targets);
+        assert_eq!(op.len(), 3);
+        let store = StaticSecretProvider::new();
+        store.insert("net_target:sw1", "pw-1");
+        // sw3's own entry is ignored: its source is the shared NET_PASSWORD.
+        store.insert("net_target:sw3", "pw-3");
+        let creds = FleetCredentials::resolve(&op, &store);
+        let FleetTarget::Net(ready) = creds.ready(0).expect("sw1 has a password") else {
+            panic!("a network member stays a network member");
+        };
+        assert_eq!(ready.ssh.auth, SshAuth::Password { password: Some("pw-1".into()) });
+        let handles: Vec<_> = op.handles().collect();
+        assert_eq!(creds.missing(&op, handles[1]), Some(MissingCredentials::NoPassword));
+        assert_eq!(
+            creds.missing(&op, handles[2]),
+            Some(MissingCredentials::PasswordSourceNotForFleet)
+        );
+        assert_eq!(creds.participants(&op), ["sw1"]);
+    }
 
     fn target(name: &str, auth: SshAuth) -> SshTarget {
         SshTarget {

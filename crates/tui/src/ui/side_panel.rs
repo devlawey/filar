@@ -333,6 +333,7 @@ fn dropped_mark(app: &App, state: filar_agent::fleet_result::HostState, glyphs: 
     match state {
         HostState::NoContact
         | HostState::TimedOut
+        | HostState::AuthRejected
         | HostState::ExecutionError
         | HostState::AccessDenied
         | HostState::PodDisappeared => (glyphs.op_failed, Style::default().fg(app.theme.danger)),
@@ -645,6 +646,7 @@ mod tests {
         app.active_session_mut().fleet = Some(operation.clone());
         app.active_session_mut().fleet_view = Some(FleetView {
             canary: None,
+            config_diff: None,
             operation: operation.id(),
             source: operation.id(),
             command: "k8s_get pod -l app=web".into(),
