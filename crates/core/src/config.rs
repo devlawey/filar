@@ -1221,7 +1221,7 @@ struct NetTargetFields {
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
-    timeout_secs: Option<u64>,
+    timeout_secs: Option<i64>,
     #[serde(default)]
     prompt_regex: Option<String>,
 }
@@ -1253,6 +1253,15 @@ impl TryFrom<NetTargetFields> for NetTarget {
         let port = raw.port.unwrap_or(i64::from(DEFAULT_NET_PORT));
         let port = u16::try_from(port)
             .map_err(|_| format!("net_targets: \"{label}\": port: must be between 1 and 65535"))?;
+        // Signed in the raw form so a negative value is reported with the
+        // target's name instead of a bare TOML type error.
+        let timeout_secs = match raw.timeout_secs {
+            None => DEFAULT_NET_TIMEOUT_SECS,
+            Some(t) => u64::try_from(t)
+                .ok()
+                .filter(|t| *t > 0)
+                .ok_or_else(|| format!("net_targets: \"{label}\": timeout_secs: must be at least 1"))?,
+        };
         Ok(Self {
             name: raw.name,
             host: raw.host,
@@ -1264,7 +1273,7 @@ impl TryFrom<NetTargetFields> for NetTarget {
             key_path: raw.key_path,
             enable_secret_name: raw.enable_secret_name,
             tags: raw.tags,
-            timeout_secs: raw.timeout_secs.unwrap_or(DEFAULT_NET_TIMEOUT_SECS),
+            timeout_secs,
             prompt_regex: raw.prompt_regex,
         })
     }
@@ -2248,13 +2257,15 @@ fn reject_secret_values(value: &toml::Value) -> std::result::Result<(), String> 
 /// The same structural check for `[[net_targets]]` (#713): neither a login
 /// password nor an enable secret may be written into the file.
 fn reject_net_secret_values(value: &toml::Value) -> std::result::Result<(), String> {
-    let Some(targets) = value.get("net_targets").and_then(toml::Value::as_array) else {
+    let Some(section) = value.get("net_targets") else {
         return Ok(());
     };
+    // Any other shape fails typed parsing with an error that quotes the
+    // source line — which may hold a secret. Report it without the source.
+    const SHAPE: &str = "net_targets: must be an array of tables ([[net_targets]] entries)";
+    let targets = section.as_array().ok_or_else(|| SHAPE.to_string())?;
     for target in targets {
-        let Some(table) = target.as_table() else {
-            continue;
-        };
+        let table = target.as_table().ok_or_else(|| SHAPE.to_string())?;
         for key in ["password", "enable_secret", "enable_password"] {
             if !table.contains_key(key) {
                 continue;
@@ -3095,6 +3106,26 @@ confirm_mode = "explain"
         );
         assert!(err.contains("name must not be empty"), "{err}");
         assert!(!err.contains("nameless-secret"), "{err}");
+    }
+
+    #[test]
+    fn net_target_negative_timeout_names_the_target() {
+        let err = net_err("timeout_secs = -1\n");
+        assert!(err.contains("core-sw1"), "{err}");
+        assert!(err.contains("timeout_secs"), "{err}");
+    }
+
+    #[test]
+    fn malformed_net_targets_section_is_rejected_without_quoting_it() {
+        for toml in [
+            "net_targets = { name = \"core-sw1\", password = \"inline-secret-1\" }\n",
+            "net_targets = [\"inline-secret-2\"]\n",
+            "net_targets = \"inline-secret-3\"\n",
+        ] {
+            let err = winrm_err_raw(toml);
+            assert!(err.contains("array of tables"), "{toml}: {err}");
+            assert!(!err.contains("inline-secret"), "{toml}: {err}");
+        }
     }
 
     #[test]
