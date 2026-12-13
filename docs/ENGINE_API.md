@@ -591,6 +591,51 @@ timeout, and the Basic/CA transport constraints. This issue adds configuration
 only: no WinRM executor or front-end target is connected yet, and
 `CommandExecutor` is unchanged.
 
+## Network target configuration (`[[net_targets]]`, #713)
+
+`filar_core::{NetTarget, NetVendor, NetAuth, NetPasswordSource}` describe a
+named network device (switch, router, firewall) reached over SSH with a vendor
+CLI. `Config::net_targets` holds the entries and `Config::net_target(name)`
+looks one up. Names share one space with SSH targets, Kubernetes clusters and
+WinRM targets, so `Config::load` rejects a duplicate in any pair of sections.
+`NetTarget::tags` feed the same `tag_policy_floor` / `[[tag_policies]]`
+tightening as the other target kinds.
+
+```toml
+[[net_targets]]
+name = "core-sw1"
+host = "10.0.0.2"
+# port = 22                     # default: 22
+vendor = "iosxe"                # required: ios, iosxe, nxos, junos, routeros
+username = "netops"
+auth = "password"               # password (default), key or agent
+password_source = "keyring"     # keyring (default), env or secret_provider
+# key_path = "~/.ssh/id_net"    # auth = "key" only
+enable_secret_name = "core-sw1-enable" # the secret's NAME, never its value
+tags = ["prod", "core"]
+timeout_secs = 60               # default: 60; must be positive
+# prompt_regex = "^core-sw1[>#]$" # optional override of the vendor prompt
+```
+
+No secret value has a configuration field. `password_source` selects the
+login password's resolver: `keyring` uses OS credential-store entry
+`net_target:<name>` (`NetTarget::password_secret_name`), `env` uses
+`NET_PASSWORD`, `secret_provider` uses the configured chain under
+`net_target:<name>`. The enable (privileged-mode) secret is referenced only by
+`enable_secret_name` and resolved through the `SecretProvider` at use. TOML
+keys `password`, `enable_secret` and `enable_password` are rejected before
+typed parsing, so the error never quotes the value; serialization and `Debug`
+show only selectors and names.
+
+Validation at `Config::load` names the target and the offending field: a
+missing or unknown `vendor` (listing the supported ones), unknown
+`auth`/`password_source`, an empty name/host/username, a host with
+whitespace, a zero or out-of-range port, a zero timeout, `key_path` without
+`auth = "key"`, an empty or whitespace-containing `enable_secret_name`, and a
+`prompt_regex` that is empty or not a valid regular expression. This issue
+adds configuration only; vendor profiles and the executor wiring come with
+#714–#717.
+
 ## SSH credentials (password auth)
 
 For `SshAuth::Password`, the SSH password is resolved in this order:

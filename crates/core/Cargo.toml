@@ -14,3 +14,6 @@ zeroize = { workspace = true }
 keyring = "3"
 dirs = { workspace = true }
 sha2 = "0.11"
+# `prompt_regex` of `[[net_targets]]` is validated at load (#713); already in
+# the tree.
+regex = "1"

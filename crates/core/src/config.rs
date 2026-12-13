@@ -105,6 +105,13 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub winrm_targets: Vec<WinrmTarget>,
 
+    /// Named network devices from `[[net_targets]]` (#713): switches and
+    /// routers with a vendor CLI. They share the target namespace and
+    /// tag-policy model with the other target kinds. Only secret *sources*
+    /// and secret *names* live here, never secret values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub net_targets: Vec<NetTarget>,
+
     /// Centralised log stores from `[[log_sources]]` (#579), queried by the
     /// agent's `query_logs` tool from any tab. Keys are referenced by name
     /// (`key_env`) only.
@@ -150,6 +157,7 @@ impl Default for Config {
             risk_scorer_error: None,
             kube_clusters: Vec::new(),
             winrm_targets: Vec::new(),
+            net_targets: Vec::new(),
             log_sources: Vec::new(),
             secret_provider: None,
             audit: AuditConfig::default(),
@@ -959,6 +967,315 @@ impl WinrmTarget {
             return Err(field_error("timeout_secs", "must be at least 1"));
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Network device target (#713)
+// ---------------------------------------------------------------------------
+
+/// Default SSH port of a network device.
+pub const DEFAULT_NET_PORT: u16 = 22;
+/// Default per-command timeout of a network device, seconds.
+pub const DEFAULT_NET_TIMEOUT_SECS: u64 = 60;
+
+/// Network operating system of a [`NetTarget`]. Selects the prompt / pager
+/// profile of the device; an unknown value is a load error naming the field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetVendor {
+    /// Cisco IOS.
+    Ios,
+    /// Cisco IOS-XE.
+    Iosxe,
+    /// Cisco NX-OS.
+    Nxos,
+    /// Juniper Junos.
+    Junos,
+    /// MikroTik RouterOS.
+    Routeros,
+}
+
+impl NetVendor {
+    /// Every vendor, in the order they are listed in messages.
+    pub const ALL: [NetVendor; 5] = [Self::Ios, Self::Iosxe, Self::Nxos, Self::Junos, Self::Routeros];
+
+    /// The value used in `config.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ios => "ios",
+            Self::Iosxe => "iosxe",
+            Self::Nxos => "nxos",
+            Self::Junos => "junos",
+            Self::Routeros => "routeros",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.as_str() == value)
+    }
+}
+
+/// How a network device authenticates the SSH login.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetAuth {
+    /// Password from [`NetTarget::password_source`] (default).
+    #[default]
+    Password,
+    /// Private key file [`NetTarget::key_path`]; its passphrase comes from
+    /// the same sources as for SSH targets, never from the config.
+    Key,
+    /// The system SSH agent.
+    Agent,
+}
+
+impl NetAuth {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "password" => Some(Self::Password),
+            "key" => Some(Self::Key),
+            "agent" => Some(Self::Agent),
+            _ => None,
+        }
+    }
+}
+
+/// Where the login password of a network device comes from. The
+/// configuration stores only this selector, never the password.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetPasswordSource {
+    /// OS credential store entry `net_target:<name>` (default).
+    #[default]
+    Keyring,
+    /// Process environment variable `NET_PASSWORD`.
+    Env,
+    /// The configured `[secret_provider]` chain, logical name
+    /// `net_target:<name>`.
+    SecretProvider,
+}
+
+impl NetPasswordSource {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "keyring" => Some(Self::Keyring),
+            "env" => Some(Self::Env),
+            "secret_provider" => Some(Self::SecretProvider),
+            _ => None,
+        }
+    }
+}
+
+/// A named network device from `[[net_targets]]` (#713): a switch, router
+/// or firewall reached over SSH with a vendor CLI.
+///
+/// No secret value is deserialised, stored, serialised or exposed through
+/// `Debug`: the login password is selected by
+/// [`password_source`](Self::password_source), and the enable secret is
+/// referenced by its *name* in [`enable_secret_name`](Self::enable_secret_name),
+/// resolved through the `SecretProvider` at use. A `password`,
+/// `enable_secret` or `enable_password` key in the file is rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "NetTargetFields")]
+pub struct NetTarget {
+    /// Target name, unique across SSH, Kubernetes, WinRM and network targets.
+    pub name: String,
+    /// Device host name or IP address.
+    pub host: String,
+    /// SSH port (default 22).
+    pub port: u16,
+    /// Network operating system; required.
+    pub vendor: NetVendor,
+    /// Login user name.
+    pub username: String,
+    /// Login method (default password).
+    pub auth: NetAuth,
+    /// Password source for `auth = "password"` (default OS keyring).
+    pub password_source: NetPasswordSource,
+    /// Private key for `auth = "key"`; `None` uses the default key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<PathBuf>,
+    /// Logical name of the enable (privileged-mode) secret in the
+    /// `SecretProvider` chain — the name, never the value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_secret_name: Option<String>,
+    /// Free-form tags; they feed [`tag_policy_floor`] like the tags of every
+    /// other target kind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Per-command timeout in seconds (default 60).
+    pub timeout_secs: u64,
+    /// Overrides the vendor's prompt pattern for this device (a regular
+    /// expression matched against the last line of output).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_regex: Option<String>,
+}
+
+impl NetTarget {
+    /// A target with the given name, host, vendor and user, everything else
+    /// at its default.
+    pub fn new(
+        name: impl Into<String>,
+        host: impl Into<String>,
+        vendor: NetVendor,
+        username: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            host: host.into(),
+            port: DEFAULT_NET_PORT,
+            vendor,
+            username: username.into(),
+            auth: NetAuth::Password,
+            password_source: NetPasswordSource::Keyring,
+            key_path: None,
+            enable_secret_name: None,
+            tags: Vec::new(),
+            timeout_secs: DEFAULT_NET_TIMEOUT_SECS,
+            prompt_regex: None,
+        }
+    }
+
+    /// Reject definitions that cannot work. Every error names the target
+    /// and the offending field.
+    pub fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            return Err(CoreError::Config("net_targets: name must not be empty".into()));
+        }
+        let field_error = |field: &str, message: &str| {
+            CoreError::Config(format!("net_targets: \"{}\": {field}: {message}", self.name))
+        };
+        if self.host.trim().is_empty() {
+            return Err(field_error("host", "must not be empty"));
+        }
+        if self.host.chars().any(char::is_whitespace) {
+            return Err(field_error("host", "must be a host name or IP address without whitespace"));
+        }
+        if self.port == 0 {
+            return Err(field_error("port", "must be between 1 and 65535"));
+        }
+        if self.username.trim().is_empty() {
+            return Err(field_error("username", "must not be empty"));
+        }
+        if let Some(path) = &self.key_path {
+            if path.as_os_str().is_empty() {
+                return Err(field_error("key_path", "must not be empty"));
+            }
+            if self.auth != NetAuth::Key {
+                return Err(field_error("key_path", "is used only with auth = \"key\""));
+            }
+        }
+        if let Some(name) = &self.enable_secret_name {
+            if name.trim().is_empty() || name.chars().any(char::is_whitespace) {
+                return Err(field_error(
+                    "enable_secret_name",
+                    "must be a secret name without whitespace (the name, not the secret)",
+                ));
+            }
+        }
+        if self.timeout_secs == 0 {
+            return Err(field_error("timeout_secs", "must be at least 1"));
+        }
+        if let Some(pattern) = &self.prompt_regex {
+            if pattern.trim().is_empty() {
+                return Err(field_error("prompt_regex", "must not be empty (omit it for the vendor default)"));
+            }
+            if let Err(e) = regex::Regex::new(pattern) {
+                return Err(field_error("prompt_regex", &format!("is not a valid regular expression: {e}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// The logical secret name of the login password for the keyring and
+    /// `secret_provider` sources: `net_target:<name>`.
+    pub fn password_secret_name(&self) -> String {
+        format!("net_target:{}", self.name)
+    }
+}
+
+/// Raw form, to report an unknown or missing enum value together with its
+/// target and field.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetTargetFields {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    port: Option<i64>,
+    #[serde(default)]
+    vendor: Option<String>,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    auth: Option<String>,
+    #[serde(default)]
+    password_source: Option<String>,
+    #[serde(default)]
+    key_path: Option<PathBuf>,
+    #[serde(default)]
+    enable_secret_name: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    timeout_secs: Option<i64>,
+    #[serde(default)]
+    prompt_regex: Option<String>,
+}
+
+impl TryFrom<NetTargetFields> for NetTarget {
+    type Error = String;
+
+    fn try_from(raw: NetTargetFields) -> std::result::Result<Self, Self::Error> {
+        let label = if raw.name.trim().is_empty() { "<unnamed>" } else { raw.name.as_str() };
+        let vendors = NetVendor::ALL.map(NetVendor::as_str).join(", ");
+        let vendor_value = raw
+            .vendor
+            .as_deref()
+            .ok_or_else(|| format!("net_targets: \"{label}\": vendor: required (one of {vendors})"))?;
+        let vendor = NetVendor::parse(vendor_value).ok_or_else(|| {
+            format!("net_targets: \"{label}\": vendor: unknown value \"{vendor_value}\" (expected one of {vendors})")
+        })?;
+        let auth_value = raw.auth.as_deref().unwrap_or("password");
+        let auth = NetAuth::parse(auth_value).ok_or_else(|| {
+            format!("net_targets: \"{label}\": auth: unknown value \"{auth_value}\" (expected password, key or agent)")
+        })?;
+        let source_value = raw.password_source.as_deref().unwrap_or("keyring");
+        let password_source = NetPasswordSource::parse(source_value).ok_or_else(|| {
+            format!(
+                "net_targets: \"{label}\": password_source: unknown value \"{source_value}\" \
+                 (expected keyring, env or secret_provider)"
+            )
+        })?;
+        let port = raw.port.unwrap_or(i64::from(DEFAULT_NET_PORT));
+        let port = u16::try_from(port)
+            .map_err(|_| format!("net_targets: \"{label}\": port: must be between 1 and 65535"))?;
+        // Signed in the raw form so a negative value is reported with the
+        // target's name instead of a bare TOML type error.
+        let timeout_secs = match raw.timeout_secs {
+            None => DEFAULT_NET_TIMEOUT_SECS,
+            Some(t) => u64::try_from(t)
+                .ok()
+                .filter(|t| *t > 0)
+                .ok_or_else(|| format!("net_targets: \"{label}\": timeout_secs: must be at least 1"))?,
+        };
+        Ok(Self {
+            name: raw.name,
+            host: raw.host,
+            port,
+            vendor,
+            username: raw.username,
+            auth,
+            password_source,
+            key_path: raw.key_path,
+            enable_secret_name: raw.enable_secret_name,
+            tags: raw.tags,
+            timeout_secs,
+            prompt_regex: raw.prompt_regex,
+        })
     }
 }
 
@@ -1932,6 +2249,47 @@ impl KubeCluster {
 /// Reject a WinRM password before serde's `deny_unknown_fields` can produce a
 /// TOML error quoting its source line. This structural check does not depend on
 /// the wording of a serde or `toml` error and never includes the value.
+fn reject_secret_values(value: &toml::Value) -> std::result::Result<(), String> {
+    reject_winrm_password_values(value)?;
+    reject_net_secret_values(value)
+}
+
+/// The same structural check for `[[net_targets]]` (#713): neither a login
+/// password nor an enable secret may be written into the file.
+fn reject_net_secret_values(value: &toml::Value) -> std::result::Result<(), String> {
+    let Some(section) = value.get("net_targets") else {
+        return Ok(());
+    };
+    // Any other shape fails typed parsing with an error that quotes the
+    // source line — which may hold a secret. Report it without the source.
+    const SHAPE: &str = "net_targets: must be an array of tables ([[net_targets]] entries)";
+    let targets = section.as_array().ok_or_else(|| SHAPE.to_string())?;
+    for target in targets {
+        let table = target.as_table().ok_or_else(|| SHAPE.to_string())?;
+        for key in ["password", "enable_secret", "enable_password"] {
+            if !table.contains_key(key) {
+                continue;
+            }
+            let name = table
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .ok_or_else(|| {
+                    format!("net_targets: name must not be empty (while rejecting {key})")
+                })?;
+            let hint = if key == "password" {
+                "use password_source = \"keyring\", \"env\" or \"secret_provider\""
+            } else {
+                "use enable_secret_name with the secret's name in the secret provider"
+            };
+            return Err(format!(
+                "net_targets: \"{name}\": {key}: values are forbidden; {hint}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn reject_winrm_password_values(value: &toml::Value) -> std::result::Result<(), String> {
     let Some(targets) = value.get("winrm_targets").and_then(toml::Value::as_array) else {
         return Ok(());
@@ -1977,7 +2335,7 @@ impl Config {
                 path.display()
             ))
         })?;
-        reject_winrm_password_values(&value).map_err(|message| {
+        reject_secret_values(&value).map_err(|message| {
             CoreError::Config(format!(
                 "failed to parse config file {}: {message}",
                 path.display()
@@ -2002,6 +2360,9 @@ impl Config {
             cluster.validate()?;
         }
         for target in &cfg.winrm_targets {
+            target.validate()?;
+        }
+        for target in &cfg.net_targets {
             target.validate()?;
         }
         cfg.validate_target_names()?;
@@ -2196,9 +2557,15 @@ impl Config {
         self.winrm_targets.iter().find(|t| t.name == name)
     }
 
-    /// Enforce one target-name space (#562, #707): `--target` and Ctrl+O
-    /// resolve a name without knowing whether it is an SSH host, a cluster or
-    /// a WinRM endpoint, so a name repeated anywhere is ambiguous and rejected.
+    /// Look up a network device by name (#713).
+    pub fn net_target(&self, name: &str) -> Option<&NetTarget> {
+        self.net_targets.iter().find(|t| t.name == name)
+    }
+
+    /// Enforce one target-name space (#562, #707, #713): `--target` and
+    /// Ctrl+O resolve a name without knowing whether it is an SSH host, a
+    /// cluster, a WinRM endpoint or a network device, so a name repeated
+    /// anywhere is ambiguous and rejected.
     fn validate_target_names(&self) -> Result<()> {
         let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
         let all = self
@@ -2214,12 +2581,18 @@ impl Config {
                 self.winrm_targets
                     .iter()
                     .map(|t| (t.name.as_str(), "[[winrm_targets]]")),
+            )
+            .chain(
+                self.net_targets
+                    .iter()
+                    .map(|t| (t.name.as_str(), "[[net_targets]]")),
             );
         for (name, section) in all {
             if let Some(previous) = seen.insert(name, section) {
                 return Err(CoreError::Config(format!(
                     "duplicate target name \"{name}\": used in {previous} and {section}; \
-                     names are shared between SSH targets, Kubernetes clusters and WinRM targets"
+                     names are shared between SSH targets, Kubernetes clusters, WinRM targets \
+                     and network targets"
                 )));
             }
         }
@@ -2567,6 +2940,227 @@ confirm_mode = "explain"
 
         let duplicate = format!("[[winrm_targets]]\n{base}[[winrm_targets]]\n{base}");
         let err = winrm_err_raw(&duplicate);
+        assert!(err.contains("duplicate target name \"shared\""), "{err}");
+    }
+
+    // ── Network targets (#713) ────────────────────────────────
+
+    fn net_toml(extra: &str) -> String {
+        format!(
+            "[[net_targets]]\nname = \"core-sw1\"\nhost = \"10.0.0.2\"\n\
+             vendor = \"ios\"\nusername = \"netops\"\n{extra}"
+        )
+    }
+
+    fn net_err(extra: &str) -> String {
+        winrm_err_raw(&net_toml(extra))
+    }
+
+    #[test]
+    fn net_targets_absent_by_default() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.net_targets.is_empty());
+        assert!(cfg.net_target("core-sw1").is_none());
+        let text = toml::to_string(&cfg).unwrap();
+        assert!(!text.contains("net_targets"), "{text}");
+    }
+
+    #[test]
+    fn net_target_minimal_entry_uses_defaults() {
+        let cfg = load_str(&net_toml(""));
+        let target = cfg.net_target("core-sw1").unwrap();
+        assert_eq!(
+            *target,
+            NetTarget::new("core-sw1", "10.0.0.2", NetVendor::Ios, "netops")
+        );
+        assert_eq!(target.port, DEFAULT_NET_PORT);
+        assert_eq!(target.auth, NetAuth::Password);
+        assert_eq!(target.password_source, NetPasswordSource::Keyring);
+        assert_eq!(target.timeout_secs, DEFAULT_NET_TIMEOUT_SECS);
+        assert_eq!(target.key_path, None);
+        assert_eq!(target.enable_secret_name, None);
+        assert_eq!(target.prompt_regex, None);
+        assert!(target.tags.is_empty());
+        assert_eq!(target.password_secret_name(), "net_target:core-sw1");
+    }
+
+    #[test]
+    fn net_target_accepts_every_vendor() {
+        for (value, vendor) in [
+            ("ios", NetVendor::Ios),
+            ("iosxe", NetVendor::Iosxe),
+            ("nxos", NetVendor::Nxos),
+            ("junos", NetVendor::Junos),
+            ("routeros", NetVendor::Routeros),
+        ] {
+            let toml = format!(
+                "[[net_targets]]\nname = \"dev\"\nhost = \"10.0.0.9\"\n\
+                 vendor = \"{value}\"\nusername = \"netops\"\n"
+            );
+            let cfg = load_str(&toml);
+            let target = cfg.net_target("dev").unwrap();
+            assert_eq!(target.vendor, vendor, "{value}");
+            assert_eq!(vendor.as_str(), value);
+            let text = toml::to_string(&cfg).unwrap();
+            assert!(text.contains(&format!("vendor = \"{value}\"")), "{text}");
+        }
+    }
+
+    #[test]
+    fn net_target_unknown_or_missing_vendor_names_the_field() {
+        let err = winrm_err_raw(
+            "[[net_targets]]\nname = \"core-sw1\"\nhost = \"10.0.0.2\"\n\
+             vendor = \"eos\"\nusername = \"netops\"\n",
+        );
+        assert!(err.contains("core-sw1"), "{err}");
+        assert!(err.contains("vendor"), "{err}");
+        assert!(err.contains("eos"), "{err}");
+        assert!(err.contains("ios, iosxe, nxos, junos, routeros"), "{err}");
+
+        let err = winrm_err_raw(
+            "[[net_targets]]\nname = \"core-sw1\"\nhost = \"10.0.0.2\"\nusername = \"netops\"\n",
+        );
+        assert!(err.contains("vendor: required"), "{err}");
+    }
+
+    #[test]
+    fn net_target_parses_all_fields_and_feeds_tag_policies() {
+        let cfg = load_str(&net_toml(
+            "port = 2222\nauth = \"key\"\nkey_path = \"/home/netops/.ssh/id_net\"\n\
+             enable_secret_name = \"core-sw1-enable\"\ntags = [\"prod\", \"core\"]\n\
+             timeout_secs = 120\nprompt_regex = \"^core-sw1[>#]$\"\n",
+        ));
+        let target = cfg.net_target("core-sw1").unwrap();
+        assert_eq!(target.port, 2222);
+        assert_eq!(target.auth, NetAuth::Key);
+        assert_eq!(target.key_path, Some(PathBuf::from("/home/netops/.ssh/id_net")));
+        assert_eq!(target.enable_secret_name.as_deref(), Some("core-sw1-enable"));
+        assert_eq!(target.tags, vec!["prod", "core"]);
+        assert_eq!(target.timeout_secs, 120);
+        assert_eq!(target.prompt_regex.as_deref(), Some("^core-sw1[>#]$"));
+        let policies = [policy("prod", CommandConfirmMode::Always)];
+        assert_eq!(
+            tag_policy_floor(CommandConfirmMode::Allowlist, &policies, &target.tags),
+            Some(CommandConfirmMode::Always)
+        );
+        let roundtrip: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(roundtrip.net_targets, cfg.net_targets);
+
+        let env = load_str(&net_toml("password_source = \"env\"\n"));
+        assert_eq!(env.net_target("core-sw1").unwrap().password_source, NetPasswordSource::Env);
+        let agent = load_str(&net_toml("auth = \"agent\"\n"));
+        assert_eq!(agent.net_target("core-sw1").unwrap().auth, NetAuth::Agent);
+    }
+
+    #[test]
+    fn net_target_validation_names_target_and_field() {
+        let cases = [
+            ("port = 0\n", "port"),
+            ("port = 70000\n", "port"),
+            ("timeout_secs = 0\n", "timeout_secs"),
+            ("auth = \"telnet\"\n", "auth"),
+            ("password_source = \"literal\"\n", "password_source"),
+            ("key_path = \"/tmp/id\"\n", "key_path"),
+            ("auth = \"key\"\nkey_path = \"\"\n", "key_path"),
+            ("enable_secret_name = \"\"\n", "enable_secret_name"),
+            ("enable_secret_name = \"has space\"\n", "enable_secret_name"),
+            ("prompt_regex = \"(\"\n", "prompt_regex"),
+            ("prompt_regex = \" \"\n", "prompt_regex"),
+        ];
+        for (extra, field) in cases {
+            let err = net_err(extra);
+            assert!(err.contains("core-sw1"), "{extra}: {err}");
+            assert!(err.contains(field), "{extra}: {err}");
+        }
+        for (entry, field) in [
+            ("host = \"\"\nusername = \"netops\"", "host"),
+            ("host = \"bad host\"\nusername = \"netops\"", "host"),
+            ("host = \"10.0.0.2\"\nusername = \"  \"", "username"),
+        ] {
+            let err = winrm_err_raw(&format!(
+                "[[net_targets]]\nname = \"core-sw1\"\nvendor = \"junos\"\n{entry}\n"
+            ));
+            assert!(err.contains("core-sw1"), "{entry}: {err}");
+            assert!(err.contains(field), "{entry}: {err}");
+        }
+        let err = net_err("ssh_password_inline = true\n");
+        assert!(err.contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn net_target_rejects_secret_values_without_echoing_them() {
+        for (key, value) in [
+            ("password", "pw-do-not-store"),
+            ("enable_secret", "en-do-not-store"),
+            ("enable_password", "en2-do-not-store"),
+        ] {
+            let err = net_err(&format!("{key} = \"{value}\"\n"));
+            assert!(err.contains("core-sw1"), "{key}: {err}");
+            assert!(err.contains(key), "{key}: {err}");
+            assert!(err.contains("forbidden"), "{key}: {err}");
+            assert!(!err.contains(value), "{key}: {err}");
+        }
+        let err = winrm_err_raw(
+            "[[net_targets]]\nname = \"\"\nhost = \"10.0.0.2\"\nvendor = \"ios\"\n\
+             username = \"netops\"\nenable_secret = \"nameless-secret\"\n",
+        );
+        assert!(err.contains("name must not be empty"), "{err}");
+        assert!(!err.contains("nameless-secret"), "{err}");
+    }
+
+    #[test]
+    fn net_target_negative_timeout_names_the_target() {
+        let err = net_err("timeout_secs = -1\n");
+        assert!(err.contains("core-sw1"), "{err}");
+        assert!(err.contains("timeout_secs"), "{err}");
+    }
+
+    #[test]
+    fn malformed_net_targets_section_is_rejected_without_quoting_it() {
+        for toml in [
+            "net_targets = { name = \"core-sw1\", password = \"inline-secret-1\" }\n",
+            "net_targets = [\"inline-secret-2\"]\n",
+            "net_targets = \"inline-secret-3\"\n",
+        ] {
+            let err = winrm_err_raw(toml);
+            assert!(err.contains("array of tables"), "{toml}: {err}");
+            assert!(!err.contains("inline-secret"), "{toml}: {err}");
+        }
+    }
+
+    #[test]
+    fn net_target_serialization_and_debug_have_no_secret_value() {
+        let cfg = load_str(&net_toml(
+            "password_source = \"secret_provider\"\nenable_secret_name = \"core-sw1-enable\"\n",
+        ));
+        let target = cfg.net_target("core-sw1").unwrap();
+        let serialized = toml::to_string(target).unwrap();
+        let debug = format!("{target:?}");
+        assert!(serialized.contains("password_source = \"secret_provider\""), "{serialized}");
+        assert!(serialized.contains("enable_secret_name = \"core-sw1-enable\""), "{serialized}");
+        assert!(debug.contains("password_source: SecretProvider"), "{debug}");
+        // There is no field that could hold a secret value at all.
+        assert!(!serialized.contains("password ="), "{serialized}");
+        assert!(!serialized.contains("enable_secret ="), "{serialized}");
+        assert!(!debug.contains("password:"), "{debug}");
+    }
+
+    #[test]
+    fn net_names_share_the_target_namespace() {
+        let base = "name = \"shared\"\nhost = \"10.0.0.2\"\nvendor = \"ios\"\nusername = \"netops\"\n";
+        for (other, section) in [
+            ("[[ssh_targets]]\nname = \"shared\"\nhost = \"10.0.0.1\"\nuser = \"admin\"\n", "[[ssh_targets]]"),
+            ("[[kube_clusters]]\nname = \"shared\"\ncontext = \"prod\"\n", "[[kube_clusters]]"),
+            (
+                "[[winrm_targets]]\nname = \"shared\"\nhost = \"win.example.com\"\nusername = \"admin\"\n",
+                "[[winrm_targets]]",
+            ),
+        ] {
+            let err = winrm_err_raw(&format!("{other}[[net_targets]]\n{base}"));
+            assert!(err.contains(section), "{err}");
+            assert!(err.contains("[[net_targets]]"), "{err}");
+        }
+        let err = winrm_err_raw(&format!("[[net_targets]]\n{base}[[net_targets]]\n{base}"));
         assert!(err.contains("duplicate target name \"shared\""), "{err}");
     }
 
