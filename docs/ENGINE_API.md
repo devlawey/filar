@@ -77,6 +77,92 @@ back only to namespaces explicitly configured on the target. Absent
 not-found errors are sanitized so credentials and kubeconfig contents do not
 leak. ConfigMap values still require the consumer's output-redaction policy.
 
+## Network devices — `PromptExecutor` (#712)
+
+`PromptExecutor` is a `CommandExecutor` for network gear (switches,
+routers) whose CLI is not a POSIX shell. It connects to an `SshTarget`
+through the same host-key verification and authentication as
+`SshExecutor`, opens a channel **with a PTY** (`vt100`, 511 columns) and an
+interactive shell, and finds command boundaries by the device prompt instead
+of the marker protocol. It is always compiled (no feature flag).
+
+```rust,ignore
+use std::sync::Arc;
+use filar_core::{EnvSecretProvider, SshTarget};
+use filar_transport::{CommandExecutor, PromptExecutor, PromptProfile, SshTransportConfig};
+
+# async fn example(target: SshTarget) -> filar_core::Result<()> {
+let mut profile = PromptProfile::generic();
+profile.setup_commands = vec!["terminal length 0".into()];
+let exec = PromptExecutor::connect(
+    target,
+    profile,
+    SshTransportConfig::default(),
+    Arc::new(EnvSecretProvider::new()),
+)
+.await?;
+let r = exec.run("show version").await?;
+assert!(r.exit_code.is_none());
+println!("{}\nerrors: {}", r.stdout, r.stderr);
+exec.close().await?;
+# Ok(()) }
+```
+
+- **`PromptProfile`** carries everything vendor-specific: prompt patterns
+  (regex, matched against the last unterminated line), pager patterns
+  (`--More--`, `(END)`) with the continue/quit answers, setup commands run
+  once per session (turning the pager off — never a change to the stored
+  configuration), error-line patterns, the interrupt sequence and the line
+  ending. `PromptProfile::generic()` fits most CLIs; `validate()` reports an
+  empty prompt list or an invalid regex by kind and position. Vendor profiles
+  build on this type; the agent never sees vendor specifics.
+- **Output.** The echoed command line (the command alone, or after a
+  reprinted prompt) and the final prompt are removed; escape sequences, `\r`
+  and backspace erasure are cleaned; pager markers are cut out (text before
+  them on the line is kept) and answered. `exit_code` is always `None` and
+  `cwd` is `None`; lines matching the profile's error patterns are copied to
+  `stderr`. A prompt-shaped last line ends a command only after a short
+  quiet period (50 ms for the last confirmed prompt, 300 ms for a new one,
+  such as a mode change) with no output queued behind it, and a new prompt
+  must carry the host name of the last confirmed one and the same prompt
+  character, or switch between `>` and `#` (`R1(config)#` after `R1#`), so an output fragment like `50%` does not end a command however
+  long the device pauses. A command that renames the host therefore ends in
+  a timeout once; the next session learns the new prompt. Known limit
+  without markers: an output line that begins with the exact current prompt
+  and pauses more than 50 ms right after it can still end a command early. `run_streaming` yields completed lines as they arrive (never
+  dropped for a slow reader), then the error lines as `Stderr`, then
+  `Exit(None)`; a failure is reported as `Stderr` before `Exit(None)`.
+- **Setup.** The server must accept the PTY and shell requests; a refusal is
+  reported as such. A setup command whose output matches an error pattern
+  fails the connect.
+- **Cancel and timeouts.** `cancel()` takes no lock: it cancels every
+  command requested before it — running, queued, or just returned by
+  `run_streaming` (not sent at all if the cancel comes before it is queued
+  for the device, interrupted otherwise) — and never one requested later. The running command sends the profile's interrupt
+  (Ctrl-C), or the pager's quit key when it sits at an answered pager,
+  waits briefly for the prompt and returns its partial output; waiting for
+  room to queue the command or a pager reply gives way to the cancel too
+  (a command not yet queued is not sent at all). On `command_timeout` the
+  command is interrupted the same way and fails. After any interrupt the
+  session is closed and the next command reconnects: a prompt that predates
+  the interrupt cannot be told from the one it causes. An unrepresentable
+  `command_timeout` is a configuration error.
+- **Buffering.** At most 8 MiB (and 65,536 chunks) of device output is
+  queued unread, before and after the shell starts; empty chunks are
+  dropped; a stalled `run_streaming` reader gets the same cap, and is told
+  at the end how many lines were not delivered; output
+  printed while idle beyond that is dropped, and a command whose output
+  overflowed fails (and closes the session) instead of returning it
+  incomplete. Stale output before a command is drained within bounds; a
+  device that never stops printing fails the command before it is sent.
+- **Reconnects.** A link found dead before the command is written is
+  reconnected and the command retried once (`auto_reconnect`, streaming
+  included); a link lost after the command was written is reported as an
+  unknown outcome and never retried. `close()` waits for a reconnect in
+  progress.
+- **Zero-install.** Nothing is written to the device: no markers, no files,
+  no scripts.
+
 ## WinRM — `WinrmExecutor` (#708)
 
 With the `winrm` feature, `WinrmExecutor` is another `CommandExecutor` for

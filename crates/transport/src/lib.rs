@@ -7,6 +7,8 @@
 //!   with marker-based boundary detection (Stage 2).
 //! - [`LocalExecutor`] — local PTY implementation using `portable-pty` (Stage 3).
 //!   Only available with the `local` feature (enabled by default).
+//! - [`PromptExecutor`] — SSH with a PTY for network devices: command
+//!   boundaries by the device prompt of a [`PromptProfile`] (#712).
 //! - [`WinrmExecutor`] — WinRM (WSMan/PSRP) implementation for Windows targets
 //!   (#708). Only available with the `winrm` feature (not enabled by default).
 //! - [`FileTransfer`] — filesystem of one side (local disk or SSH host) for the
@@ -25,6 +27,7 @@ pub mod interactive;
 pub mod key;
 #[cfg(feature = "local")]
 pub mod local;
+pub mod net;
 pub mod readonly;
 pub mod readonly_powershell;
 pub mod secret;
@@ -77,6 +80,7 @@ pub use key::{
 };
 #[cfg(feature = "local")]
 pub use local::LocalExecutor;
+pub use net::{PromptExecutor, PromptProfile};
 pub use readonly::{ReadOnlyCatalog, ReadOnlyExecutor};
 pub use readonly_powershell::check_read_only_powershell;
 pub use secret::{
@@ -121,6 +125,8 @@ pub enum StreamEvent {
 /// Implementations:
 /// - [`SshExecutor`] — executes commands on a remote host via a persistent SSH channel.
 /// - [`LocalExecutor`] — executes commands in a local PTY.
+/// - [`PromptExecutor`] — executes commands on a network device over SSH
+///   with a PTY, finding command boundaries by the device prompt.
 /// - [`WinrmExecutor`] — executes commands on a Windows host over WinRM
 ///   (WSMan/PSRP), available with the `winrm` feature.
 #[async_trait::async_trait]
