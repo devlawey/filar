@@ -28,6 +28,9 @@ bytes = { workspace = true }
 futures = { workspace = true }
 tokio-util = { workspace = true }
 dirs = { workspace = true }
+# Device prompt / pager / error patterns of network profiles (#712); already
+# in the tree through tracing-subscriber and others.
+regex = "1"
 kube = { workspace = true, optional = true }
 k8s-openapi = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }

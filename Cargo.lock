@@ -1983,6 +1983,7 @@ dependencies = [
  "portable-pty",
  "quick-xml 0.38.4",
  "rcgen",
+ "regex",
  "reqwest",
  "russh",
  "russh-sftp",

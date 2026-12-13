@@ -11,6 +11,10 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ## [Unreleased]
 
+### Added
+
+- `PromptExecutor` and `PromptProfile` in `filar-transport`: a `CommandExecutor` for network devices over SSH with a PTY that finds command boundaries by the device prompt (no marker protocol, nothing written to the device), answers `--More--` / `(END)` pagers, runs per-session setup commands such as `terminal length 0`, cleans escape sequences and the command echo, reports no exit code but copies error lines (e.g. `% Invalid input`) to `stderr`, interrupts with Ctrl-C on cancel or timeout without taking any lock the running command holds, drops and reconnects a session whose prompt does not come back, and retries a command only when the link was lost before it was written; host keys are verified as for SSH ([#712](https://github.com/devlawey/filar/issues/712)).
+
 ## [3.4.0] - 2026-12-09
 
 ### Added
