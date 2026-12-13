@@ -24,7 +24,7 @@
 //!
 //! [`CommandExecutor`]: crate::CommandExecutor
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,27 @@ const PTY_ROWS: u32 = 24;
 /// Terminal type of the PTY: the conventional choice for network devices,
 /// which keeps colour and cursor sequences to a minimum.
 const PTY_TERM: &str = "vt100";
+
+/// How long a prompt-shaped last line must stay the last thing printed
+/// before it ends a command, when it equals the last confirmed prompt.
+const PROMPT_SETTLE_KNOWN: Duration = Duration::from_millis(50);
+
+/// The same for a prompt-shaped line unlike the last confirmed prompt (a
+/// mode change such as `R1(config)#`, or a fragment of output).
+const PROMPT_SETTLE_NEW: Duration = Duration::from_millis(300);
+
+/// Most device output queued while nobody reads it. Past it output is
+/// dropped; a command whose output was dropped fails instead of returning
+/// it incomplete.
+const MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
+
+/// How long the server gets to answer the PTY and shell requests.
+const CHANNEL_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Bounds of the drain of stale output before a command: past either the
+/// device is printing faster than we can find a boundary.
+const STALE_DRAIN_MAX_EVENTS: usize = 4096;
+const STALE_DRAIN_MAX_TIME: Duration = Duration::from_millis(200);
 
 /// Appended to an error when the device did not return to its prompt after
 /// an interrupt and the session was dropped.
@@ -208,8 +229,13 @@ impl CompiledProfile {
         self.prompts.iter().any(|r| r.is_match(line))
     }
 
-    fn is_pager(&self, line: &str) -> bool {
-        self.pagers.iter().any(|r| r.is_match(line))
+    /// Where a pager marker starts in `line`, if `line` ends in one.
+    fn pager_start(&self, line: &str) -> Option<usize> {
+        self.pagers
+            .iter()
+            .filter_map(|r| r.find(line))
+            .map(|m| m.start())
+            .min()
     }
 
     fn is_error(&self, line: &str) -> bool {
@@ -240,6 +266,7 @@ impl Cleaner {
 
         // Pass 1: drop escape sequences; hold back an unfinished one.
         let mut plain = Vec::with_capacity(bytes.len());
+        let mut held_escape = Vec::new();
         let mut i = 0;
         while i < bytes.len() {
             let b = bytes[i];
@@ -251,25 +278,41 @@ impl Cleaner {
             match escape_len(&bytes[i..]) {
                 Some(len) => i += len,
                 None => {
-                    self.pending = bytes[i..].to_vec();
+                    held_escape = bytes[i..].to_vec();
                     break;
                 }
             }
         }
 
-        // Pass 2: decode UTF-8; hold back an unfinished trailing character
-        // (in front of any held-back escape).
-        let text = match std::str::from_utf8(&plain) {
-            Ok(s) => s.to_string(),
-            Err(e) if e.error_len().is_none() => {
-                let valid = e.valid_up_to();
-                let mut tail = plain[valid..].to_vec();
-                tail.extend_from_slice(&self.pending);
-                self.pending = tail;
-                String::from_utf8_lossy(&plain[..valid]).into_owned()
+        // Pass 2: decode UTF-8. Invalid bytes become U+FFFD one by one; an
+        // unfinished character at the very end is held back (in front of
+        // any held-back escape), even after an invalid byte earlier on.
+        let mut text = String::with_capacity(plain.len());
+        let mut rest = &plain[..];
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(s) => {
+                    text.push_str(s);
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    // `valid` bytes are UTF-8 by the error's own contract.
+                    text.push_str(&String::from_utf8_lossy(&rest[..valid]));
+                    match e.error_len() {
+                        Some(n) => {
+                            text.push(char::REPLACEMENT_CHARACTER);
+                            rest = &rest[valid + n..];
+                        }
+                        None => {
+                            self.pending = rest[valid..].to_vec();
+                            break;
+                        }
+                    }
+                }
             }
-            Err(_) => String::from_utf8_lossy(&plain).into_owned(),
-        };
+        }
+        self.pending.extend_from_slice(&held_escape);
 
         // Pass 3: line discipline.
         for c in text.chars() {
@@ -292,11 +335,20 @@ impl Cleaner {
 fn escape_len(bytes: &[u8]) -> Option<usize> {
     let next = *bytes.get(1)?;
     match next {
-        // CSI: parameters, then a final byte in 0x40..=0x7e.
-        b'[' => bytes[2..]
-            .iter()
-            .position(|b| (0x40..=0x7e).contains(b))
-            .map(|p| p + 3),
+        // CSI: parameter and intermediate bytes (0x20..=0x3f), then a final
+        // byte in 0x40..=0x7e. Anything else means a malformed sequence:
+        // drop only `ESC [` and keep the rest as text.
+        b'[' => {
+            for (p, &b) in bytes[2..].iter().enumerate() {
+                if (0x40..=0x7e).contains(&b) {
+                    return Some(p + 3);
+                }
+                if !(0x20..=0x3f).contains(&b) {
+                    return Some(2);
+                }
+            }
+            None
+        }
         // OSC: until BEL or ESC \.
         b']' => {
             let body = &bytes[2..];
@@ -342,12 +394,68 @@ pub(crate) enum NetEvent {
     Closed,
 }
 
+/// Byte accounting shared by both ends of a link's event queue: the device
+/// side refuses to queue more than [`MAX_QUEUED_BYTES`], so a chatty device
+/// cannot grow memory while no command reads (#712 review).
+#[derive(Debug, Default)]
+pub(crate) struct QueueStats {
+    /// Bytes queued and not yet read.
+    queued: AtomicUsize,
+    /// Set when output was dropped because the queue was full.
+    overflowed: AtomicBool,
+}
+
+/// Device side of a link's event queue.
+#[derive(Clone)]
+pub(crate) struct EventQueue {
+    tx: mpsc::UnboundedSender<NetEvent>,
+    stats: Arc<QueueStats>,
+}
+
+impl EventQueue {
+    /// A new queue and its reading end.
+    pub(crate) fn new() -> (Self, mpsc::UnboundedReceiver<NetEvent>, Arc<QueueStats>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let stats = Arc::new(QueueStats::default());
+        (
+            Self {
+                tx,
+                stats: stats.clone(),
+            },
+            rx,
+            stats,
+        )
+    }
+
+    /// Queue device output, or drop it (and flag the overflow) when the
+    /// queue is full. `false` when nobody reads any more.
+    pub(crate) fn push_data(&self, data: Vec<u8>) -> bool {
+        let len = data.len();
+        if self.stats.queued.load(Ordering::SeqCst) + len > MAX_QUEUED_BYTES {
+            self.stats.overflowed.store(true, Ordering::SeqCst);
+            return !self.tx.is_closed();
+        }
+        self.stats.queued.fetch_add(len, Ordering::SeqCst);
+        if self.tx.send(NetEvent::Data(data)).is_err() {
+            self.stats.queued.fetch_sub(len, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// Report the closure. Never dropped for lack of room.
+    pub(crate) fn push_closed(&self) {
+        let _ = self.tx.send(NetEvent::Closed);
+    }
+}
+
 /// One live connection to a device: bytes go out through `writer`, events
 /// come in through `events`. For SSH, a task bridging the russh channel sits
 /// behind these; tests put a scripted device there.
 pub(crate) struct NetLink {
     pub(crate) writer: mpsc::Sender<Vec<u8>>,
     pub(crate) events: mpsc::UnboundedReceiver<NetEvent>,
+    pub(crate) stats: Arc<QueueStats>,
     /// The SSH connection, to disconnect on close. `None` for test links.
     pub(crate) handle: Option<Handle<SshHandler>>,
     /// Tells the bridge task that a coming closure is intentional.
@@ -370,11 +478,43 @@ struct SshNetConnector {
     secrets: Arc<dyn SecretProvider>,
 }
 
+/// Wait for the server's answer to a channel request sent with
+/// `want_reply`. Output that arrives meanwhile is kept and returned, so a
+/// banner printed before the answer is not lost.
+async fn wait_channel_reply(
+    channel: &mut russh::Channel<russh::client::Msg>,
+    what: &str,
+) -> Result<Vec<Vec<u8>>> {
+    let mut early = Vec::new();
+    let answer = tokio::time::timeout(CHANNEL_REQUEST_TIMEOUT, async {
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Success) => return Ok(()),
+                Some(ChannelMsg::Failure) => {
+                    return Err(CoreError::Other(format!("the server refused the {what} request")))
+                }
+                Some(ChannelMsg::Data { ref data }) | Some(ChannelMsg::ExtendedData { ref data, .. }) => {
+                    early.push(data.to_vec())
+                }
+                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                    return Err(CoreError::Other(format!(
+                        "channel closed while requesting {what}"
+                    )))
+                }
+                Some(_) => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| CoreError::Other(format!("no answer to the {what} request")))?;
+    answer.map(|()| early)
+}
+
 #[async_trait::async_trait]
 impl NetConnector for SshNetConnector {
     async fn connect(&self) -> Result<NetLink> {
         let handle = connect_authenticated(&self.target, &self.cfg, self.secrets.as_ref()).await?;
-        let channel = handle
+        let mut channel = handle
             .channel_open_session()
             .await
             .map_err(|e| CoreError::Other(format!("failed to open channel: {e}")))?;
@@ -382,19 +522,25 @@ impl NetConnector for SshNetConnector {
             .request_pty(true, PTY_TERM, PTY_COLUMNS, PTY_ROWS, 0, 0, &[])
             .await
             .map_err(|e| CoreError::Other(format!("failed to request a PTY: {e}")))?;
+        let mut early = wait_channel_reply(&mut channel, "PTY").await?;
         channel
             .request_shell(true)
             .await
             .map_err(|e| CoreError::Other(format!("failed to request shell: {e}")))?;
+        early.extend(wait_channel_reply(&mut channel, "shell").await?);
 
         let (writer, write_rx) = mpsc::channel::<Vec<u8>>(16);
-        let (event_tx, events) = mpsc::unbounded_channel::<NetEvent>();
+        let (queue, events, stats) = EventQueue::new();
+        for data in early {
+            queue.push_data(data);
+        }
         let shutdown = Arc::new(AtomicBool::new(false));
-        tokio::spawn(bridge_task(channel, write_rx, event_tx, shutdown.clone()));
+        tokio::spawn(bridge_task(channel, write_rx, queue, shutdown.clone()));
         info!(host = %self.target.host, port = self.target.port, "network device shell opened (PTY)");
         Ok(NetLink {
             writer,
             events,
+            stats,
             handle: Some(handle),
             shutdown,
         })
@@ -402,11 +548,13 @@ impl NetConnector for SshNetConnector {
 }
 
 /// Sole owner of the russh channel: writes what comes from `write_rx`,
-/// forwards what the device prints to `event_tx`.
+/// forwards what the device prints to `queue`. A write that waits for the
+/// server's window still gives way to shutdown: closing the session
+/// disconnects the handle, which ends the pending write with an error.
 async fn bridge_task(
     mut channel: russh::Channel<russh::client::Msg>,
     mut write_rx: mpsc::Receiver<Vec<u8>>,
-    event_tx: mpsc::UnboundedSender<NetEvent>,
+    queue: EventQueue,
     shutdown: Arc<AtomicBool>,
 ) {
     loop {
@@ -415,7 +563,7 @@ async fn bridge_task(
                 Some(data) => {
                     if let Err(e) = channel.data(&data[..]).await {
                         warn!(error = %e, "network device: failed to write to channel");
-                        let _ = event_tx.send(NetEvent::Closed);
+                        queue.push_closed();
                         break;
                     }
                 }
@@ -425,7 +573,7 @@ async fn bridge_task(
                 // With a PTY the server merges stderr into the data stream;
                 // extended data, if any, is output all the same.
                 Some(ChannelMsg::Data { ref data }) | Some(ChannelMsg::ExtendedData { ref data, .. }) => {
-                    if event_tx.send(NetEvent::Data(data.to_vec())).is_err() {
+                    if !queue.push_data(data.to_vec()) {
                         break;
                     }
                 }
@@ -435,7 +583,7 @@ async fn bridge_task(
                     } else {
                         warn!("network device: channel closed unexpectedly");
                     }
-                    let _ = event_tx.send(NetEvent::Closed);
+                    queue.push_closed();
                     break;
                 }
                 _ => {}
@@ -446,29 +594,74 @@ async fn bridge_task(
 }
 
 // ---------------------------------------------------------------------------
-// Session: one link plus the prompt protocol
+// Cancellation
 // ---------------------------------------------------------------------------
 
-/// How a read until the prompt ended.
-enum ReadEnd {
-    /// The prompt came back.
-    Prompt,
-    /// The deadline passed.
-    Timeout,
-    /// The link closed.
-    Closed,
-    /// A cancel was requested (only reported when the caller watches for
-    /// it); the interrupt has already been sent.
-    Cancelled,
+/// Cancellation shared by an executor and its sessions. Every command gets
+/// an id when it is *requested* (before `run_streaming` returns), and
+/// `cancel()` raises a watermark to the newest id handed out so far: every
+/// command with an id at or below it is cancelled — running, queued or not
+/// yet dispatched — and commands requested later are not. So a delayed
+/// cancel never hits a newer command, and a cancel with nothing running
+/// does not leak into the next one. No lock is involved (#712 review).
+struct CancelState {
+    next_id: AtomicU64,
+    watermark: watch::Sender<u64>,
 }
 
-/// Collected text of one command and where its lines stand.
-struct Collected {
-    /// Clean text since the command was written (echo included).
-    text: String,
-    /// Bytes of `text` already handed to the line sink.
-    emitted: usize,
+impl CancelState {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            watermark: watch::channel(0).0,
+        }
+    }
+
+    /// Register a new command.
+    fn register(&self) -> CommandTicket {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        CommandTicket {
+            id,
+            rx: self.watermark.subscribe(),
+        }
+    }
+
+    /// Cancel every command registered so far.
+    fn cancel_all_registered(&self) {
+        let newest = self.next_id.load(Ordering::SeqCst).saturating_sub(1);
+        self.watermark.send_modify(|w| *w = (*w).max(newest));
+    }
 }
+
+/// A registered command's view of cancellation.
+struct CommandTicket {
+    id: u64,
+    rx: watch::Receiver<u64>,
+}
+
+impl CommandTicket {
+    fn is_cancelled(&self) -> bool {
+        *self.rx.borrow() >= self.id
+    }
+
+    /// Resolves once this command is cancelled.
+    async fn cancelled(&mut self) {
+        loop {
+            if *self.rx.borrow_and_update() >= self.id {
+                return;
+            }
+            if self.rx.changed().await.is_err() {
+                // The sender lives as long as the executor; without it
+                // nobody can cancel any more.
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session: one link plus the prompt protocol
+// ---------------------------------------------------------------------------
 
 /// Timeouts of a session.
 #[derive(Debug, Clone, Copy)]
@@ -491,42 +684,72 @@ impl NetTimings {
     }
 }
 
+/// How a read until the prompt ended.
+enum ReadEnd {
+    /// The prompt came back (and stayed: nothing followed it).
+    Prompt,
+    /// The deadline passed.
+    Timeout,
+    /// The link closed.
+    Closed,
+    /// A cancel was requested (only reported when the caller watches for
+    /// it).
+    Cancelled,
+    /// Output was dropped because the queue was full.
+    Overflow,
+}
+
+/// Collected text of one read and where its lines stand.
+#[derive(Default)]
+struct Collected {
+    /// Clean text since the command was written (echo included).
+    text: String,
+    /// Bytes of `text` already handed to the line sink.
+    emitted: usize,
+    /// A pager prompt was answered and the device has printed nothing
+    /// since: an interrupt now should leave the pager (`pager_quit`).
+    at_pager: bool,
+}
+
 /// One live device session.
 struct NetSession {
     writer: mpsc::Sender<Vec<u8>>,
     /// Device output; locked only by the running command.
     events: Mutex<mpsc::UnboundedReceiver<NetEvent>>,
+    stats: Arc<QueueStats>,
     /// Serialises commands. `cancel` never takes it.
     run_lock: Mutex<()>,
-    /// Bumped by `cancel`; a running command watches it.
-    cancel_tx: watch::Sender<u64>,
-    /// `true` while a command is running (so a cancel with nothing running
-    /// is a no-op and does not leak into the next command).
-    running: AtomicBool,
     /// Set when the link is known to be unusable; the executor reconnects.
     dead: AtomicBool,
+    /// The last confirmed prompt line: a candidate equal to it is confirmed
+    /// faster than a new one.
+    last_prompt: StdMutex<Option<String>>,
     handle: Mutex<Option<Handle<SshHandler>>>,
     shutdown: Arc<AtomicBool>,
     profile: Arc<CompiledProfile>,
     timings: NetTimings,
 }
 
+/// The line sink of a streaming run.
+type LineSink<'a> = &'a mut (dyn FnMut(&str) + Send);
+
 impl NetSession {
     /// Wrap a fresh link: wait for the first prompt, then run the profile's
-    /// setup commands.
+    /// setup commands. A setup command that prints a device error fails the
+    /// session.
     async fn start(
         link: NetLink,
         profile: Arc<CompiledProfile>,
         timings: NetTimings,
+        cancel: &CancelState,
     ) -> Result<Self> {
-        let (cancel_tx, _) = watch::channel(0u64);
         let session = Self {
             writer: link.writer,
             events: Mutex::new(link.events),
+            stats: link.stats,
             run_lock: Mutex::new(()),
-            cancel_tx,
-            running: AtomicBool::new(false),
             dead: AtomicBool::new(false),
+            last_prompt: StdMutex::new(None),
             handle: Mutex::new(link.handle),
             shutdown: link.shutdown,
             profile,
@@ -538,10 +761,15 @@ impl NetSession {
         }
         let setup = session.profile.setup_commands.clone();
         for command in setup {
-            if let Err(e) = session.run(&command, None).await {
+            let failure = match session.run(&command, cancel.register(), None).await {
+                Ok(r) if r.stderr.is_empty() => None,
+                Ok(r) => Some(r.stderr),
+                Err(e) => Some(e.to_string()),
+            };
+            if let Some(why) = failure {
                 session.close().await;
                 return Err(CoreError::Other(format!(
-                    "network profile `{}`: setup command `{command}` failed: {e}",
+                    "network profile `{}`: setup command `{command}` failed: {why}",
                     session.profile.name
                 )));
             }
@@ -555,14 +783,11 @@ impl NetSession {
         let mut events = self.events.lock().await;
         let mut cleaner = Cleaner::default();
         for attempt in 0..2 {
-            if attempt == 1 {
-                self.write(self.profile.line_ending.as_bytes()).await?;
-            }
-            let mut collected = Collected {
-                text: String::new(),
-                emitted: 0,
-            };
             let deadline = Instant::now() + self.timings.initial_prompt / 2;
+            if attempt == 1 && self.write_by(self.profile.line_ending.as_bytes(), deadline).await.is_err() {
+                break;
+            }
+            let mut collected = Collected::default();
             match self
                 .read_until_prompt(&mut events, &mut cleaner, &mut collected, deadline, None, false, &mut |_| {})
                 .await
@@ -575,27 +800,37 @@ impl NetSession {
                         self.profile.name
                     )));
                 }
-                ReadEnd::Timeout | ReadEnd::Cancelled => {}
+                ReadEnd::Timeout | ReadEnd::Cancelled | ReadEnd::Overflow => {}
             }
         }
         Err(CoreError::Other(format!(
-            "no device prompt within {}s — does profile `{}` match this device?",
-            self.timings.initial_prompt.as_secs(),
+            "no device prompt within {:.1}s — does profile `{}` match this device?",
+            self.timings.initial_prompt.as_secs_f64(),
             self.profile.name
         )))
     }
 
-    async fn write(&self, bytes: &[u8]) -> Result<()> {
-        self.writer
-            .send(bytes.to_vec())
-            .await
-            .map_err(|_| CoreError::Other("network device channel closed".into()))
+    /// Queue `bytes` for the device, waiting for room no later than
+    /// `deadline`. `Err(true)` when the link is gone, `Err(false)` on
+    /// timeout.
+    async fn write_by(&self, bytes: &[u8], deadline: Instant) -> std::result::Result<(), bool> {
+        match tokio::time::timeout_at(deadline.into(), self.writer.send(bytes.to_vec())).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(true),
+            Err(_) => Err(false),
+        }
     }
 
     /// Read device output into `collected` until the prompt, the deadline,
-    /// a closed link or (when `cancel` is given) a cancel request. Pager
-    /// prompts are answered on the way (with "quit" once `quitting`). Every
-    /// completed output line after the echo is passed to `on_line`.
+    /// a closed link, an overflow or (when `ticket` is given) a cancel.
+    /// Pager prompts are answered on the way (with "quit" once `quitting`).
+    /// Every completed output line is passed to `on_line`.
+    ///
+    /// A prompt-shaped last line ends the read only once nothing follows it
+    /// for a short settle time — longer for a line unlike the last
+    /// confirmed prompt — so a fragment of output that happens to look
+    /// like a prompt (`50%`, `R1#` at the end of one SSH packet) does not
+    /// end the command early (#712 review).
     #[allow(clippy::too_many_arguments)]
     async fn read_until_prompt(
         &self,
@@ -603,56 +838,117 @@ impl NetSession {
         cleaner: &mut Cleaner,
         collected: &mut Collected,
         deadline: Instant,
-        mut cancel: Option<&mut watch::Receiver<u64>>,
+        mut ticket: Option<&mut CommandTicket>,
         quitting: bool,
-        on_line: &mut (dyn FnMut(&str) + Send),
+        on_line: LineSink<'_>,
     ) -> ReadEnd {
+        let mut prompt_until: Option<Instant> = None;
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            // A pending prompt candidate is confirmed when its settle time
+            // is over, or when the deadline comes first (it is still the
+            // last thing the device printed).
+            if prompt_until.is_some_and(|p| Instant::now() >= p.min(deadline)) {
+                let line = last_line(&collected.text).to_string();
+                *self.last_prompt.lock().unwrap_or_else(|p| p.into_inner()) = Some(line);
+                return ReadEnd::Prompt;
+            }
+            if Instant::now() >= deadline {
                 return ReadEnd::Timeout;
             }
+            let wake = prompt_until.map_or(deadline, |p| p.min(deadline));
             let event = tokio::select! {
                 ev = events.recv() => ev,
-                _ = tokio::time::sleep(remaining) => return ReadEnd::Timeout,
-                changed = async {
-                    match cancel.as_mut() {
-                        Some(rx) => rx.changed().await,
+                _ = tokio::time::sleep_until(wake.into()) => continue,
+                _ = async {
+                    match ticket.as_mut() {
+                        Some(t) => t.cancelled().await,
                         None => std::future::pending().await,
                     }
-                } => {
-                    if changed.is_ok() {
-                        return ReadEnd::Cancelled;
-                    }
-                    // The sender lives as long as the session; a closed
-                    // watch only means nobody can cancel any more.
-                    cancel = None;
-                    continue;
-                }
+                } => return ReadEnd::Cancelled,
             };
             match event {
                 Some(NetEvent::Data(bytes)) => {
+                    self.stats.queued.fetch_sub(bytes.len(), Ordering::SeqCst);
+                    if self.stats.overflowed.load(Ordering::SeqCst) {
+                        return ReadEnd::Overflow;
+                    }
+                    collected.at_pager = false;
+                    prompt_until = None;
                     cleaner.feed(&bytes, &mut collected.text);
                     emit_lines(collected, on_line);
                     let tail = last_line(&collected.text);
-                    if self.profile.is_pager(tail) {
-                        let cut = collected.text.len() - tail.len();
+                    if let Some(start) = self.profile.pager_start(tail) {
+                        // Cut only the pager marker: text before it on the
+                        // same line is output.
+                        let cut = collected.text.len() - tail.len() + start;
                         collected.text.truncate(cut);
                         let answer = if quitting {
                             &self.profile.pager_quit
                         } else {
                             &self.profile.pager_continue
                         };
-                        if self.write(answer.as_bytes()).await.is_err() {
-                            return ReadEnd::Closed;
+                        match self.write_by(answer.as_bytes(), deadline).await {
+                            Ok(()) => collected.at_pager = true,
+                            Err(true) => return ReadEnd::Closed,
+                            Err(false) => return ReadEnd::Timeout,
                         }
                     } else if self.profile.is_prompt(tail) {
-                        return ReadEnd::Prompt;
+                        let known = self
+                            .last_prompt
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_deref()
+                            == Some(tail);
+                        let settle = if known { PROMPT_SETTLE_KNOWN } else { PROMPT_SETTLE_NEW };
+                        prompt_until = Some(Instant::now() + settle);
                     }
                 }
                 Some(NetEvent::Closed) | None => return ReadEnd::Closed,
             }
         }
+    }
+
+    /// Drain output left over from earlier (late lines, console messages)
+    /// before a command, bounded in time and amount. A closure found here is
+    /// reported as [`CoreError::ConnectionLost`]: nothing was written yet,
+    /// so the executor may reconnect and retry.
+    fn drain_stale(&self, events: &mut mpsc::UnboundedReceiver<NetEvent>) -> Result<()> {
+        let started = Instant::now();
+        let mut drained = 0usize;
+        loop {
+            match events.try_recv() {
+                Ok(NetEvent::Data(bytes)) => {
+                    self.stats.queued.fetch_sub(bytes.len(), Ordering::SeqCst);
+                    drained += 1;
+                    if drained >= STALE_DRAIN_MAX_EVENTS || started.elapsed() >= STALE_DRAIN_MAX_TIME {
+                        self.dead.store(true, Ordering::Relaxed);
+                        return Err(CoreError::Other(
+                            "the network device keeps printing between commands; no command boundary \
+                             could be found, so nothing was sent and the session was closed"
+                                .into(),
+                        ));
+                    }
+                }
+                Ok(NetEvent::Closed) => {
+                    self.dead.store(true, Ordering::Relaxed);
+                    return Err(CoreError::ConnectionLost("network device channel closed".into()));
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.dead.store(true, Ordering::Relaxed);
+                    return Err(CoreError::ConnectionLost("network device channel closed".into()));
+                }
+            }
+        }
+        if drained > 0 {
+            debug!(events = drained, "drained stale device output");
+        }
+        // Whatever overflowed while idle was stale output; start clean.
+        self.stats.overflowed.store(false, Ordering::SeqCst);
+        if self.dead.load(Ordering::Relaxed) {
+            return Err(CoreError::ConnectionLost("network device session is closed".into()));
+        }
+        Ok(())
     }
 
     /// Run one command line. `on_line` (streaming) receives each output line
@@ -661,35 +957,22 @@ impl NetSession {
     async fn run(
         &self,
         command: &str,
-        mut on_line: Option<&mut (dyn FnMut(&str) + Send)>,
+        mut ticket: CommandTicket,
+        on_line: Option<LineSink<'_>>,
     ) -> Result<CommandResult> {
         let _guard = self.run_lock.lock().await;
         let mut events = self.events.lock().await;
-
-        // Stale output (a late line of a previous command) — and a link that
-        // died while idle, reported before anything is written, so the
-        // executor may safely reconnect and retry.
-        while let Ok(event) = events.try_recv() {
-            match event {
-                NetEvent::Data(bytes) => debug!(len = bytes.len(), "draining stale device output"),
-                NetEvent::Closed => {
-                    self.dead.store(true, Ordering::Relaxed);
-                    return Err(CoreError::ConnectionLost(
-                        "network device channel closed".into(),
-                    ));
-                }
-            }
+        self.drain_stale(&mut events)?;
+        if ticket.is_cancelled() {
+            return Err(CoreError::Other(
+                "command cancelled before it was sent to the device".into(),
+            ));
         }
-        if self.dead.load(Ordering::Relaxed) {
-            return Err(CoreError::ConnectionLost("network device session is closed".into()));
-        }
-
-        let mut cancel_rx = self.cancel_tx.subscribe();
-        cancel_rx.borrow_and_update();
-        self.running.store(true, Ordering::SeqCst);
-        let _running = RunningGuard(&self.running);
 
         let start = Instant::now();
+        let deadline = start.checked_add(self.timings.command).ok_or_else(|| {
+            CoreError::Config("command_timeout is too large to be represented".into())
+        })?;
         // Until the prompt is back, a dropped future (the caller gave up on
         // the command) leaves the device mid-command: mark the session dead
         // so the next command reconnects instead of reading this one's tail.
@@ -698,41 +981,48 @@ impl NetSession {
             armed: true,
         };
         let line = format!("{command}{}", self.profile.line_ending);
-        if self.writer.send(line.into_bytes()).await.is_err() {
-            self.dead.store(true, Ordering::Relaxed);
-            return Err(CoreError::ConnectionLost("network device channel closed".into()));
+        match self.write_by(line.as_bytes(), deadline).await {
+            Ok(()) => {}
+            Err(true) => {
+                self.dead.store(true, Ordering::Relaxed);
+                return Err(CoreError::ConnectionLost("network device channel closed".into()));
+            }
+            Err(false) => {
+                // Not written: the command never reached the device.
+                in_flight.armed = false;
+                self.dead.store(true, Ordering::Relaxed);
+                return Err(CoreError::Other(
+                    "the network device did not accept input in time; nothing was sent and the \
+                     session was closed"
+                        .into(),
+                ));
+            }
         }
 
         let mut cleaner = Cleaner::default();
-        let mut collected = Collected {
-            text: String::new(),
-            emitted: 0,
-        };
-        let mut sink = |l: &str| {
-            if let Some(f) = on_line.as_mut() {
-                f(l);
-            }
-        };
-        let mut echo_filter = EchoFilter::new(command);
+        let mut collected = Collected::default();
+        let mut sink = on_line;
+        let mut echo_filter = EchoFilter::new(command, self.profile.clone());
         let mut forward = |l: &str| {
             if echo_filter.pass(l) {
-                sink(l);
+                if let Some(f) = sink.as_mut() {
+                    f(l);
+                }
             }
         };
-        let deadline = start + self.timings.command;
         let end = self
             .read_until_prompt(
                 &mut events,
                 &mut cleaner,
                 &mut collected,
                 deadline,
-                Some(&mut cancel_rx),
+                Some(&mut ticket),
                 false,
                 &mut forward,
             )
             .await;
 
-        let interrupted = match end {
+        let by_user = match end {
             ReadEnd::Prompt => None,
             ReadEnd::Closed => {
                 self.dead.store(true, Ordering::Relaxed);
@@ -741,28 +1031,24 @@ impl NetSession {
                         .into(),
                 ));
             }
+            ReadEnd::Overflow => {
+                drop(events);
+                self.close().await;
+                return Err(CoreError::Other(format!(
+                    "the command printed more than {} MiB faster than it could be read; its output is \
+                     incomplete and the session was closed",
+                    MAX_QUEUED_BYTES / (1024 * 1024)
+                )));
+            }
             ReadEnd::Timeout => Some(false),
             ReadEnd::Cancelled => Some(true),
         };
 
-        if let Some(by_user) = interrupted {
-            // Interrupt, leave any pager, and give the device a moment to
-            // come back to its prompt. If it does not, drop the session.
-            let came_back = self.write(self.profile.interrupt.as_bytes()).await.is_ok()
-                && matches!(
-                    self.read_until_prompt(
-                        &mut events,
-                        &mut cleaner,
-                        &mut collected,
-                        Instant::now() + self.timings.interrupt_grace,
-                        None,
-                        true,
-                        &mut forward,
-                    )
-                    .await,
-                    ReadEnd::Prompt
-                );
-            if !came_back {
+        if let Some(by_user) = by_user {
+            if !self
+                .interrupt_and_resync(&mut events, &mut cleaner, &mut collected, &mut forward)
+                .await
+            {
                 drop(events);
                 self.close().await;
                 return Err(CoreError::Other(if by_user {
@@ -784,7 +1070,7 @@ impl NetSession {
         }
 
         in_flight.armed = false;
-        let stdout = finish_output(&collected.text, command);
+        let stdout = finish_output(&collected.text, command, &self.profile);
         let stderr = stdout
             .lines()
             .filter(|l| self.profile.is_error(l.trim_start()))
@@ -799,11 +1085,48 @@ impl NetSession {
         })
     }
 
-    /// Ask the running command to stop. No lock that `run` holds is taken.
-    fn cancel(&self) {
-        if self.running.load(Ordering::SeqCst) {
-            self.cancel_tx.send_modify(|g| *g = g.wrapping_add(1));
+    /// Stop the running command: Ctrl-C, or the pager's quit key when the
+    /// device sits at a pager; wait for the prompt; then nudge with an empty
+    /// line and wait for a fresh prompt, so a prompt that predates the
+    /// interrupt cannot pass for the end of the next command (#712 review).
+    /// `false` when the device did not come back within the grace period.
+    async fn interrupt_and_resync(
+        &self,
+        events: &mut mpsc::UnboundedReceiver<NetEvent>,
+        cleaner: &mut Cleaner,
+        collected: &mut Collected,
+        forward: LineSink<'_>,
+    ) -> bool {
+        let grace_end = Instant::now() + self.timings.interrupt_grace;
+        let key = if collected.at_pager {
+            &self.profile.pager_quit
+        } else {
+            &self.profile.interrupt
+        };
+        if self.write_by(key.as_bytes(), grace_end).await.is_err() {
+            return false;
         }
+        if !matches!(
+            self.read_until_prompt(events, cleaner, collected, grace_end, None, true, forward)
+                .await,
+            ReadEnd::Prompt
+        ) {
+            return false;
+        }
+        let resync_end = Instant::now() + self.timings.interrupt_grace;
+        if self
+            .write_by(self.profile.line_ending.as_bytes(), resync_end)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        let mut nudge = Collected::default();
+        matches!(
+            self.read_until_prompt(events, &mut Cleaner::default(), &mut nudge, resync_end, None, true, &mut |_| {})
+                .await,
+            ReadEnd::Prompt
+        )
     }
 
     /// Mark the session dead and disconnect.
@@ -835,17 +1158,8 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-/// Clears the `running` flag when a command ends, however it ends.
-struct RunningGuard<'a>(&'a AtomicBool);
-
-impl Drop for RunningGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
-}
-
 /// Pass every completed line of `collected` not yet emitted to `on_line`.
-fn emit_lines(collected: &mut Collected, on_line: &mut (dyn FnMut(&str) + Send)) {
+fn emit_lines(collected: &mut Collected, on_line: LineSink<'_>) {
     while let Some(p) = collected.text[collected.emitted..].find('\n') {
         let end = collected.emitted + p;
         let line = &collected.text[collected.emitted..end];
@@ -857,13 +1171,15 @@ fn emit_lines(collected: &mut Collected, on_line: &mut (dyn FnMut(&str) + Send))
 /// Drops the echoed command line, which the device prints first.
 struct EchoFilter {
     command: String,
+    profile: Arc<CompiledProfile>,
     first: bool,
 }
 
 impl EchoFilter {
-    fn new(command: &str) -> Self {
+    fn new(command: &str, profile: Arc<CompiledProfile>) -> Self {
         Self {
             command: command.trim().to_string(),
+            profile,
             first: true,
         }
     }
@@ -871,34 +1187,37 @@ impl EchoFilter {
     /// `false` for the echo line, `true` for real output.
     fn pass(&mut self, line: &str) -> bool {
         if std::mem::take(&mut self.first) {
-            return !is_echo(line, &self.command);
+            return !is_echo(line, &self.command, &self.profile);
         }
         true
     }
 }
 
-/// Whether `line` is the device's echo of `command` (possibly after a
-/// prompt the device reprinted).
-fn is_echo(line: &str, command: &str) -> bool {
+/// Whether `line` is the device's echo of `command`: the command itself,
+/// or the command after a prompt the device reprinted. A line that merely
+/// ends with the command (`Last command: show clock`) is output.
+fn is_echo(line: &str, command: &str, profile: &CompiledProfile) -> bool {
     let line = line.trim();
-    if command.is_empty() {
-        line.is_empty()
-    } else {
-        line.ends_with(command)
+    if line == command {
+        return true;
+    }
+    match line.strip_suffix(command) {
+        Some(prefix) if !command.is_empty() => profile.is_prompt(prefix),
+        _ => false,
     }
 }
 
 /// The final output of a command: echo line and prompt line removed,
 /// trailing whitespace trimmed per line, leading and trailing blank lines
 /// dropped.
-fn finish_output(text: &str, command: &str) -> String {
+fn finish_output(text: &str, command: &str, profile: &CompiledProfile) -> String {
     // The last line is the prompt (or whatever stopped the read).
     let body = match text.rfind('\n') {
         Some(p) => &text[..p],
         None => "",
     };
     let mut lines: Vec<&str> = body.split('\n').map(str::trim_end).collect();
-    if lines.first().is_some_and(|l| is_echo(l, command.trim())) {
+    if lines.first().is_some_and(|l| is_echo(l, command.trim(), profile)) {
         lines.remove(0);
     }
     while lines.first().is_some_and(|l| l.is_empty()) {
@@ -921,22 +1240,29 @@ fn finish_output(text: &str, command: &str) -> String {
 /// - `run` / `run_streaming` write one command line and read until the
 ///   prompt; pager prompts are answered automatically; `exit_code` is
 ///   always `None`, error lines go to `stderr`.
-/// - `cancel` sends the profile's interrupt (Ctrl-C), leaves a pager with
-///   `q`, and drops the session if the prompt does not come back in a few
-///   seconds; it takes no lock a running command holds.
+/// - `cancel` stops every command requested before it (running, queued or
+///   just returned by `run_streaming`), never a later one: the command sends
+///   the profile's interrupt (or the pager's quit key), waits for the
+///   prompt and resyncs; if the device does not come back in a few seconds
+///   the session is dropped. It takes no lock a running command holds.
 /// - A timeout interrupts the command the same way and fails it.
 /// - A link lost before a command is written is reconnected and the command
-///   retried once (when `auto_reconnect` is on); a link lost after that is
-///   reported as an unknown outcome and never retried — the next command
-///   reconnects.
+///   retried once (when `auto_reconnect` is on, streaming included); a link
+///   lost after that is reported as an unknown outcome and never retried —
+///   the next command reconnects.
 pub struct PromptExecutor {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
     connector: Box<dyn NetConnector>,
     profile: Arc<CompiledProfile>,
     timings: NetTimings,
     auto_reconnect: bool,
     session: StdMutex<Option<Arc<NetSession>>>,
-    /// Serialises (re)connects.
+    /// Serialises (re)connects and `close`.
     connect_lock: Mutex<()>,
+    cancel: CancelState,
 }
 
 impl PromptExecutor {
@@ -975,32 +1301,43 @@ impl PromptExecutor {
         timings: NetTimings,
         auto_reconnect: bool,
     ) -> Result<Self> {
+        if Instant::now().checked_add(timings.command).is_none() {
+            return Err(CoreError::Config(
+                "command_timeout is too large to be represented".into(),
+            ));
+        }
         let exec = Self {
-            connector,
-            profile: Arc::new(profile.compile()?),
-            timings,
-            auto_reconnect,
-            session: StdMutex::new(None),
-            connect_lock: Mutex::new(()),
+            inner: Arc::new(Inner {
+                connector,
+                profile: Arc::new(profile.compile()?),
+                timings,
+                auto_reconnect,
+                session: StdMutex::new(None),
+                connect_lock: Mutex::new(()),
+                cancel: CancelState::new(),
+            }),
         };
-        exec.ensure_session().await?;
+        exec.inner.ensure_session().await?;
         Ok(exec)
     }
 
     /// Name of the profile this executor drives.
     pub fn profile_name(&self) -> &str {
-        &self.profile.name
+        &self.inner.profile.name
     }
 
-    /// Disconnect. The next command reconnects.
+    /// Disconnect. The next command reconnects. Waits for a reconnect in
+    /// progress, so a session it was about to publish is closed too.
     pub async fn close(&self) -> Result<()> {
-        let session = self.take_session();
-        if let Some(session) = session {
+        let _guard = self.inner.connect_lock.lock().await;
+        if let Some(session) = self.inner.take_session() {
             session.close().await;
         }
         Ok(())
     }
+}
 
+impl Inner {
     fn current(&self) -> Option<Arc<NetSession>> {
         self.session
             .lock()
@@ -1026,22 +1363,32 @@ impl PromptExecutor {
         }
         let link = self.connector.connect().await?;
         let session = Arc::new(
-            NetSession::start(link, self.profile.clone(), self.timings).await?,
+            NetSession::start(link, self.profile.clone(), self.timings, &self.cancel).await?,
         );
         *self.session.lock().unwrap_or_else(|p| p.into_inner()) = Some(session.clone());
         Ok(session)
     }
 
-    /// Run `command` on the live session, reconnecting and retrying once if
-    /// the link was found dead before the command was written.
-    async fn run_with_retry(&self, command: &str) -> Result<CommandResult> {
+    /// Run `command`, reconnecting and retrying once if the link was found
+    /// dead before the command was written (nothing was emitted then).
+    async fn run_with_retry(
+        &self,
+        command: &str,
+        ticket: CommandTicket,
+        mut on_line: Option<LineSink<'_>>,
+    ) -> Result<CommandResult> {
+        // The retry needs its own receiver on the same id.
+        let retry_ticket = CommandTicket {
+            id: ticket.id,
+            rx: ticket.rx.clone(),
+        };
         let session = self.ensure_session().await?;
-        let first = session.run(command, None).await;
+        let first = session.run(command, ticket, on_line.as_mut().map(|f| &mut **f as LineSink<'_>)).await;
         match first {
             Err(CoreError::ConnectionLost(reason)) if self.auto_reconnect => {
                 info!(%reason, profile = %self.profile.name, "network device link lost before dispatch; reconnecting once");
                 let session = self.ensure_session().await?;
-                session.run(command, None).await
+                session.run(command, retry_ticket, on_line).await
             }
             other => other,
         }
@@ -1051,39 +1398,50 @@ impl PromptExecutor {
 #[async_trait::async_trait]
 impl crate::CommandExecutor for PromptExecutor {
     async fn run(&self, command: &str) -> Result<CommandResult> {
-        self.run_with_retry(command).await
+        let ticket = self.inner.cancel.register();
+        self.inner.run_with_retry(command, ticket, None).await
     }
 
     async fn run_streaming(&self, command: &str) -> Result<mpsc::Receiver<StreamEvent>> {
-        let session = self.ensure_session().await?;
+        // Registered before the receiver is returned: a cancel issued right
+        // after this call still stops the command.
+        let ticket = self.inner.cancel.register();
         let (tx, rx) = mpsc::channel(64);
+        // Lines go through an unbounded hop so a slow consumer never loses
+        // output and never stalls the device read; the forwarder delivers in
+        // order, the final events included.
+        let (line_tx, mut line_rx) = mpsc::unbounded_channel::<StreamEvent>();
+        tokio::spawn(async move {
+            while let Some(ev) = line_rx.recv().await {
+                if tx.send(ev).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let inner = self.inner.clone();
         let command = command.to_string();
         tokio::spawn(async move {
-            let line_tx = tx.clone();
+            let out = line_tx.clone();
             let mut on_line = move |l: &str| {
-                // A consumer that stops reading must not stall the device
-                // read: drop lines it has no room for.
-                let _ = line_tx.try_send(StreamEvent::Stdout(format!("{l}\n")));
+                let _ = out.send(StreamEvent::Stdout(format!("{l}\n")));
             };
-            match session.run(&command, Some(&mut on_line)).await {
+            match inner.run_with_retry(&command, ticket, Some(&mut on_line)).await {
                 Ok(result) => {
                     if !result.stderr.is_empty() {
-                        let _ = tx.send(StreamEvent::Stderr(format!("{}\n", result.stderr))).await;
+                        let _ = line_tx.send(StreamEvent::Stderr(format!("{}\n", result.stderr)));
                     }
                 }
                 Err(e) => {
-                    let _ = tx.send(StreamEvent::Stderr(format!("{e}\n"))).await;
+                    let _ = line_tx.send(StreamEvent::Stderr(format!("{e}\n")));
                 }
             }
-            let _ = tx.send(StreamEvent::Exit(None)).await;
+            let _ = line_tx.send(StreamEvent::Exit(None));
         });
         Ok(rx)
     }
 
     async fn cancel(&self) -> Result<()> {
-        if let Some(session) = self.current() {
-            session.cancel();
-        }
+        self.inner.cancel.cancel_all_registered();
         Ok(())
     }
 }
@@ -1108,6 +1466,8 @@ mod tests {
     enum DeviceAction {
         /// Print these chunks (each a separate event).
         Print(Vec<Vec<u8>>),
+        /// Print these chunks, each after its delay.
+        PrintDelayed(Vec<(u64, Vec<u8>)>),
         /// Print nothing (hang).
         Silent,
         /// Close the link.
@@ -1116,7 +1476,7 @@ mod tests {
 
     /// The test's handle on a device link.
     struct DeviceIo {
-        events: mpsc::UnboundedSender<NetEvent>,
+        events: EventQueue,
     }
 
     fn print(chunks: &[&str]) -> DeviceAction {
@@ -1131,7 +1491,7 @@ mod tests {
         /// Every input the devices received, in order.
         inputs: Arc<StdMutex<Vec<String>>>,
         /// Event sender of the latest device, for out-of-band events.
-        last_io: Arc<StdMutex<Option<mpsc::UnboundedSender<NetEvent>>>>,
+        last_io: Arc<StdMutex<Option<EventQueue>>>,
     }
 
     #[async_trait::async_trait]
@@ -1139,9 +1499,9 @@ mod tests {
         async fn connect(&self) -> Result<NetLink> {
             self.connects.fetch_add(1, Ordering::SeqCst);
             let (writer, mut write_rx) = mpsc::channel::<Vec<u8>>(16);
-            let (event_tx, events) = mpsc::unbounded_channel();
+            let (event_tx, events, stats) = EventQueue::new();
             *self.last_io.lock().unwrap() = Some(event_tx.clone());
-            let _ = event_tx.send(NetEvent::Data(self.banner.clone().into_bytes()));
+            event_tx.push_data(self.banner.clone().into_bytes());
             let respond = self.respond.clone();
             let inputs = self.inputs.clone();
             tokio::spawn(async move {
@@ -1152,12 +1512,18 @@ mod tests {
                     match respond(&input, &io) {
                         DeviceAction::Print(chunks) => {
                             for c in chunks {
-                                let _ = io.events.send(NetEvent::Data(c));
+                                io.events.push_data(c);
+                            }
+                        }
+                        DeviceAction::PrintDelayed(chunks) => {
+                            for (ms, c) in chunks {
+                                tokio::time::sleep(Duration::from_millis(ms)).await;
+                                io.events.push_data(c);
                             }
                         }
                         DeviceAction::Silent => {}
                         DeviceAction::Close => {
-                            let _ = io.events.send(NetEvent::Closed);
+                            io.events.push_closed();
                             break;
                         }
                     }
@@ -1166,6 +1532,7 @@ mod tests {
             Ok(NetLink {
                 writer,
                 events,
+                stats,
                 handle: None,
                 shutdown: Arc::new(AtomicBool::new(false)),
             })
@@ -1176,7 +1543,7 @@ mod tests {
         exec: Arc<PromptExecutor>,
         connects: Arc<AtomicUsize>,
         inputs: Arc<StdMutex<Vec<String>>>,
-        last_io: Arc<StdMutex<Option<mpsc::UnboundedSender<NetEvent>>>>,
+        last_io: Arc<StdMutex<Option<EventQueue>>>,
     }
 
     async fn harness_with(
@@ -1358,7 +1725,11 @@ mod tests {
             .unwrap();
         assert!(r.stdout.starts_with("event 1\nevent 2"), "{:?}", r.stdout);
         assert_eq!(r.exit_code, None);
-        assert_eq!(h.inputs.lock().unwrap().last().unwrap(), "\u{3}");
+        assert_eq!(
+            h.inputs.lock().unwrap().as_slice(),
+            ["debug all\n", "\u{3}", "\n"],
+            "interrupt, then a resync nudge"
+        );
     }
 
     #[tokio::test]
@@ -1385,7 +1756,7 @@ mod tests {
         assert_eq!(r.stdout, "entry 1");
         assert_eq!(
             h.inputs.lock().unwrap().as_slice(),
-            ["show log\n", "\u{3}", "q"]
+            ["show log\n", "\u{3}", "q", "\n"]
         );
     }
 
@@ -1401,6 +1772,222 @@ mod tests {
         let r = h.exec.run("show clock").await.unwrap();
         assert_eq!(r.stdout, "ok");
         assert_eq!(h.connects.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn prompt_shaped_output_fragment_does_not_end_the_command() {
+        let h = harness(|input, _| match input {
+            "copy x\n" => DeviceAction::PrintDelayed(vec![
+                (0, b"copy x\r\n50%".to_vec()),
+                (100, b" done\r\nR1#".to_vec()),
+            ]),
+            "show x\n" => DeviceAction::PrintDelayed(vec![
+                (0, b"show x\r\nR1#".to_vec()),
+                (15, b" entries: 3\r\nR1#".to_vec()),
+            ]),
+            other => answer(other, ""),
+        })
+        .await;
+        assert_eq!(h.exec.run("copy x").await.unwrap().stdout, "50% done");
+        assert_eq!(h.exec.run("show x").await.unwrap().stdout, "R1# entries: 3");
+    }
+
+    #[tokio::test]
+    async fn new_prompt_after_a_mode_change_is_accepted() {
+        let h = harness(|input, _| match input {
+            "configure terminal\n" => print(&["configure terminal\r\nR1(config)#"]),
+            other => answer(other, ""),
+        })
+        .await;
+        let r = h.exec.run("configure terminal").await.unwrap();
+        assert_eq!(r.stdout, "");
+    }
+
+    #[tokio::test]
+    async fn text_before_a_pager_marker_on_the_same_line_is_kept() {
+        let pages = Arc::new(AtomicUsize::new(0));
+        let h = harness(move |input, _| match (input, pages.fetch_add(1, Ordering::SeqCst)) {
+            ("show x\n", _) => print(&["show x\r\nfirst\r\nlast item--More--"]),
+            (_, _) => print(&["\r\nnext\r\nR1#"]),
+        })
+        .await;
+        assert_eq!(h.exec.run("show x").await.unwrap().stdout, "first\nlast item\nnext");
+    }
+
+    #[tokio::test]
+    async fn cancel_at_an_answered_pager_sends_quit_without_a_redraw() {
+        let h = harness(|input, _| match input {
+            "show log\n" => print(&["show log\r\nentry 1\r\n--More--"]),
+            " " => DeviceAction::Silent,
+            "q" => print(&["\r\nR1#"]),
+            other => answer(other, ""),
+        })
+        .await;
+        let exec = h.exec.clone();
+        let run = tokio::spawn(async move { exec.run("show log").await });
+        while h.inputs.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        h.exec.cancel().await.unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.stdout, "entry 1");
+        assert_eq!(h.inputs.lock().unwrap().as_slice(), ["show log\n", " ", "q", "\n"]);
+    }
+
+    #[tokio::test]
+    async fn setup_command_error_fails_the_connect() {
+        let mut profile = PromptProfile::generic();
+        profile.setup_commands = vec!["terminal length 0".into()];
+        let connector = MockConnector {
+            respond: Arc::new(|input, _| answer(input, "% Invalid input detected\r\n")),
+            banner: PROMPT.to_string(),
+            connects: Arc::new(AtomicUsize::new(0)),
+            inputs: Arc::new(StdMutex::new(Vec::new())),
+            last_io: Arc::new(StdMutex::new(None)),
+        };
+        let timings = NetTimings {
+            command: Duration::from_secs(2),
+            initial_prompt: Duration::from_millis(400),
+            interrupt_grace: Duration::from_millis(100),
+        };
+        let err = PromptExecutor::with_connector(Box::new(connector), &profile, timings, true)
+            .await
+            .err()
+            .expect("must fail");
+        let err = err.to_string();
+        assert!(err.contains("setup command `terminal length 0` failed"), "{err}");
+        assert!(err.contains("% Invalid input"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn unrepresentable_command_timeout_is_a_config_error() {
+        let connector = MockConnector {
+            respond: Arc::new(|input, _| answer(input, "")),
+            banner: PROMPT.into(),
+            connects: Arc::new(AtomicUsize::new(0)),
+            inputs: Arc::new(StdMutex::new(Vec::new())),
+            last_io: Arc::new(StdMutex::new(None)),
+        };
+        let timings = NetTimings {
+            command: Duration::MAX,
+            initial_prompt: Duration::from_millis(400),
+            interrupt_grace: Duration::from_millis(100),
+        };
+        let err = PromptExecutor::with_connector(Box::new(connector), &PromptProfile::generic(), timings, true)
+            .await
+            .err()
+            .expect("must fail");
+        assert!(matches!(err, CoreError::Config(ref m) if m.contains("command_timeout")), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn echo_is_only_stripped_when_the_whole_line_is_the_command() {
+        let h = harness(|input, _| match input {
+            // No echo: the first line is real output that ends with the command.
+            "show clock\n" => print(&["Last command: show clock\r\n12:00\r\nR1#"]),
+            // Echo after a reprinted prompt.
+            other => {
+                let cmd = other.trim_end();
+                DeviceAction::Print(vec![format!("R1#{cmd}\r\nok\r\nR1#").into_bytes()])
+            }
+        })
+        .await;
+        assert_eq!(
+            h.exec.run("show clock").await.unwrap().stdout,
+            "Last command: show clock\n12:00"
+        );
+        assert_eq!(h.exec.run("show users").await.unwrap().stdout, "ok");
+    }
+
+    #[tokio::test]
+    async fn cancel_right_after_run_streaming_prevents_dispatch() {
+        let h = harness(|input, _| answer(input, "ok\r\n")).await;
+        let mut rx = h.exec.run_streaming("reload").await.unwrap();
+        h.exec.cancel().await.unwrap();
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+        assert!(
+            events.iter().any(|e| matches!(e, StreamEvent::Stderr(s) if s.contains("before it was sent"))),
+            "{events:?}"
+        );
+        assert!(h.inputs.lock().unwrap().is_empty());
+        // The cancel does not leak into the next command.
+        assert_eq!(h.exec.run("show clock").await.unwrap().stdout, "ok");
+    }
+
+    #[tokio::test]
+    async fn streaming_retries_once_when_the_link_died_while_idle() {
+        let h = harness(|input, _| answer(input, "ok\r\n")).await;
+        h.last_io.lock().unwrap().clone().unwrap().push_closed();
+        let mut rx = h.exec.run_streaming("show clock").await.unwrap();
+        let mut stdout = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let StreamEvent::Stdout(s) = ev {
+                stdout.push_str(&s);
+            }
+        }
+        assert_eq!(stdout, "ok\n");
+        assert_eq!(h.connects.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn streaming_keeps_every_line_for_a_slow_reader() {
+        let body: String = (0..500).map(|i| format!("line {i}\r\n")).collect();
+        let h = harness(move |input, _| answer(input, &body)).await;
+        let mut rx = h.exec.run_streaming("show big").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut lines = 0;
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, StreamEvent::Stdout(_)) {
+                lines += 1;
+            }
+        }
+        assert_eq!(lines, 500);
+    }
+
+    #[test]
+    fn a_delayed_cancel_never_hits_a_later_command() {
+        let state = CancelState::new();
+        let a = state.register();
+        state.cancel_all_registered();
+        let b = state.register();
+        assert!(a.is_cancelled());
+        assert!(!b.is_cancelled());
+    }
+
+    #[test]
+    fn event_queue_drops_output_past_its_cap_and_flags_it() {
+        let (q, mut rx, stats) = EventQueue::new();
+        assert!(q.push_data(vec![0; MAX_QUEUED_BYTES]));
+        assert!(q.push_data(vec![0; 1]));
+        assert!(stats.overflowed.load(Ordering::SeqCst));
+        assert!(matches!(rx.try_recv(), Ok(NetEvent::Data(d)) if d.len() == MAX_QUEUED_BYTES));
+        assert!(rx.try_recv().is_err(), "the overflowing chunk is not queued");
+        q.push_closed();
+        assert!(matches!(rx.try_recv(), Ok(NetEvent::Closed)));
+    }
+
+    #[test]
+    fn cleaner_keeps_an_unfinished_char_after_an_invalid_byte() {
+        let mut c = Cleaner::default();
+        let mut out = String::new();
+        c.feed(&[0xff, 0xc3], &mut out);
+        c.feed(&[0xa9], &mut out);
+        assert_eq!(out, "\u{fffd}é");
+    }
+
+    #[test]
+    fn malformed_csi_drops_only_its_introducer() {
+        let mut c = Cleaner::default();
+        let mut out = String::new();
+        c.feed(b"a\x1b[\x01bc", &mut out);
+        assert_eq!(out, "abc");
     }
 
     #[tokio::test]
@@ -1434,7 +2021,7 @@ mod tests {
     async fn link_lost_while_idle_reconnects_and_runs_the_command_once() {
         let h = harness(|input, _| answer(input, "ok\r\n")).await;
         let io = h.last_io.lock().unwrap().clone().unwrap();
-        io.send(NetEvent::Closed).unwrap();
+        io.push_closed();
         let r = h.exec.run("show clock").await.unwrap();
         assert_eq!(r.stdout, "ok");
         assert_eq!(h.connects.load(Ordering::SeqCst), 2);
@@ -1511,7 +2098,7 @@ mod tests {
             assert!(!p.is_prompt(no), "{no}");
         }
         for pager in [" --More-- ", "---(more)---", "---(more 23%)---", "(END)"] {
-            assert!(p.is_pager(pager), "{pager}");
+            assert!(p.pager_start(pager).is_some(), "{pager}");
         }
     }
 

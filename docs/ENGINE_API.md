@@ -116,23 +116,40 @@ exec.close().await?;
   ending. `PromptProfile::generic()` fits most CLIs; `validate()` reports an
   empty prompt list or an invalid regex by kind and position. Vendor profiles
   build on this type; the agent never sees vendor specifics.
-- **Output.** The echoed command line and the final prompt are removed;
-  escape sequences, `\r` and backspace erasure are cleaned; pager prompts are
-  answered and cut out. `exit_code` is always `None` and `cwd` is `None`;
-  lines matching the profile's error patterns are copied to `stderr`.
-  `run_streaming` yields completed lines as they arrive, then the error lines
-  as `Stderr`, then `Exit(None)`; a failure is reported as `Stderr` before
-  `Exit(None)`.
-- **Cancel and timeouts.** `cancel()` takes no lock a running command holds:
-  the running command sends the profile's interrupt (Ctrl-C), answers a pager
-  with "quit", and returns its partial output once the prompt is back. On
-  `command_timeout` the command is interrupted the same way and fails. If the
-  prompt does not come back within a few seconds after an interrupt, the
-  session is closed and the next command reconnects.
+- **Output.** The echoed command line (the command alone, or after a
+  reprinted prompt) and the final prompt are removed; escape sequences, `\r`
+  and backspace erasure are cleaned; pager markers are cut out (text before
+  them on the line is kept) and answered. `exit_code` is always `None` and
+  `cwd` is `None`; lines matching the profile's error patterns are copied to
+  `stderr`. A prompt-shaped last line ends a command only after a short
+  quiet period (50 ms for the last confirmed prompt, 300 ms for a new one,
+  such as a mode change), so an output fragment like `50%` does not end it
+  early. `run_streaming` yields completed lines as they arrive (never
+  dropped for a slow reader), then the error lines as `Stderr`, then
+  `Exit(None)`; a failure is reported as `Stderr` before `Exit(None)`.
+- **Setup.** The server must accept the PTY and shell requests; a refusal is
+  reported as such. A setup command whose output matches an error pattern
+  fails the connect.
+- **Cancel and timeouts.** `cancel()` takes no lock: it cancels every
+  command requested before it — running, queued, or just returned by
+  `run_streaming` (such a command is not sent at all) — and never one
+  requested later. The running command sends the profile's interrupt
+  (Ctrl-C), or the pager's quit key when it sits at an answered pager,
+  waits for the prompt, then resyncs with an empty line and a fresh prompt,
+  and returns its partial output. On `command_timeout` the command is
+  interrupted the same way and fails. If the device does not come back
+  within a few seconds, the session is closed and the next command
+  reconnects. An unrepresentable `command_timeout` is a configuration error.
+- **Buffering.** At most 8 MiB of device output is queued unread; output
+  printed while idle beyond that is dropped, and a command whose output
+  overflowed fails (and closes the session) instead of returning it
+  incomplete. Stale output before a command is drained within bounds; a
+  device that never stops printing fails the command before it is sent.
 - **Reconnects.** A link found dead before the command is written is
-  reconnected and the command retried once (`auto_reconnect`); a link lost
-  after the command was written is reported as an unknown outcome and never
-  retried.
+  reconnected and the command retried once (`auto_reconnect`, streaming
+  included); a link lost after the command was written is reported as an
+  unknown outcome and never retried. `close()` waits for a reconnect in
+  progress.
 - **Zero-install.** Nothing is written to the device: no markers, no files,
   no scripts.
 
