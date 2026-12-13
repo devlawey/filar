@@ -90,7 +90,11 @@ fn cisco_ios(name: &str) -> PromptProfile {
         }),
         config_model: ConfigModel::Running,
         login_suffix: None,
-        identify: None,
+        identify: Some(IdentifySpec {
+            command: "show version".into(),
+            model_pattern: r"(?mi)^(?:Model Number\s*:\s*(\S+)|cisco (\S+) .*(?:processor|bytes of memory))".into(),
+            version_pattern: r"(?m)\bVersion ([^,\s]+)".into(),
+        }),
     }
 }
 
@@ -124,7 +128,11 @@ fn cisco_nxos() -> PromptProfile {
         enable: None,
         config_model: ConfigModel::Running,
         login_suffix: None,
-        identify: None,
+        identify: Some(IdentifySpec {
+            command: "show version".into(),
+            model_pattern: r"(?m)^\s*cisco (Nexus\S*(?: \S+)?) [Cc]hassis".into(),
+            version_pattern: r"(?mi)^\s*NXOS: version (\S+)".into(),
+        }),
     }
 }
 
@@ -159,7 +167,11 @@ fn juniper_junos() -> PromptProfile {
             leave: "exit".into(),
         },
         login_suffix: None,
-        identify: None,
+        identify: Some(IdentifySpec {
+            command: "show version".into(),
+            model_pattern: r"(?m)^Model: (\S+)".into(),
+            version_pattern: r"(?m)^Junos: (\S+)".into(),
+        }),
     }
 }
 

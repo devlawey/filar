@@ -679,9 +679,14 @@ missing or unknown `vendor` (listing the supported ones), unknown
 `auth`/`password_source`, an empty name/host/username, a host with
 whitespace, a zero or out-of-range port, a zero timeout, `key_path` without
 `auth = "key"`, an empty or whitespace-containing `enable_secret_name`, and a
-`prompt_regex` that is empty or not a valid regular expression. This issue
-adds configuration only; vendor profiles and the executor wiring come with
-#714–#717.
+`prompt_regex` that is empty or not a valid regular expression. `NetTarget::ssh_target()` gives the SSH connection of a device (no secret
+resolved; TOFU host keys), `NetTarget::password_lookup_name()` the name its
+password is looked up under (`NET_PASSWORD` or `net_target:<name>`), and
+`is_read_only_net_target(groups, target)` whether a read-only or canary
+group covers it (#717). `Session::net` keeps only the target name of a
+network tab. Every vendor profile has an `identify` spec
+(`show version`, `/system resource print`); `IdentifySpec::parse(output)`
+reads model and version from that command's output without running it.
 
 ## SSH credentials (password auth)
 

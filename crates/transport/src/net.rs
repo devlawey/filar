@@ -173,6 +173,30 @@ pub struct IdentifySpec {
     pub version_pattern: String,
 }
 
+impl IdentifySpec {
+    /// Parse the output of [`command`](Self::command): the first non-empty
+    /// capture group of each pattern. An invalid pattern yields nothing.
+    pub fn parse(&self, output: &str) -> DeviceInfo {
+        let capture = |pattern: &str| {
+            Regex::new(pattern).ok().and_then(|r| first_capture(&r, output))
+        };
+        DeviceInfo {
+            model: capture(&self.model_pattern),
+            version: capture(&self.version_pattern),
+        }
+    }
+}
+
+/// The first non-empty capture group of `r` in `text`, trimmed.
+fn first_capture(r: &Regex, text: &str) -> Option<String> {
+    let caps = r.captures(text)?;
+    caps.iter()
+        .skip(1)
+        .flatten()
+        .map(|m| m.as_str().trim().to_string())
+        .find(|v| !v.is_empty())
+}
+
 /// A device's model and software version, as far as the identify command
 /// revealed them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -403,15 +427,9 @@ struct CompiledIdentify {
 
 impl CompiledIdentify {
     fn parse(&self, output: &str) -> DeviceInfo {
-        let capture = |r: &Regex| {
-            r.captures(output)
-                .and_then(|c| c.get(1))
-                .map(|m| m.as_str().trim().to_string())
-                .filter(|v| !v.is_empty())
-        };
         DeviceInfo {
-            model: capture(&self.model),
-            version: capture(&self.version),
+            model: first_capture(&self.model, output),
+            version: first_capture(&self.version, output),
         }
     }
 }
@@ -2520,6 +2538,28 @@ mod tests {
         assert_eq!(h.exec.run("/ip address").await.unwrap().stdout, "");
         let r = h.exec.run("print").await.unwrap();
         assert!(r.stdout.contains("192.168.88.1/24"), "{}", r.stdout);
+    }
+
+    #[test]
+    fn identify_specs_parse_the_vendor_fixtures() {
+        let text = |f: &str| String::from_utf8(fixture(f)).unwrap().replace('\r', "");
+        for (vendor, file, model, version) in [
+            (NetVendor::Ios, "ios/show_version", None, Some("15.0(2)SE11")),
+            (NetVendor::Nxos, "nxos/show_version", Some("Nexus9000 C93180YC-EX"), Some("9.3(10)")),
+            (NetVendor::Junos, "junos/show_version", Some("mx204"), Some("21.4R3-S5.4")),
+            (NetVendor::Routeros, "routeros/system_resource", Some("CHR"), Some("7.12.1 (stable)")),
+        ] {
+            let spec = PromptProfile::for_vendor(vendor).identify.expect("identify spec");
+            let info = spec.parse(&text(file));
+            assert_eq!(info.model.as_deref(), model, "{vendor:?} model");
+            assert_eq!(info.version.as_deref(), version, "{vendor:?} version");
+        }
+        let ios = PromptProfile::for_vendor(NetVendor::Iosxe).identify.unwrap();
+        let info = ios.parse(
+            "Cisco IOS XE Software, Version 17.09.04a\ncisco C9300-48P (X86) processor with 1419044K bytes of memory.\nModel Number                       : C9300-48P\n",
+        );
+        assert_eq!(info.version.as_deref(), Some("17.09.04a"));
+        assert_eq!(info.model.as_deref(), Some("C9300-48P"));
     }
 
     #[tokio::test]

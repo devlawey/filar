@@ -448,6 +448,39 @@ struct ExecutorEntry {
     /// deleted when the tab moves to another target or closes. `None`
     /// unless the tab runs on a WinRM target.
     winrm_exec: Arc<tokio::sync::RwLock<Option<filar_transport::WinrmExecutor>>>,
+    /// The tab's network-device executor (#717), unwrapped: `!enable` goes
+    /// to it, and its SSH session is closed when the tab leaves the device.
+    net_exec: Arc<tokio::sync::RwLock<Option<Arc<filar_transport::PromptExecutor>>>>,
+}
+
+/// Stand-in executor of a tab that left a network device for a cluster
+/// (#717 review): refuses every command until the tab connects elsewhere.
+/// A cluster tab runs nothing through it.
+struct DetachedExecutor;
+
+#[async_trait::async_trait]
+impl CommandExecutor for DetachedExecutor {
+    async fn run(&self, _command: &str) -> Result<filar_transport::CommandResult> {
+        Err(CoreError::Other("this tab is not connected to a host".into()))
+    }
+
+    async fn cancel(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Detach tab `sid` from the network device it left (#717 review). The
+/// tab's executor is replaced **now**, inside the event loop, before any
+/// later input can run — so no command can reach the device behind the
+/// cluster tab, and a swap made later (Ctrl+O, a restored session) is never
+/// overwritten. Only closing the device session runs in the background.
+async fn detach_released_net(entry: &ExecutorEntry, sid: SessionId) {
+    entry
+        .executor
+        .swap_executor(sid, Arc::new(DetachedExecutor) as Arc<dyn CommandExecutor>)
+        .await;
+    let net = entry.net_exec.clone();
+    tokio::spawn(async move { release_net(&net).await });
 }
 
 /// Close the WinRM shell a tab is leaving (#711), off the event loop: the
@@ -495,6 +528,74 @@ fn winrm_secret_provider(
     }
 }
 
+
+/// Clear the `enable` badge of tab `sid` when its device session is no
+/// longer privileged (#717 review): `PromptExecutor` reconnects on its own
+/// after a cancel or a timeout, in the login mode. Never sets the badge —
+/// only `!enable` does — and never re-enters privileged mode.
+fn sync_net_privilege(app: &mut App, executors: &HashMap<SessionId, ExecutorEntry>, sid: SessionId) {
+    let Some(idx) = app.find_session_idx(sid) else { return };
+    let privileged_shown = app.sessions[idx].net.as_ref().is_some_and(|n| n.privileged);
+    if !privileged_shown {
+        return;
+    }
+    let Some(entry) = executors.get(&sid) else { return };
+    // A busy slot (a swap in progress) is checked on the next command.
+    let Ok(slot) = entry.net_exec.try_read() else { return };
+    if slot.as_ref().is_some_and(|exec| !exec.is_privileged()) {
+        app.net_privilege_lost(sid);
+    }
+}
+
+/// Close the SSH session of a network device a tab is leaving (#717), off
+/// the event loop. A running command is cancelled first.
+async fn release_net(
+    slot: &tokio::sync::RwLock<Option<Arc<filar_transport::PromptExecutor>>>,
+) {
+    if let Some(previous) = slot.write().await.take() {
+        tokio::spawn(async move {
+            if let Err(error) = CommandExecutor::cancel(previous.as_ref()).await {
+                warn!(error = %error, "cancelling a network command on release failed");
+            }
+            if let Err(error) = previous.close().await {
+                warn!(error = %error, "closing a network device session failed");
+            }
+        });
+    }
+}
+
+/// The login password of a network device (#717) from its configured
+/// source: `NET_PASSWORD` (env), the OS keyring or the `[secret_provider]`
+/// chain under `net_target:<name>`. Looked up off the event loop; the
+/// value only ever goes into the SSH login.
+async fn resolve_net_password(
+    target: &filar_core::NetTarget,
+    chain: Option<&Arc<dyn SecretProvider>>,
+) -> std::result::Result<String, String> {
+    let name = target.password_lookup_name();
+    let provider: Arc<dyn SecretProvider> = match target.password_source {
+        filar_core::NetPasswordSource::Env => Arc::new(filar_core::EnvSecretProvider::new()),
+        filar_core::NetPasswordSource::Keyring => Arc::new(filar_core::KeyringSecretProvider::new()),
+        filar_core::NetPasswordSource::SecretProvider => chain.cloned().ok_or_else(|| {
+            format!(
+                "network target \"{}\": password_source = \"secret_provider\" needs a \
+                 [secret_provider] chain in config.toml",
+                target.name
+            )
+        })?,
+    };
+    let lookup = name.clone();
+    let value = tokio::task::spawn_blocking(move || provider.get(&lookup))
+        .await
+        .map_err(|e| format!("password lookup task failed: {e}"))?;
+    match value {
+        Ok(v) if !v.is_empty() => Ok(v),
+        _ => Err(format!(
+            "network target \"{}\": no password found under `{name}` in its source",
+            target.name
+        )),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Panic hook guard
@@ -666,6 +767,10 @@ pub struct TuiConfig {
     /// WinRM target to connect the first tab to at start-up (`--target`,
     /// the launcher or a restored session), by configured name (#711).
     pub initial_winrm: Option<String>,
+    /// Named network devices available in Ctrl+O (#717).
+    pub net_targets: Vec<filar_core::NetTarget>,
+    /// Network device to connect the first tab to at start-up, by name (#717).
+    pub initial_net: Option<String>,
     /// Receiver for WARN/ERROR log lines forwarded from the tracing subscriber
     /// (see [`crate::log_layer`]). The runner polls it and shows each line as a
     /// `System` block, so important logs surface in the chat instead of being
@@ -859,6 +964,7 @@ async fn create_pending_local_executors(
                         ssh_target: Arc::new(tokio::sync::RwLock::new(None)),
                         ssh_exec: Arc::new(tokio::sync::RwLock::new(None)),
                         winrm_exec: Arc::new(tokio::sync::RwLock::new(None)),
+                        net_exec: Arc::new(tokio::sync::RwLock::new(None)),
                     },
                 );
             }
@@ -2026,6 +2132,7 @@ async fn run_app(
         a.ssh_targets = config.ssh_targets.clone();
         a.kube_clusters = config.kube_clusters.clone();
         a.winrm_targets = config.winrm_targets.clone();
+        a.net_targets = config.net_targets.clone();
         a.save_dir = config.save_dir.clone();
         a
     } else {
@@ -2035,6 +2142,7 @@ async fn run_app(
         a.ssh_targets = config.ssh_targets.clone();
         a.kube_clusters = config.kube_clusters.clone();
         a.winrm_targets = config.winrm_targets.clone();
+        a.net_targets = config.net_targets.clone();
         a.save_dir = config.save_dir.clone();
         if let Some(s) = a.sessions.first_mut() {
             s.llm_profile = Some(config.llm_profile.clone());
@@ -2240,6 +2348,7 @@ async fn run_app(
                 config.initial_ssh_executor.clone(),
             )),
             winrm_exec: Arc::new(tokio::sync::RwLock::new(None)),
+            net_exec: Arc::new(tokio::sync::RwLock::new(None)),
         },
     );
     // Set initial ssh_info on the first session.
@@ -2262,6 +2371,10 @@ async fn run_app(
     // the loop below swaps the first tab's executor on its first pass.
     if let Some(name) = config.initial_winrm.take() {
         app.connect_winrm_by_name(&name);
+    }
+    // A network device at start-up takes the same Ctrl+O path (#717).
+    if let Some(name) = config.initial_net.take() {
+        app.connect_net_by_name(&name);
     }
     start_pending_kube_connects(&mut app, &mut kube_apis, &kube_tx);
     start_pending_kube_fleets(&mut app, &mut kube_fleets, &kube_fleet_tx);
@@ -2892,11 +3005,17 @@ async fn run_app(
                             // must be set in that syntax (#749).
                             // A WinRM tab always runs PowerShell (#711).
                             let winrm_tab = !fleet_tab && app.in_winrm_tab();
+                            // A network device has no shell variables:
+                            // `$FILAR_SECRET_N` substitution would send the
+                            // assignment, secret included, as a command (#716).
+                            let net_tab = !fleet_tab && app.in_net_tab();
                             let local_tab = !fleet_tab
                                 && !winrm_tab
+                                && !net_tab
                                 && !app.in_pod_tab()
                                 && app.sessions[app.active].ssh_info.is_none();
                             tokio::spawn(async move {
+                                let raw = exec.clone();
                                 let wrapped = SecretSubstitutingExecutor::new(
                                     exec,
                                     provider as Arc<dyn SecretProvider>,
@@ -2906,7 +3025,12 @@ async fn run_app(
                                 } else {
                                     wrapped
                                 };
-                                let event = match wrapped.run(&cmd).await {
+                                let outcome = if net_tab {
+                                    raw.run(&cmd).await
+                                } else {
+                                    wrapped.run(&cmd).await
+                                };
+                                let event = match outcome {
                                     Ok(result) => {
                                         let mut output = result.stdout.clone();
                                         if !result.stderr.is_empty() {
@@ -2953,6 +3077,13 @@ async fn run_app(
                         // A WinRM tab (#711): the agent gets the PowerShell
                         // prompt and arbiter context over the same executor.
                         let winrm_tab = session.fleet.is_none() && session.winrm.is_some();
+                        // A network tab (#717): the agent runs in its network
+                        // mode (#716) over the device executor.
+                        let net_vendor = session
+                            .net
+                            .as_ref()
+                            .filter(|_| session.fleet.is_none())
+                            .map(|n| n.target.vendor);
                         let (agent_exec, is_local, ssh_info) = if let (Some(fleet), Some(creds)) =
                             (session.fleet.as_ref(), session.fleet_credentials.as_ref())
                         {
@@ -3024,6 +3155,10 @@ async fn run_app(
                             match executors.get(&sid) {
                                 Some(e) if winrm_tab => {
                                     let info = app.sessions[app.active].winrm.as_ref().map(|w| w.info());
+                                    (e.executor.clone() as Arc<dyn CommandExecutor>, false, info)
+                                }
+                                Some(e) if net_vendor.is_some() => {
+                                    let info = app.sessions[app.active].net.as_ref().map(|n| n.info());
                                     (e.executor.clone() as Arc<dyn CommandExecutor>, false, info)
                                 }
                                 Some(e) => {
@@ -3098,6 +3233,7 @@ async fn run_app(
                             canary,
                             app.pod_agent_target(),
                             winrm_tab,
+                            net_vendor,
                             config.log_sources.clone(),
                             app.replay_runs.get(&sid).is_some_and(|r| {
                                 r.phase == crate::app::runbook_replay::ReplayPhase::Running
@@ -3182,6 +3318,7 @@ async fn run_app(
                                         ssh_info: Some(new_ssh_info),
                                         alias: None,
                                         winrm: None,
+                                        net: None,
                                     });
                                     let _ = tx.send(TuiEvent::Agent {
                                         session_id: sid,
@@ -3217,6 +3354,51 @@ async fn run_app(
         // the local one created afterwards would run the tab's commands on
         // this machine under the host's name.
         create_pending_local_executors(&mut app, &mut executors, command_timeout).await;
+
+        // A tab that left a network device for a cluster (#717 review):
+        // close the device session, as a swap to SSH or local does.
+        for sid in app.take_pending_net_releases() {
+            if let Some(entry) = executors.get(&sid) {
+                detach_released_net(entry, sid).await;
+            }
+        }
+
+        // ── `!enable` in a network tab (#717) ────────────────────────
+        // An explicit user request: the enable secret is looked up by name
+        // (the chain, or the OS keyring), sent to the device's password
+        // prompt and dropped. Never typed into the chat or the config.
+        if std::mem::take(&mut app.pending_net_enable) {
+            let sid = app.sessions[app.active].id;
+            let secret_name = app
+                .net
+                .as_ref()
+                .and_then(|n| n.target.enable_secret_name.clone());
+            let slot = executors.get(&sid).map(|e| e.net_exec.clone());
+            let provider: Arc<dyn SecretProvider> = match secret_chain.clone() {
+                Some(chain) => chain,
+                None => Arc::new(filar_core::KeyringSecretProvider::new()),
+            };
+            let tx = agent_tx.clone();
+            if let (Some(name), Some(slot)) = (secret_name, slot) {
+                tokio::spawn(async move {
+                    let exec = slot.read().await.clone();
+                    // A failure is a feed note, not an agent error: an
+                    // agent turn started meanwhile keeps running and stays
+                    // cancellable (#717 review).
+                    let text = match exec {
+                        None => "enable: the device is not connected yet".to_string(),
+                        Some(exec) => match exec.enable(provider, &name).await {
+                            Ok(()) => {
+                                let _ = tx.send(TuiEvent::NetPrivileged { session_id: sid });
+                                return;
+                            }
+                            Err(e) => format!("enable failed: {e}"),
+                        },
+                    };
+                    let _ = tx.send(TuiEvent::Notice { session_id: sid, text });
+                });
+            }
+        }
 
         // ── Ctrl+O delayed host connection ─────────────────────────
         if app.ctrl_o_needs_connect {
@@ -3290,6 +3472,7 @@ async fn run_app(
                             let _ = tx.send(TuiEvent::TransportChanged {
                                 session_id: sid, is_local: false, ssh_info: Some(new_info), alias: Some(alias.clone()),
                                 winrm: None,
+                                net: None,
                             });
                             let how = if is_key { "key" } else { "password" };
                             let _ = tx.send(TuiEvent::Agent {
@@ -3321,11 +3504,13 @@ async fn run_app(
             let targets = app.ssh_targets.clone();
             let winrm_targets = app.winrm_targets.clone();
             let winrm_base = app.winrm_selection_base();
+            let net_targets = app.net_targets.clone();
+            let net_base = app.net_selection_base();
             // Read-only wrap targets for this session (#419).
             let host_groups = host_groups.clone();
             let sid = app.sessions[app.active].id;
             let exec_entry = executors.get(&sid)
-                .map(|e| (e.executor.clone(), e.ssh_target.clone(), e.ssh_exec.clone(), e.winrm_exec.clone()));
+                .map(|e| (e.executor.clone(), e.ssh_target.clone(), e.ssh_exec.clone(), e.winrm_exec.clone(), e.net_exec.clone()));
             if exec_entry.is_none() {
                 app.push_error("Tab executor not ready yet — host not switched".into());
                 app.settle_pending_swap();
@@ -3340,6 +3525,131 @@ async fn run_app(
                     _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
                 }
                 if let Some(idx) = selection {
+                    // A network device (#717): SSH with a PTY driven by the
+                    // vendor profile. Connecting runs only the profile's
+                    // session setup (pager off); nothing else is sent.
+                    if let Some(target) = idx
+                        .checked_sub(net_base)
+                        .and_then(|i| net_targets.get(i))
+                        .cloned()
+                    {
+                        let fail = |message: String| {
+                            let _ = tx.send(TuiEvent::Agent {
+                                session_id: sid,
+                                event: filar_agent::AgentEvent::Error(format!(
+                                    "Network device connection failed: {message}"
+                                )),
+                            });
+                            let _ = tx.send(TuiEvent::TransportSwapFailed { session_id: sid });
+                        };
+                        let mut ssh_target = target.ssh_target();
+                        if target.auth == filar_core::NetAuth::Password {
+                            match resolve_net_password(&target, chain_for_swap.as_ref()).await {
+                                Ok(password) => {
+                                    ssh_target.auth =
+                                        filar_core::SshAuth::Password { password: Some(password) }
+                                }
+                                Err(message) => return fail(message),
+                            }
+                        }
+                        // An encrypted key (#717 review): its passphrase is
+                        // looked up as for an SSH host — the chain, else the
+                        // OS keyring and SSH_KEY_PASSPHRASE — off the loop,
+                        // since decrypting blocks.
+                        if target.auth == filar_core::NetAuth::Key {
+                            let chain = chain_for_swap.clone();
+                            let mut key_target = ssh_target.clone();
+                            let looked_up = tokio::task::spawn_blocking(move || {
+                                let filled = match &chain {
+                                    Some(chain) => filar_transport::fill_key_passphrase(
+                                        &mut key_target,
+                                        chain.as_ref(),
+                                        None,
+                                    ),
+                                    None => {
+                                        let store = filar_core::KeyringSecretProvider::new();
+                                        let env = filar_core::EnvSecretProvider::new();
+                                        filar_transport::fill_key_passphrase(&mut key_target, &store, Some(&env))
+                                    }
+                                };
+                                filled.map(|found| (key_target, found))
+                            })
+                            .await;
+                            match looked_up {
+                                Ok(Ok((_, filar_transport::KeyPassphrase::Missing(_)))) => {
+                                    return fail(format!(
+                                        "the SSH key is encrypted and no passphrase is stored as {}",
+                                        filar_core::ssh_key_passphrase_name(&target.name)
+                                    ))
+                                }
+                                Ok(Ok((filled, _))) => ssh_target = filled,
+                                Ok(Err(e)) => return fail(e.to_string()),
+                                Err(e) => return fail(format!("key check task failed: {e}")),
+                            }
+                        }
+                        let profile = match filar_transport::PromptProfile::for_target(&target) {
+                            Ok(profile) => profile,
+                            Err(e) => return fail(e.to_string()),
+                        };
+                        let identify = profile.identify.as_ref().map(|i| i.command.clone());
+                        let cfg = ssh_transport_config(Duration::from_secs(target.timeout_secs));
+                        let net_exec = match filar_transport::PromptExecutor::connect(
+                            ssh_target,
+                            profile,
+                            cfg,
+                            Arc::new(filar_core::EnvSecretProvider::new()),
+                        )
+                        .await
+                        {
+                            Ok(exec) => Arc::new(exec),
+                            Err(e) => return fail(e.to_string()),
+                        };
+                        // A member of a read-only group gets the vendor's
+                        // read-only catalog (#716), as an SSH host gets the
+                        // POSIX one.
+                        let read_only = filar_core::is_read_only_net_target(&host_groups, &target);
+                        let exec_arc: Arc<dyn CommandExecutor> = net_exec.clone();
+                        let exec_arc: Arc<dyn CommandExecutor> = if read_only {
+                            Arc::new(filar_transport::ReadOnlyExecutor::network(exec_arc, target.vendor))
+                        } else {
+                            exec_arc
+                        };
+                        if let Some((ref exec, ref st, ref se, ref we, ref ne)) = exec_entry {
+                            exec.swap_executor(sid, exec_arc).await;
+                            *st.write().await = None;
+                            *se.write().await = None;
+                            release_winrm(we).await;
+                            release_net(ne).await;
+                            *ne.write().await = Some(net_exec);
+                        }
+                        let state = crate::app::NetTabState::new(target.clone(), read_only);
+                        let info = state.info();
+                        let _ = tx.send(TuiEvent::TransportChanged {
+                            session_id: sid,
+                            is_local: false,
+                            ssh_info: None,
+                            alias: Some(target.name.clone()),
+                            winrm: None,
+                            net: Some(state),
+                        });
+                        let read_only_note = if read_only { ", read-only" } else { "" };
+                        let identify_note = identify
+                            .map(|cmd| {
+                                format!(
+                                    " Model and version appear in the status bar once `{cmd}` \
+                                     has run (ask the agent or type `!{cmd}`)."
+                                )
+                            })
+                            .unwrap_or_default();
+                        let _ = tx.send(TuiEvent::Agent {
+                            session_id: sid,
+                            event: filar_agent::AgentEvent::Finished(format!(
+                                "Network device {} connected: {info}{read_only_note}.{identify_note}",
+                                target.name
+                            )),
+                        });
+                        return;
+                    }
                     // A WinRM target (#711): the executor opens its remote
                     // shell lazily, on the first (confirmed) command.
                     if let Some(target) = idx
@@ -3373,11 +3683,12 @@ async fn run_app(
                         } else {
                             exec_arc
                         };
-                        if let Some((ref exec, ref st, ref se, ref we)) = exec_entry {
+                        if let Some((ref exec, ref st, ref se, ref we, ref ne)) = exec_entry {
                             exec.swap_executor(sid, exec_arc).await;
                             *st.write().await = None;
                             *se.write().await = None;
                             release_winrm(we).await;
+                            release_net(ne).await;
                             *we.write().await = Some(winrm_exec);
                         }
                         let state = crate::app::WinrmTabState { target: target.clone(), read_only };
@@ -3388,6 +3699,7 @@ async fn run_app(
                             ssh_info: None,
                             alias: Some(target.name.clone()),
                             winrm: Some(state),
+                            net: None,
                         });
                         let read_only_note = if read_only { ", read-only" } else { "" };
                         let _ = tx.send(TuiEvent::Agent {
@@ -3416,7 +3728,7 @@ async fn run_app(
                                 return;
                             }
                         };
-                        if let Some((ref exec, ref st, ref se, _)) = exec_entry {
+                        if let Some((ref exec, ref st, ref se, _, _)) = exec_entry {
                             exec.swap_executor(sid, Arc::new(local_exec) as Arc<dyn CommandExecutor>).await;
                             *st.write().await = None;
                             *se.write().await = None;
@@ -3424,6 +3736,7 @@ async fn run_app(
                         let _ = tx.send(TuiEvent::TransportChanged {
                             session_id: sid, is_local: true, ssh_info: None, alias: Some("local".into()),
                             winrm: None,
+                            net: None,
                         });
                         return;
                     }
@@ -3453,7 +3766,7 @@ async fn run_app(
                         )
                         .await {
                             Ok(ssh_exec) => {
-                                if let Some((ref exec, ref st, ref se, _)) = exec_entry {
+                                if let Some((ref exec, ref st, ref se, _, _)) = exec_entry {
                                     let ssh_exec = Arc::new(ssh_exec);
                                     let exec_arc: Arc<dyn CommandExecutor> = ssh_exec.clone();
                                     let exec_arc =
@@ -3466,6 +3779,7 @@ async fn run_app(
                                 let _ = tx.send(TuiEvent::TransportChanged {
                                     session_id: sid, is_local: false, ssh_info: Some(new_info), alias: Some(alias.clone()),
                                     winrm: None,
+                                    net: None,
                                 });
                                 let _ = tx.send(TuiEvent::Agent {
                                     session_id: sid,
@@ -3497,6 +3811,7 @@ async fn run_app(
             // WinRM tab also deletes its remote shell (#711).
             if let Some(entry) = executors.remove(&sid) {
                 release_winrm(&entry.winrm_exec).await;
+                release_net(&entry.net_exec).await;
             }
             // A closed fleet drops its group-level executor and with it
             // every host connection it held (#435).
@@ -3717,11 +4032,17 @@ async fn run_app(
             } => {
                 if let Some(event) = maybe_agent_event {
                     // Intercept TransportChanged to update per-session info.
-                    if let TuiEvent::TransportChanged { session_id, is_local, ref ssh_info, ref alias, ref winrm } = &event {
+                    if let TuiEvent::TransportChanged { session_id, is_local, ref ssh_info, ref alias, ref winrm, ref net } = &event {
                         // Leaving WinRM: delete the remote shell the tab held (#711).
                         if winrm.is_none() {
                             if let Some(entry) = executors.get(session_id) {
                                 release_winrm(&entry.winrm_exec).await;
+                            }
+                        }
+                        // Leaving a network device: close its session (#717).
+                        if net.is_none() {
+                            if let Some(entry) = executors.get(session_id) {
+                                release_net(&entry.net_exec).await;
                             }
                         }
                         kube_apis.remove(session_id);
@@ -3734,6 +4055,9 @@ async fn run_app(
                         if let Some(idx) = app.find_session_idx(*session_id) {
                             app.sessions[idx].kube = None;
                             app.sessions[idx].winrm = winrm.clone();
+                            app.sessions[idx].net = net.clone();
+                            // A new executor is in: not detached any more.
+                            app.sessions[idx].executor_detached = false;
                             app.sessions[idx].ssh_info = ssh_info.clone();
                             app.sessions[idx].target_name =
                                 alias.clone().unwrap_or_else(|| {
@@ -3805,7 +4129,24 @@ async fn run_app(
                             audit.send(input);
                         }
                     }
+                    // A finished or cancelled command in a network tab (#717
+                    // review): the device session may have been replaced
+                    // meanwhile (after a cancel or a timeout), back at the
+                    // login prompt.
+                    let finished_in = match &event {
+                        TuiEvent::Agent {
+                            session_id,
+                            event:
+                                filar_agent::AgentEvent::CommandFinished { .. }
+                                | filar_agent::AgentEvent::Cancelled { .. },
+                        }
+                        | TuiEvent::Shell { session_id, .. } => Some(*session_id),
+                        _ => None,
+                    };
                     app.handle_agent_event(event);
+                    if let Some(sid) = finished_in {
+                        sync_net_privilege(&mut app, &executors, sid);
+                    }
                     // A background-job tool call may have started, polled or
                     // cancelled a job: pick that up for the side panel.
                     if may_touch_jobs {
@@ -4268,6 +4609,7 @@ fn session_snapshot_of(
                 pod: kube.pod.as_ref().map(App::pod_snapshot),
             }),
         winrm: tab.winrm.as_ref().map(|winrm| winrm.target.name.clone()),
+        net: tab.net.as_ref().map(|net| net.target.name.clone()),
     };
     session.truncate_history();
     session
@@ -4856,6 +5198,9 @@ fn spawn_agent(
     // A WinRM tab (#711): `ssh_info` is the WinRM connection line and the
     // agent gets the PowerShell prompt, arbiter context and secret syntax.
     winrm: bool,
+    // A network tab (#717): the device's vendor; the agent gets the network
+    // prompt, arbiter context and no secret substitution.
+    net: Option<filar_core::NetVendor>,
     // `query_logs` (#579); the builder drops it for a fleet.
     log_sources: Option<Arc<filar_agent::LogSources>>,
     // The turn is a step of a runbook replay (#669): the prompt gets the
@@ -4939,6 +5284,8 @@ fn spawn_agent(
                 builder = builder.kube_pod_mode(target);
             } else if winrm {
                 builder = builder.winrm_mode(ssh_info.as_deref());
+            } else if let Some(vendor) = net {
+                builder = builder.net_mode(ssh_info.as_deref().unwrap_or("network device"), vendor);
             } else if is_local {
                 builder = builder.local_mode().arbiter_local_context();
             } else {
@@ -6394,6 +6741,66 @@ mod tests {
         assert!(!json.contains("secret-path"));
     }
 
+    #[tokio::test]
+    async fn a_released_device_is_detached_at_once_and_a_later_swap_stands() {
+        struct Named(&'static str);
+        #[async_trait::async_trait]
+        impl CommandExecutor for Named {
+            async fn run(&self, _c: &str) -> Result<filar_transport::CommandResult> {
+                Ok(filar_transport::CommandResult {
+                    stdout: self.0.into(),
+                    stderr: String::new(),
+                    exit_code: Some(0),
+                    duration: Duration::ZERO,
+                    cwd: None,
+                })
+            }
+            async fn cancel(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let entry = ExecutorEntry {
+            executor: Arc::new(TuiExecutor {
+                inner: Arc::new(tokio::sync::RwLock::new(Arc::new(Named("device")) as Arc<dyn CommandExecutor>)),
+            }),
+            ssh_target: Arc::new(tokio::sync::RwLock::new(None)),
+            ssh_exec: Arc::new(tokio::sync::RwLock::new(None)),
+            winrm_exec: Arc::new(tokio::sync::RwLock::new(None)),
+            net_exec: Arc::new(tokio::sync::RwLock::new(None)),
+        };
+        let sid = SessionId(3);
+        detach_released_net(&entry, sid).await;
+        // Nothing reaches the device, before any background work ran.
+        assert!(entry.executor.run("show run").await.is_err());
+        // A session restored right after keeps its own executor.
+        entry.executor.swap_executor(sid, Arc::new(Named("local"))).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(entry.executor.run("ls").await.unwrap().stdout, "local");
+    }
+
+    #[test]
+    fn net_session_snapshot_keeps_only_the_target_name() {
+        use filar_core::CommandConfirmMode;
+        let mut app = App::new("core-sw1".into(), CommandConfirmMode::Always);
+        let mut target = filar_core::NetTarget::new(
+            "core-sw1",
+            "core-sw1.private.corp",
+            filar_core::NetVendor::Iosxe,
+            "svc-netops",
+        );
+        target.enable_secret_name = Some("enable-secret-name".into());
+        app.sessions[0].net = Some(crate::app::NetTabState::new(target, false));
+        let snapshot = session_snapshot(&app, "core-sw1", "123456", "2026-12-13 00:00:00");
+        assert_eq!(snapshot.net.as_deref(), Some("core-sw1"));
+        assert_eq!(snapshot.ssh_info, None);
+        let json = serde_json::to_string(&snapshot).expect("snapshot serialises");
+        assert!(!json.contains("private.corp"), "no endpoint in the file: {json}");
+        assert!(!json.contains("svc-netops"), "no account in the file: {json}");
+        assert!(!json.contains("enable-secret-name"), "no secret name in the file: {json}");
+    }
+
     #[test]
     fn winrm_session_snapshot_keeps_only_the_target_name() {
         use filar_core::CommandConfirmMode;
@@ -7100,6 +7507,8 @@ mod tests {
             initial_kube: None,
             winrm_targets: Vec::new(),
             initial_winrm: None,
+            net_targets: Vec::new(),
+            initial_net: None,
             log_rx: None,
             save_dir: None,
             save_runbook: true,

@@ -411,6 +411,71 @@ fn kube_component(value: &str, max_cells: usize, glyphs: &Glyphs) -> String {
     out
 }
 
+/// Status-bar target of a network tab (#717): name, endpoint, vendor and,
+/// once known and on a bar of 120 columns or more, model and version; then
+/// the read-only policy, `enable` and the tags. Only the endpoint is
+/// shortened (to a quarter of the bar).
+fn net_segment(
+    net: &crate::app::NetTabState,
+    tags: Option<&str>,
+    glyphs: &Glyphs,
+    bar_width: usize,
+) -> String {
+    net_segment_with(net, tags, glyphs, bar_width, true)
+}
+
+/// [`net_segment`], with model and version left out when `details` is
+/// false — the status bar's fallback when the whole line would not fit
+/// (#717 review).
+fn net_segment_with(
+    net: &crate::app::NetTabState,
+    tags: Option<&str>,
+    glyphs: &Glyphs,
+    bar_width: usize,
+    with_details: bool,
+) -> String {
+    let dot = glyphs.middle_dot;
+    let target = &net.target;
+    let endpoint = kube_component(
+        &format!("{}@{}:{}", target.username, target.host, target.port),
+        (bar_width / 4).max(12),
+        glyphs,
+    );
+    let vendor = crate::app::net_tab::vendor_label(target.vendor);
+    let mut tail = String::new();
+    if net.read_only {
+        tail.push_str(&format!(" {dot} read-only"));
+    }
+    if net.privileged {
+        tail.push_str(&format!(" {dot} enable"));
+    }
+    if let Some(tags) = tags {
+        tail.push(' ');
+        tail.push_str(tags);
+    }
+    let head = format!("{} {dot} {endpoint} {dot} {vendor}", target.name);
+    // Model and version are optional: added only when the whole segment
+    // still leaves the rest of the bar — the confirmation mode above all —
+    // its room (#717 review). Otherwise the vendor alone stays.
+    let details = match (&net.device.model, &net.device.version) {
+        (Some(model), Some(version)) => format!(" {model} {version}"),
+        (Some(one), None) | (None, Some(one)) => format!(" {one}"),
+        (None, None) => String::new(),
+    };
+    let width = |s: &str| unicode_width::UnicodeWidthStr::width(s);
+    let fits = width(&head) + width(&details) + width(&tail) + NET_BAR_RESERVE <= bar_width;
+    if fits && with_details {
+        format!("{head}{details}{tail}")
+    } else {
+        format!("{head}{tail}")
+    }
+}
+
+/// Cells the rest of the status bar needs next to a network tab's target
+/// segment: `filar `, the mode, the confirmation mode, separators and the
+/// context indicator (#717 review).
+const NET_BAR_RESERVE: usize = 40;
+
 /// Status-bar target of a WinRM tab (#711): name, endpoint, OS and, when
 /// set, the read-only policy and the target's tags.
 ///
@@ -525,6 +590,7 @@ pub(crate) fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
                 .as_ref()
                 .map(|kube| kube_segment(kube, None, glyphs))
                 .or_else(|| app.winrm.as_ref().map(|w| winrm_segment(w, None, glyphs, available)))
+                .or_else(|| app.net.as_ref().map(|n| net_segment(n, None, glyphs, available)))
                 .unwrap_or_else(|| app.status_target()),
             None,
         ),
@@ -710,6 +776,7 @@ pub(crate) fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
             .as_ref()
             .map(|kube| kube_segment(kube, Some(t), glyphs))
             .or_else(|| app.winrm.as_ref().map(|w| winrm_segment(w, Some(t), glyphs, available)))
+            .or_else(|| app.net.as_ref().map(|n| net_segment(n, Some(t), glyphs, available)))
             .unwrap_or_else(|| app.status_target_with_tags(Some(t))),
         _ => target,
     };
@@ -717,8 +784,9 @@ pub(crate) fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
         Span::raw("filar "),
         Span::styled(glyphs.target_sep, app.theme.muted()),
         Span::raw(" "),
-        Span::styled(target, app.theme.user_style()),
     ];
+    let target_span = spans.len();
+    spans.push(Span::styled(target, app.theme.user_style()));
     if let Some((text, style)) = live {
         spans.push(Span::styled(text, style));
     }
@@ -755,9 +823,22 @@ pub(crate) fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
         spans.push(Span::styled(model, app.theme.dim()));
     }
 
-    let left_len: usize = spans.iter().map(|s| width(s.content.as_ref())).sum();
+    let mut left_len: usize = spans.iter().map(|s| width(s.content.as_ref())).sum();
     let right_len = ctx_segment.as_ref().map_or(0, |s| width(s)) + width(&confirm_text);
     let toast_len = toast_span_text.as_ref().map_or(0, |t| width(t));
+    // A network tab's model and version are optional (#717 review): when
+    // the whole line does not fit, they give way before anything else.
+    if left_len + right_len + toast_len > available
+        && fleet_target.is_none()
+        && app.kube.is_none()
+        && app.winrm.is_none()
+    {
+        if let Some(net) = app.net.as_ref() {
+            let plain = net_segment_with(net, tags_segment.as_deref(), glyphs, available, false);
+            left_len = left_len - width(spans[target_span].content.as_ref()) + width(&plain);
+            spans[target_span] = Span::styled(plain, app.theme.user_style());
+        }
+    }
     // Space for the right side is reserved before the padding is computed —
     // otherwise the padding fills the whole line and the trailing spans,
     // pushed afterwards, start at column == width and get clipped by
@@ -1179,6 +1260,70 @@ mod tests {
             !row.contains('$'),
             "absent cost must omit $ amount, got: {row}"
         );
+    }
+
+    #[test]
+    fn status_bar_net_shows_vendor_model_version_and_flags() {
+        let mut app = App::new("core-sw1".into(), CommandConfirmMode::Always);
+        let mut target = filar_core::NetTarget::new(
+            "core-sw1",
+            "10.0.0.2",
+            filar_core::NetVendor::Iosxe,
+            "netops",
+        );
+        target.tags = vec!["core".into()];
+        let mut state = crate::app::NetTabState::new(target, true);
+        app.net = Some(state.clone());
+        let row = render_status_row(&mut app, 160);
+        assert!(row.contains("core-sw1"), "{row}");
+        assert!(row.contains("netops@10.0.0.2:22"), "{row}");
+        assert!(row.contains("Cisco IOS-XE"), "{row}");
+        assert!(row.contains("read-only"), "{row}");
+        assert!(row.contains("[core]"), "{row}");
+        assert!(!row.contains("enable"), "{row}");
+        state.device.model = Some("C9300-48P".into());
+        state.device.version = Some("17.09.04a".into());
+        state.privileged = true;
+        state.read_only = false;
+        app.net = Some(state);
+        let row = render_status_row(&mut app, 160);
+        assert!(row.contains("Cisco IOS-XE C9300-48P 17.09.04a"), "{row}");
+        assert!(row.contains("enable"), "{row}");
+        let narrow = render_status_row(&mut app, 80);
+        assert!(narrow.trim_end().ends_with(" Always"), "confirm mode stays: {narrow}");
+        // A long name at 120 columns (#717 review): the details give way to
+        // the confirmation mode.
+        let mut long = app.net.clone().expect("net tab");
+        long.target.name = "core-distribution-switch-01".into();
+        long.read_only = true;
+        app.net = Some(long);
+        for width in [120, 130, 160] {
+            let row = render_status_row(&mut app, width);
+            assert!(row.trim_end().ends_with(" Always"), "{width}: confirm mode stays: {row}");
+        }
+        // The reviewer's second case: a shorter name, no flags, Allowlist.
+        let mut state = app.net.clone().expect("net tab");
+        state.target.name = "core-distribution-xxxxxx".into();
+        state.read_only = false;
+        state.privileged = false;
+        state.target.tags.clear();
+        app.net = Some(state);
+        app.confirm_mode = CommandConfirmMode::Allowlist;
+        for width in [110, 120, 121, 125] {
+            let row = render_status_row(&mut app, width);
+            assert!(row.trim_end().ends_with("Allowlist"), "{width}: {row}");
+        }
+        // The full case: Confirming mode and a large session cost, so the
+        // line overflows only because of the details and the fallback runs.
+        app.mode = crate::app::AppMode::Confirming;
+        app.active_session_mut().cost_usd = Some(1000.0);
+        let row = render_status_row(&mut app, 120);
+        assert!(row.contains("$1000.0000"), "{row}");
+        assert!(row.trim_end().ends_with("Allowlist"), "{row}");
+        assert!(!row.contains("C9300-48P"), "the details gave way: {row}");
+        app.mode = crate::app::AppMode::Normal;
+        let wide = render_status_row(&mut app, 200);
+        assert!(wide.contains("C9300-48P 17.09.04a"), "{wide}");
     }
 
     #[test]

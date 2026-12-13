@@ -77,7 +77,13 @@ pub enum TuiEvent {
         /// `Some` when the tab now runs on a WinRM target (#711); `None`
         /// for local and SSH.
         winrm: Option<crate::app::WinrmTabState>,
+        /// `Some` when the tab now runs on a network device (#717).
+        net: Option<crate::app::NetTabState>,
     },
+
+    /// `!enable` succeeded in a network tab (#717): the device is in
+    /// privileged mode for this connection.
+    NetPrivileged { session_id: SessionId },
 
     /// A pending transport swap ended without changing the transport — the
     /// Ctrl+O connect failed. The runner stops folding the abandoned
@@ -200,6 +206,7 @@ mod tests {
             ssh_info: Some("root@10.0.0.5:22".into()),
             alias: None,
             winrm: None,
+            net: None,
         };
         if let TuiEvent::TransportChanged { session_id, is_local, ref ssh_info, .. } = event {
             assert_eq!(session_id, SessionId(42));
