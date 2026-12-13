@@ -15807,3 +15807,49 @@ trim (перевод строки по краям больше не проход
 `show system storage`, RouterOS `/system resource print`/`/file print`);
 файловые системы Cisco распознаются с суффиксом стека (`flash-1:`) и любым
 не-hex именем перед `:`; RouterOS-аргументы в кавычках сверяются так же.
+
+### Issue #717: вкладка сетевого устройства в TUI
+
+**Что сделано.** `[[net_targets]]` — полноценная вкладка: раздел «network
+devices» в `Ctrl+O` (поиск по имени, хосту, учётке, вендору, тегам),
+`--target net/<имя>` (и голое имя), выбор в лаунчере (GUI). Подключение —
+`PromptExecutor::connect` с `PromptProfile::for_target`, пароль из
+`password_source` (`NET_PASSWORD` / хранилище `net_target:<имя>` /
+цепочка `[secret_provider]`) читается при подключении в `spawn_blocking`.
+Цель из read-only/canary группы (`is_read_only_net_target`) оборачивается
+в `ReadOnlyExecutor::network(vendor)`. Агент — `net_mode(info, vendor)`
+из #716. Статус-бар: имя · `user@host:port` · вендор · модель/версия
+(при ширине ≥120) · `read-only` · `enable` · теги. Аудит — `kind = "net"`.
+
+**Решения.**
+- Модель/версия не опрашиваются автоматически (автозапуск команд на цели —
+  открытый вопрос инварианта 2, см. os_probe): они разбираются
+  `IdentifySpec::parse` из вывода `show version` / `/system resource print`,
+  когда эта команда прошла обычным подтверждённым путём (агент или `!`).
+  Профили IOS/IOS-XE, NX-OS, Junos получили `identify`.
+- `!enable` — только явное действие пользователя; секрет по
+  `enable_secret_name` из цепочки `[secret_provider]` (иначе хранилище ОС),
+  в ленту и аудит не попадает. Агент сам `enable` не шлёт.
+- `!команда` во вкладке идёт в сырой executor без
+  `SecretSubstitutingExecutor` (у CLI нет переменных).
+- `Ctrl+T`/`Ctrl+G` отказывают с подсказкой; фоновые задачи,
+  `read_file`/`list_dir` скрыты (из #716).
+- Сессия хранит только имя (`Session::net`/`SessionMeta::net`); при
+  восстановлении цели нет — вкладка уходит на локальную машину с ошибкой.
+
+**Контракты.** `CommandExecutor`/`LlmClient` не менялись. Добавлены
+`NetTarget::ssh_target`, `NetTarget::password_lookup_name`,
+`is_read_only_net_target`, `IdentifySpec::parse`; `TuiEvent::TransportChanged`
+получил поле `net`, новый `TuiEvent::NetPrivileged`.
+
+**Тесты.** core (ssh_target, lookup name, read-only группа, round-trip
+сессии), transport (identify по фикстурам вендоров), tui (net_tab, строки
+Ctrl+O, статус-бар, аудит, снапшот сессии), app (`--target net/<имя>`),
+gui (сохранённая сессия выбирает устройство).
+
+**Не проверено в окружении агента.** Прогон бинарника против реального
+устройства/эмулятора (Cisco/Junos/RouterOS) — вручную: Ctrl+O → устройство,
+`!show version` → модель в статус-баре, `!enable`, read-only группа
+отклоняет `configure terminal`.
+
+**Дальше.** #718 (флот по сетевым устройствам с diff конфигурации).

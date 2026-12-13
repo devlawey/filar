@@ -411,6 +411,47 @@ fn kube_component(value: &str, max_cells: usize, glyphs: &Glyphs) -> String {
     out
 }
 
+/// Status-bar target of a network tab (#717): name, endpoint, vendor and,
+/// once known and on a bar of 120 columns or more, model and version; then
+/// the read-only policy, `enable` and the tags. Only the endpoint is
+/// shortened (to a quarter of the bar).
+fn net_segment(
+    net: &crate::app::NetTabState,
+    tags: Option<&str>,
+    glyphs: &Glyphs,
+    bar_width: usize,
+) -> String {
+    let dot = glyphs.middle_dot;
+    let target = &net.target;
+    let endpoint = kube_component(
+        &format!("{}@{}:{}", target.username, target.host, target.port),
+        (bar_width / 4).max(12),
+        glyphs,
+    );
+    let vendor = crate::app::net_tab::vendor_label(target.vendor);
+    let mut out = format!("{} {dot} {endpoint} {dot} {vendor}", target.name);
+    // Model and version only where they fit next to the confirmation mode
+    // on the right; on a narrow bar the vendor alone stays.
+    if bar_width >= 120 {
+        match (&net.device.model, &net.device.version) {
+            (Some(model), Some(version)) => out.push_str(&format!(" {model} {version}")),
+            (Some(one), None) | (None, Some(one)) => out.push_str(&format!(" {one}")),
+            (None, None) => {}
+        }
+    }
+    if net.read_only {
+        out.push_str(&format!(" {dot} read-only"));
+    }
+    if net.privileged {
+        out.push_str(&format!(" {dot} enable"));
+    }
+    if let Some(tags) = tags {
+        out.push(' ');
+        out.push_str(tags);
+    }
+    out
+}
+
 /// Status-bar target of a WinRM tab (#711): name, endpoint, OS and, when
 /// set, the read-only policy and the target's tags.
 ///
@@ -525,6 +566,7 @@ pub(crate) fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
                 .as_ref()
                 .map(|kube| kube_segment(kube, None, glyphs))
                 .or_else(|| app.winrm.as_ref().map(|w| winrm_segment(w, None, glyphs, available)))
+                .or_else(|| app.net.as_ref().map(|n| net_segment(n, None, glyphs, available)))
                 .unwrap_or_else(|| app.status_target()),
             None,
         ),
@@ -710,6 +752,7 @@ pub(crate) fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
             .as_ref()
             .map(|kube| kube_segment(kube, Some(t), glyphs))
             .or_else(|| app.winrm.as_ref().map(|w| winrm_segment(w, Some(t), glyphs, available)))
+            .or_else(|| app.net.as_ref().map(|n| net_segment(n, Some(t), glyphs, available)))
             .unwrap_or_else(|| app.status_target_with_tags(Some(t))),
         _ => target,
     };
@@ -1179,6 +1222,37 @@ mod tests {
             !row.contains('$'),
             "absent cost must omit $ amount, got: {row}"
         );
+    }
+
+    #[test]
+    fn status_bar_net_shows_vendor_model_version_and_flags() {
+        let mut app = App::new("core-sw1".into(), CommandConfirmMode::Always);
+        let mut target = filar_core::NetTarget::new(
+            "core-sw1",
+            "10.0.0.2",
+            filar_core::NetVendor::Iosxe,
+            "netops",
+        );
+        target.tags = vec!["core".into()];
+        let mut state = crate::app::NetTabState::new(target, true);
+        app.net = Some(state.clone());
+        let row = render_status_row(&mut app, 160);
+        assert!(row.contains("core-sw1"), "{row}");
+        assert!(row.contains("netops@10.0.0.2:22"), "{row}");
+        assert!(row.contains("Cisco IOS-XE"), "{row}");
+        assert!(row.contains("read-only"), "{row}");
+        assert!(row.contains("[core]"), "{row}");
+        assert!(!row.contains("enable"), "{row}");
+        state.device.model = Some("C9300-48P".into());
+        state.device.version = Some("17.09.04a".into());
+        state.privileged = true;
+        state.read_only = false;
+        app.net = Some(state);
+        let row = render_status_row(&mut app, 160);
+        assert!(row.contains("Cisco IOS-XE C9300-48P 17.09.04a"), "{row}");
+        assert!(row.contains("enable"), "{row}");
+        let narrow = render_status_row(&mut app, 80);
+        assert!(narrow.trim_end().ends_with(" Always"), "confirm mode stays: {narrow}");
     }
 
     #[test]

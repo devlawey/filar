@@ -275,6 +275,8 @@ enum CliTarget {
     Kube(filar_core::KubeSessionSnapshot),
     /// A `[[winrm_targets]]` entry, by name (#711).
     Winrm(String),
+    /// A `[[net_targets]]` entry, by name (#717).
+    Net(String),
 }
 
 /// Resolve `local`, an SSH target, `cluster[/namespace]`, or a WinRM target
@@ -297,11 +299,26 @@ fn resolve_cli_target(config: &Config, value: &str) -> filar_core::Result<CliTar
             )));
         }
     }
+    // `net/<name>` names a network device (#717); as for `winrm/`, a
+    // cluster called `net` keeps its `net/<namespace>` form.
+    if let Some(name) = value.strip_prefix("net/") {
+        if let Some(target) = config.net_target(name) {
+            return Ok(CliTarget::Net(target.name.clone()));
+        }
+        if config.kube_cluster("net").is_none() {
+            return Err(CoreError::Other(format!(
+                "network target '{name}' not found in [[net_targets]]"
+            )));
+        }
+    }
     if let Some(target) = config.ssh_target(value) {
         return Ok(CliTarget::Ssh(target.clone()));
     }
     if let Some(target) = config.winrm_target(value) {
         return Ok(CliTarget::Winrm(target.name.clone()));
+    }
+    if let Some(target) = config.net_target(value) {
+        return Ok(CliTarget::Net(target.name.clone()));
     }
     // `cluster[/namespace[/pod-or-selector]]`; a pod part opens a pod tab
     // (#565): a name, or a label selector when it contains `=`.
@@ -347,7 +364,8 @@ fn resolve_cli_target(config: &Config, value: &str) -> filar_core::Result<CliTar
         }));
     }
     Err(CoreError::Other(format!(
-        "Target '{value}' not found in [[ssh_targets]], [[kube_clusters]] or [[winrm_targets]]"
+        "Target '{value}' not found in [[ssh_targets]], [[kube_clusters]], [[winrm_targets]] \
+         or [[net_targets]]"
     )))
 }
 
@@ -869,6 +887,8 @@ async fn run() -> anyhow::Result<()> {
     // the launcher, by configured name. The tab starts on a local
     // placeholder executor; the TUI swaps in the WinRM one at start-up.
     let mut launch_winrm: Option<String> = None;
+    // A network device to open the first tab on (#717), like `launch_winrm`.
+    let mut launch_net: Option<String> = None;
 
     // ── Determine launch parameters ──────────────────────────────────
     // When no CLI args, check for pending launch from a previous GUI
@@ -987,6 +1007,7 @@ async fn run() -> anyhow::Result<()> {
                 launch_log_sources = launch.log_sources.clone();
                 launch_audit = launch.audit.clone();
                 launch_winrm = launch.winrm.clone();
+                launch_net = launch.net.clone();
                 (
                     target_name,
                     launch.session_id,
@@ -1043,6 +1064,10 @@ async fn run() -> anyhow::Result<()> {
                 CliTarget::Kube(snapshot) => (snapshot.target.clone(), None, Some(snapshot)),
                 CliTarget::Winrm(name) => {
                     launch_winrm = Some(name.clone());
+                    (name, None, None)
+                }
+                CliTarget::Net(name) => {
+                    launch_net = Some(name.clone());
                     (name, None, None)
                 }
             };
@@ -1175,7 +1200,7 @@ async fn run() -> anyhow::Result<()> {
         } else {
             ssh
         }
-    } else if target_name == "local" || launch_kube.is_some() || launch_winrm.is_some() {
+    } else if target_name == "local" || launch_kube.is_some() || launch_winrm.is_some() || launch_net.is_some() {
         info!("initialising local command executor");
         Arc::new(
             LocalExecutor::with_timeout(command_timeout)
@@ -1211,6 +1236,8 @@ async fn run() -> anyhow::Result<()> {
         kube: Option<filar_core::KubeSessionSnapshot>,
         /// WinRM target name, resolved again from the configuration (#711).
         winrm: Option<String>,
+        /// Network target name, resolved again from the configuration (#717).
+        net: Option<String>,
     }
     let loaded = if let Some(ref sid) = session_id {
         info!(session_id = %sid, "loading session");
@@ -1240,6 +1267,7 @@ async fn run() -> anyhow::Result<()> {
                         fleet: None,
                         kube: session.kube,
                         winrm: session.winrm,
+                        net: session.net,
                     }
                 }
                 Ok(None) => {
@@ -1304,12 +1332,14 @@ async fn run() -> anyhow::Result<()> {
     // named no remote target of its own (review of #711): `--target prod
     // --session <id>` stays on `prod`, `--session <id>` alone reconnects
     // where the session was. One remote transport is chosen at start-up.
-    let launch_names_remote =
-        ssh_target.is_some() || launch_kube.is_some() || launch_winrm.is_some();
-    let (saved_kube, saved_winrm) = if launch_names_remote {
-        (None, None)
+    let launch_names_remote = ssh_target.is_some()
+        || launch_kube.is_some()
+        || launch_winrm.is_some()
+        || launch_net.is_some();
+    let (saved_kube, saved_winrm, saved_net) = if launch_names_remote {
+        (None, None, None)
     } else {
-        (loaded.kube, loaded.winrm)
+        (loaded.kube, loaded.winrm, loaded.net)
     };
     let tui_config = TuiConfig {
         target_name: target_name.clone(),
@@ -1325,6 +1355,8 @@ async fn run() -> anyhow::Result<()> {
         initial_kube: launch_kube.or(saved_kube),
         winrm_targets: config.winrm_targets.clone(),
         initial_winrm: launch_winrm.or(saved_winrm),
+        net_targets: config.net_targets.clone(),
+        initial_net: launch_net.or(saved_net),
         llm_profile: default_profile_name.clone(),
         initial_messages: loaded.messages,
         initial_input_history: loaded.input_history,
@@ -1528,6 +1560,31 @@ mod tests {
             .err()
             .expect("an unknown WinRM name is an error");
         assert!(missing.to_string().contains("[[winrm_targets]]"), "{missing}");
+    }
+
+    /// `--target net/<name>` and the bare name open a network tab (#717); an
+    /// unknown `net/` name is an error.
+    #[test]
+    fn cli_target_resolves_a_net_target() {
+        let config = filar_core::Config {
+            net_targets: vec![filar_core::NetTarget::new(
+                "core-sw1",
+                "10.0.0.2",
+                filar_core::NetVendor::Iosxe,
+                "netops",
+            )],
+            ..filar_core::Config::default()
+        };
+        for value in ["net/core-sw1", "core-sw1"] {
+            match resolve_cli_target(&config, value).unwrap() {
+                CliTarget::Net(name) => assert_eq!(name, "core-sw1"),
+                _ => panic!("expected a network target for {value}"),
+            }
+        }
+        let missing = resolve_cli_target(&config, "net/core-sw2")
+            .err()
+            .expect("an unknown network name is an error");
+        assert!(missing.to_string().contains("[[net_targets]]"), "{missing}");
     }
 
     /// A cluster called `winrm` keeps its `winrm/<namespace>` form when no

@@ -287,6 +287,15 @@ pub fn session_target(session: &Session, ssh_targets: &[filar_core::SshTarget]) 
             tags: winrm.target.tags.clone(),
         };
     }
+    // A network tab journals the device the same way (#717).
+    if let Some(net) = &session.net {
+        return AuditTarget {
+            kind: "net".into(),
+            name: net.target.name.clone(),
+            host: Some(net.info()),
+            tags: net.target.tags.clone(),
+        };
+    }
     if let Some(info) = &session.ssh_info {
         let tags = ssh_targets
             .iter()
@@ -1647,6 +1656,24 @@ mod tests {
 
     /// The full life of an approved command: proposal, arbiter, rating,
     /// user decision, finish — one record carrying all of it.
+    #[test]
+    fn network_tab_journals_kind_net_with_its_connection_line_and_tags() {
+        let mut session = crate::app::Session::new("core-sw1".into(), filar_core::CommandConfirmMode::Always);
+        let mut target = filar_core::NetTarget::new(
+            "core-sw1",
+            "10.0.0.2",
+            filar_core::NetVendor::Junos,
+            "netops",
+        );
+        target.tags = vec!["core".into()];
+        session.net = Some(crate::app::NetTabState::new(target, false));
+        let t = session_target(&session, &[]);
+        assert_eq!(t.kind, "net");
+        assert_eq!(t.name, "core-sw1");
+        assert_eq!(t.host.as_deref(), Some("netops@10.0.0.2:22 (Juniper Junos)"));
+        assert_eq!(t.tags, vec!["core"]);
+    }
+
     #[test]
     fn a_record_is_assembled_from_the_event_stream() {
         let mut c = AuditCollector::default();

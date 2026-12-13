@@ -1193,6 +1193,42 @@ impl NetTarget {
     pub fn password_secret_name(&self) -> String {
         format!("net_target:{}", self.name)
     }
+
+    /// The name the login password is looked up under in its source:
+    /// `NET_PASSWORD` for `env`, [`password_secret_name`](Self::password_secret_name)
+    /// for the keyring and the secret-provider chain (#717).
+    pub fn password_lookup_name(&self) -> String {
+        match self.password_source {
+            NetPasswordSource::Env => "NET_PASSWORD".into(),
+            NetPasswordSource::Keyring | NetPasswordSource::SecretProvider => {
+                self.password_secret_name()
+            }
+        }
+    }
+
+    /// The SSH connection of this device (#717): host, port, user, the
+    /// login method and the tags. No secret is resolved or stored here — a
+    /// password is looked up at connect time from
+    /// [`password_source`](Self::password_source), a key's passphrase the
+    /// way it is for SSH targets. Host keys use TOFU, the SSH default.
+    pub fn ssh_target(&self) -> SshTarget {
+        SshTarget {
+            name: self.name.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            user: self.username.clone(),
+            auth: match self.auth {
+                NetAuth::Password => SshAuth::Password { password: None },
+                NetAuth::Key => SshAuth::Key {
+                    path: self.key_path.clone(),
+                    passphrase: None,
+                },
+                NetAuth::Agent => SshAuth::Agent,
+            },
+            host_key_policy: HostKeyPolicy::default(),
+            tags: self.tags.clone(),
+        }
+    }
 }
 
 /// Raw form, to report an unknown or missing enum value together with its
@@ -1941,6 +1977,17 @@ fn tags_match_group(group: &HostGroup, tags: &[String]) -> bool {
 /// applies to SSH hosts. Fleets never include WinRM targets; only this
 /// transport block applies to them.
 pub fn is_read_only_winrm_target(groups: &[HostGroup], target: &WinrmTarget) -> bool {
+    groups.iter().any(|g| {
+        matches!(g.policy, HostGroupPolicy::ReadOnly | HostGroupPolicy::Canary)
+            && tags_match_group(g, &target.tags)
+    })
+}
+
+/// Whether a network device falls under a read-only policy (#717): it
+/// carries every tag of at least one [`HostGroupPolicy::ReadOnly`] or
+/// [`HostGroupPolicy::Canary`] group — the rule SSH hosts and WinRM targets
+/// follow. Its executor then gets the vendor's read-only catalog.
+pub fn is_read_only_net_target(groups: &[HostGroup], target: &NetTarget) -> bool {
     groups.iter().any(|g| {
         matches!(g.policy, HostGroupPolicy::ReadOnly | HostGroupPolicy::Canary)
             && tags_match_group(g, &target.tags)
@@ -3143,6 +3190,40 @@ confirm_mode = "explain"
         assert!(!serialized.contains("password ="), "{serialized}");
         assert!(!serialized.contains("enable_secret ="), "{serialized}");
         assert!(!debug.contains("password:"), "{debug}");
+    }
+
+    #[test]
+    fn net_target_maps_to_an_ssh_target_without_secrets() {
+        let mut t = NetTarget::new("core-sw1", "10.0.0.2", NetVendor::Iosxe, "netops");
+        t.port = 2222;
+        t.tags = vec!["prod".into()];
+        let ssh = t.ssh_target();
+        assert_eq!((ssh.name.as_str(), ssh.host.as_str(), ssh.port, ssh.user.as_str()), ("core-sw1", "10.0.0.2", 2222, "netops"));
+        assert_eq!(ssh.auth, SshAuth::Password { password: None });
+        assert_eq!(ssh.host_key_policy, HostKeyPolicy::Tofu);
+        assert_eq!(ssh.tags, vec!["prod"]);
+        assert_eq!(t.password_lookup_name(), "net_target:core-sw1");
+        t.password_source = NetPasswordSource::Env;
+        assert_eq!(t.password_lookup_name(), "NET_PASSWORD");
+        t.auth = NetAuth::Key;
+        t.key_path = Some(PathBuf::from("/k"));
+        assert_eq!(t.ssh_target().auth, SshAuth::Key { path: Some(PathBuf::from("/k")), passphrase: None });
+        t.auth = NetAuth::Agent;
+        assert_eq!(t.ssh_target().auth, SshAuth::Agent);
+    }
+
+    #[test]
+    fn net_target_read_only_follows_group_tags() {
+        let mut t = NetTarget::new("core-sw1", "10.0.0.2", NetVendor::Ios, "netops");
+        t.tags = vec!["core".into(), "prod".into()];
+        let group = |tags: &[&str], policy| HostGroup {
+            name: "g".into(),
+            match_tags: tags.iter().map(|s| s.to_string()).collect(),
+            policy,
+            ..HostGroup::default()
+        };
+        assert!(is_read_only_net_target(&[group(&["core"], HostGroupPolicy::ReadOnly)], &t));
+        assert!(!is_read_only_net_target(&[group(&["edge"], HostGroupPolicy::ReadOnly)], &t));
     }
 
     #[test]

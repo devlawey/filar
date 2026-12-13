@@ -404,6 +404,10 @@ pub struct LaunchConfig {
     /// from its source, when the tab connects.
     #[serde(default)]
     pub winrm: Option<String>,
+    /// Network-device tab to open (#717): the name of a `[[net_targets]]`
+    /// entry in `config.toml`. Only the name crosses the handoff.
+    #[serde(default)]
+    pub net: Option<String>,
     /// Model name (e.g. `"deepseek-chat"`).
     pub model: String,
     /// API base URL.
@@ -3117,6 +3121,11 @@ struct LauncherApp {
     /// WinRM targets from `config.toml` (#711), listed read-only: the
     /// launcher does not edit them, only picks one to launch.
     winrm_targets: Vec<filar_core::WinrmTarget>,
+    /// Selected `[[net_targets]]` entry (#717). While set, no SSH, cluster
+    /// or WinRM selection applies.
+    selected_net: Option<usize>,
+    /// Network devices from `config.toml` (#717), listed read-only.
+    net_targets: Vec<filar_core::NetTarget>,
     ssh_slots: Vec<SshSlot>,
     kube_slots: Vec<KubeSlot>,
     next_kube_slot_id: u64,
@@ -3416,9 +3425,22 @@ impl LauncherApp {
                 self.clear_error();
             }
         }
-        // A WinRM pick made before belongs to no saved session (review of
-        // #711); a saved WinRM tab selects its own target again.
+        // A WinRM or network pick made before belongs to no saved session
+        // (review of #711); a saved tab selects its own target again.
         self.selected_winrm = None;
+        self.selected_net = None;
+        if let Some(name) = meta.net.as_deref() {
+            match self.net_targets.iter().position(|t| t.name == name) {
+                Some(i) => {
+                    self.set_target_selection(0, None, None);
+                    self.selected_net = Some(i);
+                    self.clear_error();
+                }
+                None => self.set_other_error(format!(
+                    "Network target '{name}' from this session is not in config.toml. Select a target manually."
+                )),
+            }
+        }
         if let Some(name) = meta.winrm.as_deref() {
             match self.winrm_targets.iter().position(|t| t.name == name) {
                 Some(i) => {
@@ -3437,13 +3459,20 @@ impl LauncherApp {
         let mut mode = self.target_mode;
         let mut kube_mode = self.selected_kube;
         let mut winrm_mode = self.selected_winrm;
+        let before = (self.target_mode, self.selected_kube, self.selected_winrm);
+        let mut net_mode = self.selected_net;
+        let mut local_clicked = false;
         if ui
-            .radio(kube_mode.is_none() && mode == 0 && winrm_mode.is_none(), "Local")
+            .radio(
+                kube_mode.is_none() && mode == 0 && winrm_mode.is_none() && net_mode.is_none(),
+                "Local",
+            )
             .clicked()
         {
             mode = 0;
             kube_mode = None;
             winrm_mode = None;
+            local_clicked = true;
         }
 
         // While the collision dialog is open the host list must not change
@@ -3634,7 +3663,49 @@ impl LauncherApp {
                 );
             });
         }
-        self.set_target_selection(mode, kube_mode, winrm_mode);
+
+        // Network devices (#717): picked here, edited in config.toml.
+        ui.label(format!("Network devices ({}):", self.net_targets.len()));
+        if self.net_targets.is_empty() {
+            ui.label(egui::RichText::new("  (add [[net_targets]] to config.toml)").weak());
+        }
+        let mut net_clicked = false;
+        for (i, target) in self.net_targets.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if ui.radio(net_mode == Some(i), "").clicked() {
+                    net_mode = Some(i);
+                    net_clicked = true;
+                }
+                ui.label(target.name.as_str());
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}@{}:{} ({})",
+                        target.username,
+                        target.host,
+                        target.port,
+                        target.vendor.as_str()
+                    ))
+                    .weak(),
+                );
+            });
+        }
+        if net_clicked {
+            self.set_target_selection(0, None, None);
+            self.selected_net = net_mode.filter(|i| *i < self.net_targets.len());
+        } else {
+            let changed = (mode, kube_mode, winrm_mode) != before;
+            self.set_target_selection(mode, kube_mode, winrm_mode);
+            if changed || local_clicked {
+                self.selected_net = None;
+            }
+        }
+    }
+
+    /// Name of the selected network target (#717), if any.
+    fn selected_net_name(&self) -> Option<String> {
+        self.selected_net
+            .and_then(|i| self.net_targets.get(i))
+            .map(|target| target.name.clone())
     }
 
     /// Store the selector's choice, keeping the three kinds exclusive: a
@@ -5894,6 +5965,10 @@ impl LauncherApp {
         if let Some(name) = &winrm {
             target = name.clone();
         }
+        let net = self.selected_net_name();
+        if let Some(name) = &net {
+            target = name.clone();
+        }
 
         let settings = Settings {
             model: p.model.clone(), api_base_url: p.api_base_url.clone(),
@@ -6021,6 +6096,7 @@ impl LauncherApp {
             kube,
             kube_clusters: Some(kube_clusters),
             winrm,
+            net,
             model: p.model.clone(), api_base_url: p.api_base_url.clone(),
             api_key: sanitize_secret_clipboard(&p.api_key), session_id,
             temperature: p.temperature.clone(), extra_body: p.extra_body.clone(),
@@ -6284,6 +6360,8 @@ pub fn run_launcher(config: &Config) {
         selected_kube,
         selected_winrm: None,
         winrm_targets: config.winrm_targets.clone(),
+        selected_net: None,
+        net_targets: config.net_targets.clone(),
         ssh_slots,
         kube_slots,
         next_kube_slot_id,
@@ -6398,7 +6476,7 @@ mod tests {
 
     #[test]
     fn launch_config_serialization_excludes_secrets() {
-        let cfg = LaunchConfig { winrm: None,
+        let cfg = LaunchConfig { winrm: None, net: None,
             target: "ssh".into(),
             ssh: Some(SshConnection {
                 host: "10.0.0.5".into(),
@@ -6467,7 +6545,7 @@ mod tests {
             default_namespace: Some("shop".into()),
             ..filar_core::KubeCluster::default()
         };
-        let cfg = LaunchConfig { winrm: None,
+        let cfg = LaunchConfig { winrm: None, net: None,
             target: "prod-eu".into(),
             ssh: None,
             kube: Some(filar_core::KubeSessionSnapshot {
@@ -6589,7 +6667,7 @@ mod tests {
         // Regression: SshAuth::Password { password: None } must NOT emit a
         // `"password":` key, otherwise load_pending_launch() mistakes the file
         // for an old-format plaintext-secret payload and deletes it (#258).
-        let cfg = LaunchConfig { winrm: None,
+        let cfg = LaunchConfig { winrm: None, net: None,
             target: "ssh".into(),
             ssh: None,
             kube: None,
@@ -6694,7 +6772,7 @@ mod tests {
     fn pending_launch_carries_max_tokens_and_top_p_to_the_tui() {
         // The handoff file is what the TUI actually reads (#255), so the
         // values have to arrive there, not only in settings.json.
-        let cfg = LaunchConfig { winrm: None,
+        let cfg = LaunchConfig { winrm: None, net: None,
             target: "local".into(),
             ssh: None,
             kube: None,
@@ -6947,7 +7025,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_config_round_trips_arbiter_profile() {        let cfg = LaunchConfig { winrm: None,
+    fn launch_config_round_trips_arbiter_profile() {        let cfg = LaunchConfig { winrm: None, net: None,
             target: "local".into(),
             ssh: None,
             kube: None,
@@ -7649,6 +7727,7 @@ mod tests {
             preview: "hi".into(),
             fleet_group: None,
             winrm: None,
+            net: None,
         }
     }
 
@@ -7659,6 +7738,8 @@ mod tests {
         LauncherApp {
             selected_winrm: None,
             winrm_targets: Vec::new(),
+            selected_net: None,
+            net_targets: Vec::new(),
             sessions: vec![meta],
             selected_session: None,
             target_mode: 0,
@@ -9258,6 +9339,32 @@ host_key_policy = \"strict\"
     }
 
     #[test]
+    fn saved_network_session_selects_its_device_alone() {
+        let mut app = make_app(make_meta(None, None, None, None));
+        app.net_targets = vec![filar_core::NetTarget::new(
+            "core-sw1",
+            "10.0.0.2",
+            filar_core::NetVendor::Iosxe,
+            "netops",
+        )];
+        app.set_target_selection(0, None, None);
+        app.sessions[0].net = Some("core-sw1".into());
+        app.on_session_selected(0);
+        assert_eq!(app.selected_net_name().as_deref(), Some("core-sw1"));
+        assert_eq!(app.target_mode, 0);
+        assert_eq!(app.selected_kube, None);
+        assert_eq!(app.selected_winrm, None);
+        // A local session drops the earlier network pick.
+        app.sessions[0].net = None;
+        app.on_session_selected(0);
+        assert_eq!(app.selected_net, None);
+        // A device gone from the config is reported, nothing selected.
+        app.sessions[0].net = Some("gone".into());
+        app.on_session_selected(0);
+        assert_eq!(app.selected_net, None);
+    }
+
+    #[test]
     fn selecting_a_saved_session_replaces_a_previous_winrm_pick() {
         let mut app = make_app(make_meta(None, None, None, None));
         app.winrm_targets = vec![
@@ -9277,7 +9384,7 @@ host_key_policy = \"strict\"
 
     #[test]
     fn launch_config_without_winrm_field_still_loads() {
-        let cfg = LaunchConfig { winrm: Some("dc01".into()),
+        let cfg = LaunchConfig { winrm: Some("dc01".into()), net: None,
             target: "dc01".into(), ssh: None, kube: None, kube_clusters: None,
             model: String::new(), api_base_url: String::new(), api_key: String::new(),
             session_id: None, temperature: String::new(), extra_body: String::new(),
@@ -9393,7 +9500,7 @@ host_key_policy = \"strict\"
         })
         .unwrap();
         assert!(toml_text.contains("[risk_scorer]") && !toml_text.contains("SECRET"), "{toml_text}");
-        let launch = LaunchConfig { winrm: None,
+        let launch = LaunchConfig { winrm: None, net: None,
             target: "local".into(),
             ssh: None,
             kube: None,
@@ -9514,7 +9621,7 @@ host_key_policy = \"strict\"
         };
         let toml_text = toml::to_string_pretty(&config).unwrap();
         assert!(toml_text.contains("[[log_sources]]") && !toml_text.contains("SECRET-LOG-KEY"), "{toml_text}");
-        let launch = LaunchConfig { winrm: None,
+        let launch = LaunchConfig { winrm: None, net: None,
             target: "local".into(),
             ssh: None,
             kube: None,
@@ -9837,7 +9944,7 @@ host_key_policy = \"strict\"
     #[test]
     fn pending_launch_carries_the_secret_provider_choice_without_secrets() {
         let choice = secret_draft().to_launch().unwrap();
-        let launch = LaunchConfig { winrm: None,
+        let launch = LaunchConfig { winrm: None, net: None,
             target: "local".into(),
             ssh: None,
             kube: None,
@@ -10087,7 +10194,7 @@ host_key_policy = \"strict\"
         assert!(text.contains("[audit]"), "{text}");
         assert!(text.contains("enabled = true"), "{text}");
 
-        let launch = LaunchConfig { winrm: None,
+        let launch = LaunchConfig { winrm: None, net: None,
             target: "local".into(),
             ssh: None, kube: None, kube_clusters: None,
             model: "m".into(), api_base_url: String::new(), api_key: String::new(),

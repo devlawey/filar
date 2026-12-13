@@ -126,6 +126,12 @@ pub struct Session {
     /// sessions saved before it existed are not WinRM tabs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub winrm: Option<String>,
+
+    /// Name of the `[[net_targets]]` entry of a network-device tab (#717).
+    /// Only the name is persisted; host, account and secrets are resolved
+    /// again from the config when the session is restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<String>,
 }
 
 /// The configured identity of a saved Kubernetes cluster tab (#575).
@@ -300,6 +306,9 @@ pub struct SessionMeta {
     /// WinRM target name of a WinRM tab (#711).
     #[serde(default)]
     pub winrm: Option<String>,
+    /// Network target name of a network-device tab (#717).
+    #[serde(default)]
+    pub net: Option<String>,
 }
 
 impl From<&Session> for SessionMeta {
@@ -322,6 +331,7 @@ impl From<&Session> for SessionMeta {
             preview,
             fleet_group: s.fleet.as_ref().map(|f| f.group.clone()),
             winrm: s.winrm.clone(),
+            net: s.net.clone(),
         }
     }
 }
@@ -689,6 +699,7 @@ mod tests {
             fleet: None,
             kube: None,
             winrm: None,
+            net: None,
         };
         let meta = SessionMeta::from(&session);
         assert_eq!(meta.id, "123");
@@ -719,6 +730,7 @@ mod tests {
             fleet: None,
             kube: None,
             winrm: None,
+            net: None,
         };
         let meta = SessionMeta::from(&session);
         assert!(meta.preview.is_empty());
@@ -751,6 +763,7 @@ mod tests {
             fleet: None,
             kube: None,
             winrm: None,
+            net: None,
         };
 
         store.save(&session).unwrap();
@@ -807,6 +820,7 @@ mod tests {
                 pod: None,
             }),
             winrm: None,
+            net: None,
         };
 
         store.save(&session).unwrap();
@@ -866,6 +880,7 @@ mod tests {
                 fleet: None,
                 kube: None,
                 winrm: None,
+                net: None,
             };
             store.save(&session).unwrap();
         }
@@ -996,6 +1011,7 @@ mod tests {
             fleet: None,
             kube: None,
             winrm: None,
+            net: None,
         };
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.contains("tokens_in"), "must serialize tokens_in");
@@ -1044,6 +1060,7 @@ mod tests {
             fleet: None,
             kube: None,
             winrm: None,
+            net: None,
         };
         let json = serde_json::to_string_pretty(&session).unwrap();
         assert!(
@@ -1113,6 +1130,7 @@ mod tests {
             fleet: None,
             kube: None,
             winrm: None,
+            net: None,
         };
         let json = serde_json::to_string(&session).unwrap();
         let loaded: Session = serde_json::from_str(&json).unwrap();
@@ -1169,6 +1187,7 @@ mod tests {
             fleet: None,
             kube: None,
             winrm: None,
+            net: None,
         };
         assert!(session.input_history.len() > MAX_INPUT_HISTORY);
         session.truncate_history();
@@ -1217,6 +1236,7 @@ mod tests {
             fleet: None,
             kube: None,
             winrm: None,
+            net: None,
         };
         session
             .model_per_profile
@@ -1267,6 +1287,7 @@ mod tests {
                 pod: None,
             }),
             winrm: None,
+            net: None,
         };
         let json = serde_json::to_string(&session).unwrap();
         let restored: Session = serde_json::from_str(&json).unwrap();
@@ -1285,6 +1306,19 @@ mod tests {
             Some("https://open.bigmodel.cn/api/paas/v4")
         );
         assert_eq!(restored.confirm_mode, Some(CommandConfirmMode::Always));
+    }
+
+    #[test]
+    fn net_target_name_round_trips_and_old_sessions_have_none() {
+        let saved = r#"{"id":"1","timestamp":"t","target":"core-sw1","messages":[],"net":"core-sw1"}"#;
+        let session: Session = serde_json::from_str(saved).unwrap();
+        assert_eq!(session.net.as_deref(), Some("core-sw1"));
+        let json = serde_json::to_string(&session).unwrap();
+        assert!(json.contains("\"net\":\"core-sw1\""));
+        let old: Session =
+            serde_json::from_str(r#"{"id":"1","timestamp":"t","target":"t","messages":[]}"#).unwrap();
+        assert_eq!(old.net, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("\"net\""));
     }
 
     #[test]
@@ -1343,6 +1377,7 @@ mod tests {
             fleet: None,
             kube: None,
             winrm: None,
+            net: None,
         };
         let meta = SessionMeta::from(&session);
         assert_eq!(meta.ssh_info.as_deref(), Some("root@10.0.0.5:22"));
