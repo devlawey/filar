@@ -441,6 +441,122 @@ fn winrm_prompt_parts(info: Option<&str>) -> (String, String) {
     (transport_desc, shell_desc.to_string())
 }
 
+/// Build the system prompt for a network device (#716): a vendor CLI over
+/// SSH driven by `PromptExecutor`, not a POSIX shell.
+///
+/// Matches what the executor actually does (AGENTS.md): one CLI session
+/// with a PTY whose mode (configuration mode, a RouterOS menu) carries over
+/// between commands; after a cancelled or timed-out command the session is
+/// closed and the next command reconnects in the login mode; there is no
+/// exit code — error lines are reported separately; nothing can be written
+/// to or installed on the device by filar; privileged mode (`enable`) is
+/// entered only by the user. `$FILAR_SECRET_N` substitution is off on this
+/// target (it works through shell variables, which a device CLI does not
+/// have), and so are background jobs, `read_file` and `list_dir`.
+fn build_net_prompt(info: Option<&str>, vendor: filar_core::NetVendor) -> String {
+    let (transport_desc, shell_desc) = net_prompt_parts(info, vendor);
+    assemble_system_prompt(&transport_desc, &shell_desc)
+}
+
+/// Tool error for a tool a network device does not support (#716).
+const NET_TOOL_UNAVAILABLE: &str = "is not available on a network device: it has no shell, no \
+     files to read through a shell and no background jobs. Use run_command with the device's own \
+     read-only commands (show …, or print on RouterOS).";
+
+/// The vendor paragraph of the network-device prompt.
+fn net_vendor_rules(vendor: filar_core::NetVendor) -> &'static str {
+    use filar_core::NetVendor;
+    match vendor {
+        NetVendor::Ios | NetVendor::Iosxe => {
+            "This is Cisco IOS / IOS-XE. Read with `show …` (`show running-config | include …`, \
+             `| section …`, `| begin …`), `ping <ip> repeat 5`, `traceroute <ip>`, `dir`, \
+             `more <file>`. Configuration commands (`configure terminal`, then the changes, then \
+             `end`) change the running configuration AT ONCE; nothing is saved until \
+             `write memory` / `copy running-config startup-config`, which you propose as a \
+             separate step. `reload`, `write erase`, `shutdown` / `no shutdown` on an interface \
+             and saving the configuration are destructive: say what they affect (which \
+             interface, which traffic) before proposing them. Privileged mode (`enable`) is \
+             entered by the user, never by you: do not send `enable`; if a command needs it \
+             (`% Invalid input` at a `>` prompt, or an authorization error), ask the user to \
+             enter privileged mode."
+        }
+        NetVendor::Nxos => {
+            "This is Cisco NX-OS. Read with `show …` (`| include`, `| grep`, `| json`), \
+             `ping <ip> count 5`, `traceroute <ip>`, `dir`. There is no `enable`: what you may \
+             do depends on the user's role. Configuration commands (`configure terminal`, the \
+             changes, `end`) change the running configuration AT ONCE; \
+             `copy running-config startup-config` saves it and is a separate step. `reload`, \
+             `write erase`, `shutdown` / `no shutdown` and saving are destructive: say what \
+             they affect before proposing them. Never redirect output to a file (`>`)."
+        }
+        NetVendor::Junos => {
+            "This is Juniper Junos. Read with `show …` (`| match …`, `| display set`, \
+             `| last 50`), `ping <ip> count 5`, `traceroute <ip>`, `file show`, `file list`. \
+             Changes use a candidate configuration: `configure`, then `set` / `delete` \
+             statements, then `show | compare` to show the user the exact diff, and only then \
+             `commit` — prefer `commit confirmed 5` so the device rolls back by itself if \
+             access is lost, followed by a plain `commit` once the user confirms all is well. \
+             `commit`, `request system reboot` and `delete` of active configuration are \
+             destructive. To abandon a candidate: `rollback 0`, then `exit`."
+        }
+        NetVendor::Routeros => {
+            "This is MikroTik RouterOS. Commands are menu paths: `/ip address print`, \
+             `/interface print detail where running=yes`, `/system resource print`, `/export` \
+             (never `file=`: it writes a file on the device), `/ping <ip> count=5`, \
+             `/tool traceroute <ip>`. Changes (`set`, `add`, `remove`, `enable`, `disable`) take \
+             effect AT ONCE and are saved immediately — there is no separate save or commit. \
+             Before a change that could cut the session (firewall, addresses, routes, the \
+             management interface), tell the user about safe mode: they press Ctrl+X in the \
+             terminal first, and if the session drops the changes are undone — except \
+             commands that need a reboot, and nothing at all after 100 changes. `remove`, \
+             `disable`, `/system reboot` and `/system reset-configuration` are destructive."
+        }
+    }
+}
+
+/// Transport and shell paragraphs of the network-device prompt.
+fn net_prompt_parts(info: Option<&str>, vendor: filar_core::NetVendor) -> (String, String) {
+    let target = info.map(|info| format!("({info}) ")).unwrap_or_default();
+    let transport_desc = format!(
+        "You are a network administration assistant operating a NETWORK DEVICE {target}through \
+         its vendor command line over SSH. It is not a POSIX host: there is no shell, no file \
+         system you can browse with ls or cat, no package manager, no sudo, and nothing can or \
+         may be installed on it. ls, cat, grep, awk, sed, df, ps, systemctl, apt and the like do \
+         not exist there; use the device's own commands and its output filters (`| include`, \
+         `| match`, `where`) instead."
+    );
+    let shell_desc = format!(
+        "{} \
+         You are in one CLI session with a terminal: the mode you enter (configuration mode, a \
+         RouterOS menu) DOES persist between calls until you leave it. After a cancelled or \
+         timed-out command the session is closed and the next command reconnects in the login \
+         mode, so re-enter a mode you were in. Commands have no exit code: an error line from \
+         the device (`% Invalid input`, `syntax error`, `bad command name`) means the command \
+         failed, and it is reported to you as stderr. Send exactly one command per call, with \
+         no `;` or line breaks. Prefer read-only commands to understand the state first, and \
+         show the user the current configuration of what you are about to change. Every \
+         command, read-only or not, goes through the user's confirmation; a change that may cut \
+         your own access (the management interface, routes, ACLs or firewall rules for SSH) \
+         needs an explicit warning. \
+         Rule 8's shell details do not apply here: `$FILAR_SECRET_N` placeholders are NOT \
+         substituted on a network device — never put a password or key into a command; if a \
+         change needs one, ask the user to make that change themselves. Rule 9's editing advice \
+         (sed, tee, heredocs) and rule 10's background jobs do not apply either: there are no \
+         files to edit and no background jobs, and the read_file and list_dir tools are not \
+         available — use run_command with the device's read-only commands. Ping and traceroute \
+         must be bounded (a count), since nothing can be typed into a running command.",
+        net_vendor_rules(vendor)
+    );
+    (transport_desc, shell_desc)
+}
+
+/// Tools a network device does not support (#716).
+fn net_tool_unavailable(name: &str) -> bool {
+    name == tools::TOOL_READ_FILE
+        || name == tools::TOOL_LIST_DIR
+        || tools::BACKGROUND_JOB_TOOLS.contains(&name)
+}
+
 /// The common prompt body around the transport and shell paragraphs.
 fn assemble_system_prompt(transport_desc: &str, shell_desc: &str) -> String {
     format!(
@@ -506,6 +622,9 @@ pub struct Agent {
     /// Windows over WinRM (#710): PowerShell secret syntax, no background
     /// jobs (their implementation is POSIX-only).
     winrm: bool,
+    /// A network device (#716): no secret substitution, no background
+    /// jobs, no read_file / list_dir.
+    net: bool,
     /// Working over a fleet (#434): single-host tools are neither offered
     /// nor executed.
     fleet: bool,
@@ -553,6 +672,7 @@ pub struct AgentBuilder {
     session_id: Option<String>,
     is_local: bool,
     winrm: bool,
+    net: bool,
     fleet: bool,
     risk_scorer: Option<Arc<dyn RiskScorer>>,
     log_sources: Option<Arc<crate::logs::LogSources>>,
@@ -589,6 +709,7 @@ impl AgentBuilder {
             log_sources: None,
             kube_pod: None,
             winrm: false,
+            net: false,
             runbook_replay: false,
             canary: None,
         }
@@ -779,6 +900,7 @@ impl AgentBuilder {
             ssh_info: None,
             kubernetes: None,
             winrm: None,
+            network: None,
         })
     }
 
@@ -789,6 +911,7 @@ impl AgentBuilder {
             ssh_info,
             kubernetes: None,
             winrm: None,
+            network: None,
         })
     }
 
@@ -803,6 +926,7 @@ impl AgentBuilder {
             ssh_info: None,
             kubernetes: Some(KubernetesArbiterTarget::new(target, namespace)),
             winrm: None,
+            network: None,
         })
     }
 
@@ -813,6 +937,7 @@ impl AgentBuilder {
             ssh_info: None,
             kubernetes: Some(KubernetesArbiterTarget::pod(target)),
             winrm: None,
+            network: None,
         })
     }
 
@@ -833,6 +958,7 @@ impl AgentBuilder {
             ssh_info: None,
             kubernetes: None,
             winrm: Some(info.unwrap_or("Windows").to_string()),
+            network: None,
         })
     }
 
@@ -846,6 +972,32 @@ impl AgentBuilder {
         self.system_prompt(build_winrm_prompt(info))
             .is_local(false)
             .arbiter_winrm_context(info)
+    }
+
+    /// Convenience: set arbiter and risk-scorer context for a network
+    /// device (#716). `info` describes it, e.g.
+    /// `netops@core-sw1:22 (Cisco IOS-XE)`.
+    pub fn arbiter_net_context(self, info: &str) -> Self {
+        self.arbiter_context(ArbiterContext {
+            is_local: false,
+            ssh_info: None,
+            kubernetes: None,
+            winrm: None,
+            network: Some(info.to_string()),
+        })
+    }
+
+    /// Convenience: a network device (#716) — the vendor CLI system prompt
+    /// and the matching arbiter context; `$FILAR_SECRET_N` substitution,
+    /// background jobs, `read_file` and `list_dir` are off. Pair with a
+    /// `PromptExecutor` (behind `ReadOnlyExecutor::network` for a read-only
+    /// target). `info` describes the device, e.g.
+    /// `netops@core-sw1:22 (Cisco IOS-XE)`.
+    pub fn net_mode(mut self, info: &str, vendor: filar_core::NetVendor) -> Self {
+        self.net = true;
+        self.system_prompt(build_net_prompt(Some(info), vendor))
+            .is_local(false)
+            .arbiter_net_context(info)
     }
 
     /// Convenience: set the system prompt for local execution.
@@ -868,7 +1020,10 @@ impl AgentBuilder {
         // of one tab, and substituting it here would send it to every host of
         // the group. The fleet prompt already says Ctrl+P secrets are not
         // available; this is what makes that true.
-        let secret_provider = if self.fleet { None } else { self.secret_provider };
+        // Nor on a network device (#716): substitution sets shell
+        // variables, and a device CLI would receive the assignment — secret
+        // included — as a command.
+        let secret_provider = if self.fleet || self.net { None } else { self.secret_provider };
         let executor: Arc<dyn CommandExecutor> = match &secret_provider {
             Some(provider) => {
                 let wrapped = SecretSubstitutingExecutor::new(executor, provider.clone());
@@ -942,6 +1097,7 @@ impl AgentBuilder {
                 ssh_info: None,
                 kubernetes: None,
                 winrm: None,
+                network: None,
             }),
             arbiter_model_name: self
                 .arbiter_model_name
@@ -951,6 +1107,7 @@ impl AgentBuilder {
                 .unwrap_or_else(|| "default".into()),
             is_local: self.is_local,
             winrm: self.winrm,
+            net: self.net,
             fleet: self.fleet,
             risk_scorer: self.risk_scorer,
             log_sources,
@@ -1201,6 +1358,9 @@ impl Agent {
         };
         if self.winrm {
             tool_defs.retain(|d| !tools::BACKGROUND_JOB_TOOLS.contains(&d.name.as_str()));
+        }
+        if self.net {
+            tool_defs.retain(|d| !net_tool_unavailable(&d.name));
         }
         if let Some(sources) = &self.log_sources {
             tool_defs.push(sources.tool_definition(self.confirm_mode));
@@ -1538,6 +1698,15 @@ impl Agent {
             return Ok(ChatMessage::tool(
                 &tc.id,
                 tools::fleet_single_host_refusal(&tc.name),
+            ));
+        }
+
+        // On a network device (#716) only run_command (and query_logs)
+        // exist; anything else is refused before anyone is asked.
+        if self.net && net_tool_unavailable(&tc.name) {
+            return Ok(ChatMessage::tool(
+                &tc.id,
+                format!("Error: {} {NET_TOOL_UNAVAILABLE}", tc.name),
             ));
         }
 
@@ -3609,6 +3778,145 @@ mod tests {
             reply.starts_with("Error: start_background_job is not available on a WinRM"),
             "{reply}"
         );
+    }
+
+    const EVAL_NET_INFO: &str = "netops@core-sw1:22 (Cisco IOS-XE)";
+
+
+    #[test]
+    fn net_prompt_matches_eval_snapshot() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../eval/prompts/net-system.txt");
+        let snapshot = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        assert_eq!(
+            snapshot.trim_end(),
+            build_net_prompt(Some(EVAL_NET_INFO), filar_core::NetVendor::Iosxe).trim_end(),
+            "eval/prompts/net-system.txt is out of sync with build_net_prompt(EVAL_NET_INFO, Iosxe)"
+        );
+    }
+
+    /// #716: the network prompt states what `PromptExecutor` really does
+    /// and nothing it does not.
+    #[test]
+    fn net_prompt_matches_the_executor() {
+        use filar_core::NetVendor;
+        let prompt = build_net_prompt(Some(EVAL_NET_INFO), NetVendor::Iosxe);
+        assert!(prompt.contains("NETWORK DEVICE (netops@core-sw1:22 (Cisco IOS-XE))"));
+        // Not POSIX, nothing installed.
+        assert!(prompt.contains("It is not a POSIX host"));
+        assert!(prompt.contains("nothing can or may be installed"));
+        // Session behaviour: mode persists, a cancel/timeout reconnects.
+        assert!(prompt.contains("DOES persist between calls"));
+        assert!(prompt.contains("the session is closed and the next command reconnects"));
+        // No exit code; error lines arrive as stderr.
+        assert!(prompt.contains("Commands have no exit code"));
+        // One command per call (the executor writes one line).
+        assert!(prompt.contains("exactly one command per call"));
+        // Secrets, files and background jobs are off.
+        assert!(prompt.contains("NOT substituted on a network device"));
+        assert!(prompt.contains("read_file and list_dir tools are not available"));
+        assert!(prompt.contains("no background jobs"));
+        // Privileged mode only by the user.
+        assert!(prompt.contains("do not send `enable`"));
+        // Vendor paragraphs.
+        assert!(build_net_prompt(None, NetVendor::Junos).contains("`show | compare`"));
+        assert!(build_net_prompt(None, NetVendor::Junos).contains("commit confirmed 5"));
+        let ros = build_net_prompt(None, NetVendor::Routeros);
+        assert!(ros.contains("safe mode"));
+        assert!(ros.contains("after 100 changes"));
+        assert!(ros.contains("never `file=`"));
+        assert!(build_net_prompt(None, NetVendor::Nxos).contains("There is no `enable`"));
+        // The shared safety rules are still there.
+        assert!(prompt.contains("Never put passwords or secrets directly in commands"));
+        // Without device info the line still reads naturally.
+        assert!(build_net_prompt(None, NetVendor::Ios).contains("NETWORK DEVICE through its vendor"));
+    }
+
+    #[test]
+    fn net_mode_sets_prompt_and_arbiter() {
+        let agent = Agent::builder()
+            .llm(Arc::new(MockLlm::new(vec![])))
+            .executor(Arc::new(MockExecutor {
+                last_command: std::sync::Mutex::new(String::new()),
+            }))
+            .confirmer(Arc::new(MockConfirmer { approve: true }))
+            .net_mode(EVAL_NET_INFO, filar_core::NetVendor::Iosxe)
+            .build()
+            .unwrap();
+        assert_eq!(
+            agent.system_prompt,
+            build_net_prompt(Some(EVAL_NET_INFO), filar_core::NetVendor::Iosxe)
+        );
+        assert!(!agent.is_local);
+        assert!(agent.net);
+        assert_eq!(
+            arbiter::target_description(&agent.arbiter_context),
+            format!("network device CLI over SSH, not a shell ({EVAL_NET_INFO})")
+        );
+    }
+
+    #[tokio::test]
+    async fn net_agent_sends_secret_placeholders_unsubstituted() {
+        // Substitution would send `export FILAR_SECRET_1=…` — the secret —
+        // to the device as a command.
+        let provider = filar_core::StaticSecretProvider::new();
+        provider.insert("$FILAR_SECRET_1", "pw-716");
+        let executor = Arc::new(MockExecutor { last_command: std::sync::Mutex::new(String::new()) });
+        let call = ChatResponse::tool_calls("", vec![ToolCall {
+            id: "call_1".into(),
+            name: "run_command".into(),
+            arguments: serde_json::json!({ "command": "show run | include $FILAR_SECRET_1" }),
+        }]);
+        let agent = Agent::builder()
+            .llm(Arc::new(MockLlm::new(vec![call, ChatResponse::text("ok")])))
+            .executor(executor.clone())
+            .confirmer(Arc::new(MockConfirmer { approve: true }))
+            .confirm_mode(CommandConfirmMode::Never)
+            .secret_provider(Arc::new(provider))
+            .net_mode(EVAL_NET_INFO, filar_core::NetVendor::Iosxe)
+            .build()
+            .unwrap();
+        agent.run("go", &[]).await.unwrap();
+        let sent = executor.last_command.lock().unwrap().clone();
+        assert_eq!(sent, "show run | include $FILAR_SECRET_1");
+        assert!(!sent.contains("pw-716"));
+    }
+
+    #[tokio::test]
+    async fn net_agent_never_offers_or_runs_shell_only_tools() {
+        for tool in ["read_file", "list_dir", "start_background_job"] {
+            let call = ChatResponse::tool_calls("", vec![ToolCall {
+                id: "call_1".into(),
+                name: tool.into(),
+                arguments: serde_json::json!({ "path": "flash:config.text", "command": "show tech" }),
+            }]);
+            let llm = Arc::new(RecordingLlm {
+                inner: MockLlm::new(vec![call, ChatResponse::text("ok")]),
+                requests: std::sync::Mutex::new(Vec::new()),
+            });
+            let executor = Arc::new(MockExecutor { last_command: std::sync::Mutex::new(String::new()) });
+            let agent = Agent::builder()
+                .llm(llm.clone())
+                .executor(executor.clone())
+                .confirmer(Arc::new(MockConfirmer { approve: true }))
+                .net_mode(EVAL_NET_INFO, filar_core::NetVendor::Iosxe)
+                .build()
+                .unwrap();
+            agent.run("go", &[]).await.unwrap();
+            assert!(executor.last_command.lock().unwrap().is_empty(), "{tool}: nothing ran");
+            let requests = llm.requests.lock().unwrap();
+            let names: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+            for hidden in ["read_file", "list_dir"].iter().chain(tools::BACKGROUND_JOB_TOOLS) {
+                assert!(!names.contains(hidden), "{hidden} offered on a network device");
+            }
+            assert!(names.contains(&"run_command"));
+            let reply = &requests[1].messages.last().expect("tool result").content;
+            assert!(
+                reply.starts_with(&format!("Error: {tool} is not available on a network device")),
+                "{reply}"
+            );
+        }
     }
 
     #[test]

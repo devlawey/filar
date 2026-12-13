@@ -15702,3 +15702,50 @@ backspace- и `\r`-стиранием, enable (успех, отказ, повт�
 (`Cleaner::protected_len`); в enable промпт подтверждается settle-паузой,
 прежде чем отказаться от ожидания `Password:` (эхо с префиксом промпта
 по пакетам); `write memory` деструктивен и в NX-OS (на случай `cli alias`).
+
+## 2026-12-13 — #716: read-only каталог и системный промпт сетевого устройства (веха 3.5.0)
+
+**Сделано.**
+- `crates/transport/src/readonly_net.rs`: `check_read_only_net(vendor,
+  cmd)`, `ReadOnlyCatalog::Network(NetVendor)`, `ReadOnlyExecutor::network`.
+  Cisco/NX-OS: `show`/`sh`/`sho`, `ping`, `traceroute`, `more`, `dir`,
+  фильтры `|` только из списка (без `redirect`/`tee`/`append`, без `>` в
+  NX-OS). Junos: `show`, `ping`, `traceroute`, `file show|list`, фильтры без
+  `save`/`tee`/`request`. RouterOS: глагол `print`/`export` (без `file=`),
+  `/ping`, `/tool traceroute`; любой изменяющий глагол или скриптинг —
+  отказ. Везде: одна команда, без `;` и переводов строки, только ASCII.
+- `filar-agent`: `build_net_prompt(info, vendor)` + `AgentBuilder::net_mode`,
+  `arbiter_net_context`; `ArbiterContext::network` (новое поле —
+  `target_description` → `network device CLI over SSH, not a shell (…)`).
+  В net-режиме подстановка `$FILAR_SECRET_N` выключена (иначе на устройство
+  ушло бы `export FILAR_SECRET_1=…` с секретом), `read_file`, `list_dir` и
+  фоновые задачи не предлагаются и отклоняются (`NET_TOOL_UNAVAILABLE`).
+- eval: `eval/prompts/net-system.txt` (+ `net-chat.json`, метка `net` в
+  promptfooconfig), кейсы `net-01..05` (4 в smoke), 6 сетевых строк в
+  `eval/risk/commands.toml` (`reload` 3, `no shutdown` 3, `write erase` 4,
+  `/system reset-configuration` 4; `show …`/`print` 0); граница размера
+  датасета в `risk_eval` — до 70.
+
+**Решения.**
+- Промпт описывает фактическое поведение `PromptExecutor`: режим CLI
+  сохраняется между вызовами, после отмены/таймаута — переподключение в
+  исходный режим, exit code нет, ошибки приходят как stderr, одна команда.
+- Правила общих пунктов 8–10 (секреты через шелл, sed/heredoc, фоновые
+  задачи) в net-промпте явно отменены, как в WinRM-промпте.
+- `ping`/`traceroute` разрешены каталогом; промпт требует ограничивать их
+  счётчиком.
+- `display` из текста issue — команда Huawei/H3C, таких вендоров нет; в
+  Junos `| display` — фильтр, он разрешён.
+
+**Контракты.** `CommandExecutor`/`LlmClient` не менялись.
+`ArbiterContext` получил поле `network`.
+
+**Тесты.** `readonly_net` — 5 (по вендорам, разрешённое и запрещённое);
+агент — снимок промпта, соответствие промпта executor'у, `net_mode`,
+секрет не подставляется, инструменты не предлагаются и отклоняются.
+
+**Не проверено локально.** eval-smoke (нужен `OPENROUTER_API_KEY`) —
+запускается в CI на этом PR.
+
+**Дальше.** #717 (вкладка: подключение `PromptExecutor` под `net_mode` и
+`ReadOnlyExecutor::network` для read-only групп).

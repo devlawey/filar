@@ -172,6 +172,9 @@ pub struct ArbiterContext {
     /// Windows target over WinRM (#710): the host description, `Some`
     /// only for a WinRM session.
     pub winrm: Option<String>,
+    /// Network device (#716): the device description (user, host, vendor),
+    /// `Some` only for a network-device session.
+    pub network: Option<String>,
 }
 
 /// Kubernetes target details included in arbiter and risk-scorer context.
@@ -385,6 +388,9 @@ pub fn target_description(ctx: &ArbiterContext) -> String {
     }
     if let Some(winrm) = &ctx.winrm {
         return format!("remote Windows over WinRM/PowerShell ({winrm})");
+    }
+    if let Some(device) = &ctx.network {
+        return format!("network device CLI over SSH, not a shell ({device})");
     }
     if ctx.is_local {
         "local machine".to_string()
@@ -643,6 +649,7 @@ mod tests {
             ssh_info: None,
             kubernetes: Some(KubernetesArbiterTarget::new(&target, None)),
             winrm: None,
+            network: None,
         };
         assert_eq!(
             target_description(&context),
@@ -673,6 +680,7 @@ mod tests {
             ssh_info: None,
             kubernetes: Some(KubernetesArbiterTarget::pod(&target)),
             winrm: None,
+            network: None,
         };
         assert_eq!(
             target_description(&context),

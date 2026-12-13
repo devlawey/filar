@@ -162,6 +162,26 @@ exec.close().await?;
   progress.
 - **Zero-install.** Nothing is written to the device: no markers, no files,
   no scripts.
+- **Read-only catalog (#716).** `ReadOnlyExecutor::network(inner, vendor)`
+  (`ReadOnlyCatalog::Network(NetVendor)`, `check_read_only_net`) lets
+  through only reading commands, per vendor: Cisco `show`/`sh`, `ping`,
+  `traceroute`, `more`, `dir` with read-only `|` filters (no `redirect`,
+  `tee`, `append`, no NX-OS `>`); Junos `show`, `ping`, `traceroute`,
+  `file show|list` with read-only filters (no `| save`); RouterOS commands
+  whose verb is `print` or `export` (no `file=`), `/ping`, `/tool
+  traceroute`, with no changing verb and no scripting. One command per call,
+  printable ASCII only. Like the other catalogs it is compiled in.
+- **Agent mode (#716).** `AgentBuilder::net_mode(info, vendor)` gives the
+  agent the network-device system prompt (vendor CLI, not POSIX; the CLI
+  mode persists between calls; a cancel or timeout reconnects; no exit
+  code; one command per call; per-vendor rules — Cisco running-config and
+  saving, Junos candidate config with `show | compare` and `commit
+  confirmed`, RouterOS immediate changes and safe mode; `enable` only by the
+  user) and the arbiter / risk context `network device CLI over SSH, not a
+  shell (<info>)`. `$FILAR_SECRET_N` substitution is off on this target (it
+  would send the shell assignment, secret included, to the CLI), and
+  `read_file`, `list_dir` and background jobs are neither offered nor run.
+  The prompt is snapshotted in `eval/prompts/net-system.txt`.
 - **Vendor profiles (#714).** `PromptProfile::for_vendor(NetVendor)` returns
   the built-in profile for Cisco IOS / IOS-XE (`cisco-ios`, `cisco-iosxe`),
   NX-OS (`cisco-nxos`) and Juniper Junos (`juniper-junos`); RouterOS returns
