@@ -32,6 +32,7 @@ use regex::Regex;
 use russh::client::Handle;
 use russh::{ChannelMsg, Disconnect};
 use tokio::sync::{mpsc, watch, Mutex};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use filar_core::{CoreError, Result, SecretProvider, SshTarget};
@@ -76,6 +77,9 @@ const PROMPT_SETTLE_NEW: Duration = Duration::from_millis(300);
 /// dropped; a command whose output was dropped fails instead of returning
 /// it incomplete.
 const MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
+
+/// Most data events queued while nobody reads them, however small.
+const MAX_QUEUED_EVENTS: usize = 65_536;
 
 /// How long the server gets to answer the PTY and shell requests.
 const CHANNEL_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -401,8 +405,18 @@ pub(crate) enum NetEvent {
 pub(crate) struct QueueStats {
     /// Bytes queued and not yet read.
     queued: AtomicUsize,
+    /// Events queued and not yet read (small chunks cost memory too).
+    events: AtomicUsize,
     /// Set when output was dropped because the queue was full.
     overflowed: AtomicBool,
+}
+
+impl QueueStats {
+    /// Account for one data event taken by the reader.
+    fn took(&self, len: usize) {
+        self.queued.fetch_sub(len, Ordering::SeqCst);
+        self.events.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Device side of a link's event queue.
@@ -431,13 +445,21 @@ impl EventQueue {
     /// queue is full. `false` when nobody reads any more.
     pub(crate) fn push_data(&self, data: Vec<u8>) -> bool {
         let len = data.len();
-        if self.stats.queued.load(Ordering::SeqCst) + len > MAX_QUEUED_BYTES {
+        // Empty data carries nothing and would only grow the queue.
+        if len == 0 {
+            return !self.tx.is_closed();
+        }
+        if self.stats.queued.load(Ordering::SeqCst) + len > MAX_QUEUED_BYTES
+            || self.stats.events.load(Ordering::SeqCst) >= MAX_QUEUED_EVENTS
+        {
             self.stats.overflowed.store(true, Ordering::SeqCst);
             return !self.tx.is_closed();
         }
         self.stats.queued.fetch_add(len, Ordering::SeqCst);
+        self.stats.events.fetch_add(1, Ordering::SeqCst);
         if self.tx.send(NetEvent::Data(data)).is_err() {
             self.stats.queued.fetch_sub(len, Ordering::SeqCst);
+            self.stats.events.fetch_sub(1, Ordering::SeqCst);
             return false;
         }
         true
@@ -458,8 +480,9 @@ pub(crate) struct NetLink {
     pub(crate) stats: Arc<QueueStats>,
     /// The SSH connection, to disconnect on close. `None` for test links.
     pub(crate) handle: Option<Handle<SshHandler>>,
-    /// Tells the bridge task that a coming closure is intentional.
-    pub(crate) shutdown: Arc<AtomicBool>,
+    /// Cancelled when the session closes: the bridge task stops at once,
+    /// even in the middle of a write that waits for the server's window.
+    pub(crate) shutdown: CancellationToken,
 }
 
 /// Opens a [`NetLink`]: SSH with a PTY in production, a scripted device in
@@ -534,7 +557,7 @@ impl NetConnector for SshNetConnector {
         for data in early {
             queue.push_data(data);
         }
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = CancellationToken::new();
         tokio::spawn(bridge_task(channel, write_rx, queue, shutdown.clone()));
         info!(host = %self.target.host, port = self.target.port, "network device shell opened (PTY)");
         Ok(NetLink {
@@ -548,20 +571,32 @@ impl NetConnector for SshNetConnector {
 }
 
 /// Sole owner of the russh channel: writes what comes from `write_rx`,
-/// forwards what the device prints to `queue`. A write that waits for the
-/// server's window still gives way to shutdown: closing the session
-/// disconnects the handle, which ends the pending write with an error.
+/// forwards what the device prints to `queue`. Every wait — including a
+/// write blocked on the server's window, which a disconnect alone does not
+/// release in russh — gives way to `shutdown`, so a closed session leaves
+/// no task behind.
 async fn bridge_task(
     mut channel: russh::Channel<russh::client::Msg>,
     mut write_rx: mpsc::Receiver<Vec<u8>>,
     queue: EventQueue,
-    shutdown: Arc<AtomicBool>,
+    shutdown: CancellationToken,
 ) {
     loop {
         tokio::select! {
+            _ = shutdown.cancelled() => {
+                info!("network device: bridge stopped (shutdown)");
+                break;
+            }
             data = write_rx.recv() => match data {
                 Some(data) => {
-                    if let Err(e) = channel.data(&data[..]).await {
+                    let written = tokio::select! {
+                        r = channel.data(&data[..]) => r,
+                        _ = shutdown.cancelled() => {
+                            info!("network device: pending write abandoned (shutdown)");
+                            break;
+                        }
+                    };
+                    if let Err(e) = written {
                         warn!(error = %e, "network device: failed to write to channel");
                         queue.push_closed();
                         break;
@@ -578,7 +613,7 @@ async fn bridge_task(
                     }
                 }
                 Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
-                    if shutdown.load(Ordering::Relaxed) {
+                    if shutdown.is_cancelled() {
                         info!("network device: channel closed (shutdown)");
                     } else {
                         warn!("network device: channel closed unexpectedly");
@@ -720,6 +755,18 @@ fn prompt_base(prompt: &str) -> &str {
     &s[..end]
 }
 
+/// The prompt character: the last non-blank character (`#`, `>`, `$`, `%`).
+fn prompt_char(prompt: &str) -> Option<char> {
+    prompt.trim_end().chars().next_back()
+}
+
+/// Whether a prompt may change from `from` to `to` within a command:
+/// unchanged, or between user and privileged mode (`>` ↔ `#`). Anything
+/// else (`50#` → `50%`) is taken for output, not a prompt.
+fn prompt_char_compatible(from: Option<char>, to: Option<char>) -> bool {
+    from == to || matches!((from, to), (Some('>'), Some('#')) | (Some('#'), Some('>')))
+}
+
 /// Collected text of one read and where its lines stand.
 #[derive(Default)]
 struct Collected {
@@ -746,7 +793,7 @@ struct NetSession {
     /// faster than a new one.
     last_prompt: StdMutex<Option<String>>,
     handle: Mutex<Option<Handle<SshHandler>>>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: CancellationToken,
     profile: Arc<CompiledProfile>,
     timings: NetTimings,
 }
@@ -927,7 +974,7 @@ impl NetSession {
             };
             match event {
                 Some(NetEvent::Data(bytes)) => {
-                    self.stats.queued.fetch_sub(bytes.len(), Ordering::SeqCst);
+                    self.stats.took(bytes.len());
                     if self.stats.overflowed.load(Ordering::SeqCst) {
                         return ReadEnd::Overflow;
                     }
@@ -959,8 +1006,11 @@ impl NetSession {
                             .unwrap_or_else(|p| p.into_inner())
                             .clone();
                         let known = last.as_deref() == Some(tail);
-                        let same_host = match last.as_deref().map(prompt_base) {
-                            Some(base) if !base.is_empty() => prompt_base(tail) == base,
+                        let same_host = match last.as_deref() {
+                            Some(last) if !prompt_base(last).is_empty() => {
+                                prompt_base(tail) == prompt_base(last)
+                                    && prompt_char_compatible(prompt_char(last), prompt_char(tail))
+                            }
                             _ => true,
                         };
                         if known || same_host || !strict {
@@ -984,7 +1034,7 @@ impl NetSession {
         loop {
             match events.try_recv() {
                 Ok(NetEvent::Data(bytes)) => {
-                    self.stats.queued.fetch_sub(bytes.len(), Ordering::SeqCst);
+                    self.stats.took(bytes.len());
                     drained += 1;
                     if drained >= STALE_DRAIN_MAX_EVENTS || started.elapsed() >= STALE_DRAIN_MAX_TIME {
                         self.dead.store(true, Ordering::Relaxed);
@@ -1184,7 +1234,7 @@ impl NetSession {
     /// Mark the session dead and disconnect.
     async fn close(&self) {
         self.dead.store(true, Ordering::Relaxed);
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.shutdown.cancel();
         if let Some(handle) = self.handle.lock().await.take() {
             let _ = handle.disconnect(Disconnect::ByApplication, "", "English").await;
         }
@@ -1586,7 +1636,7 @@ mod tests {
                 events,
                 stats,
                 handle: None,
-                shutdown: Arc::new(AtomicBool::new(false)),
+                shutdown: CancellationToken::new(),
             })
         }
     }
@@ -2098,7 +2148,7 @@ mod tests {
                 events,
                 stats,
                 handle: None,
-                shutdown: Arc::new(AtomicBool::new(false)),
+                shutdown: CancellationToken::new(),
             })
         }
     }
@@ -2161,7 +2211,7 @@ mod tests {
                     events,
                     stats,
                     handle: None,
-                    shutdown: Arc::new(AtomicBool::new(false)),
+                    shutdown: CancellationToken::new(),
                 })
             }
         }
@@ -2199,6 +2249,61 @@ mod tests {
         .await;
         let err = h.exec.run("show x").await.unwrap_err();
         assert!(err.to_string().contains("incomplete"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn numeric_host_name_does_not_let_a_percent_fragment_pass() {
+        let connector = MockConnector {
+            respond: Arc::new(|input, _| match input {
+                "copy x\n" => DeviceAction::PrintDelayed(vec![
+                    (0, b"copy x\r\n50%".to_vec()),
+                    (450, b" done\r\n50#".to_vec()),
+                ]),
+                other => {
+                    let cmd = other.trim_end();
+                    DeviceAction::Print(vec![format!("{cmd}\r\n50#").into_bytes()])
+                }
+            }),
+            banner: "50#".into(),
+            connects: Arc::new(AtomicUsize::new(0)),
+            inputs: Arc::new(StdMutex::new(Vec::new())),
+            last_io: Arc::new(StdMutex::new(None)),
+        };
+        let timings = NetTimings {
+            command: Duration::from_secs(5),
+            initial_prompt: Duration::from_millis(400),
+            interrupt_grace: Duration::from_millis(200),
+        };
+        let exec = PromptExecutor::with_connector(Box::new(connector), &PromptProfile::generic(), timings, true)
+            .await
+            .unwrap();
+        assert_eq!(exec.run("copy x").await.unwrap().stdout, "50% done");
+    }
+
+    #[test]
+    fn prompt_char_changes_only_between_user_and_privileged_mode() {
+        assert!(prompt_char_compatible(Some('#'), Some('#')));
+        assert!(prompt_char_compatible(Some('>'), Some('#')));
+        assert!(prompt_char_compatible(Some('#'), Some('>')));
+        assert!(!prompt_char_compatible(Some('#'), Some('%')));
+        assert_eq!(prompt_char("[admin@MikroTik] > "), Some('>'));
+    }
+
+    #[test]
+    fn empty_data_is_not_queued_and_small_chunks_are_capped_by_count() {
+        let (q, mut rx, stats) = EventQueue::new();
+        assert!(q.push_data(Vec::new()));
+        assert!(rx.try_recv().is_err(), "empty data is dropped");
+        for _ in 0..MAX_QUEUED_EVENTS {
+            assert!(q.push_data(vec![b'x']));
+        }
+        assert!(!stats.overflowed.load(Ordering::SeqCst));
+        q.push_data(vec![b'x']);
+        assert!(stats.overflowed.load(Ordering::SeqCst));
+        assert_eq!(stats.events.load(Ordering::SeqCst), MAX_QUEUED_EVENTS);
+        let _ = rx.try_recv();
+        stats.took(1);
+        assert_eq!(stats.events.load(Ordering::SeqCst), MAX_QUEUED_EVENTS - 1);
     }
 
     #[tokio::test]

@@ -124,8 +124,8 @@ exec.close().await?;
   `stderr`. A prompt-shaped last line ends a command only after a short
   quiet period (50 ms for the last confirmed prompt, 300 ms for a new one,
   such as a mode change) with no output queued behind it, and a new prompt
-  must carry the host name of the last confirmed one (`R1(config)#` after
-  `R1#`), so an output fragment like `50%` does not end a command however
+  must carry the host name of the last confirmed one and the same prompt
+  character, or switch between `>` and `#` (`R1(config)#` after `R1#`), so an output fragment like `50%` does not end a command however
   long the device pauses. A command that renames the host therefore ends in
   a timeout once; the next session learns the new prompt. Known limit
   without markers: an output line that begins with the exact current prompt
@@ -147,7 +147,8 @@ exec.close().await?;
   session is closed and the next command reconnects: a prompt that predates
   the interrupt cannot be told from the one it causes. An unrepresentable
   `command_timeout` is a configuration error.
-- **Buffering.** At most 8 MiB of device output is queued unread; output
+- **Buffering.** At most 8 MiB (and 65,536 chunks) of device output is
+  queued unread, empty chunks are dropped; output
   printed while idle beyond that is dropped, and a command whose output
   overflowed fails (and closes the session) instead of returning it
   incomplete. Stale output before a command is drained within bounds; a
