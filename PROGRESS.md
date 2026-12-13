@@ -15608,3 +15608,41 @@ setup-команды, таймаут с resync и без (разрыв + reconne
 russh-сервер; мок-канал обходит `bridge_task`.
 
 Тесты: 44 в `net::`. По лимиту скилла раундов больше нет.
+
+## 2026-12-13 — #713: цели `[[net_targets]]` с vendor и валидация (веха 3.5.0)
+
+**Сделано.** В `crates/core/src/config.rs` — `NetTarget`, `NetVendor`
+(`ios`, `iosxe`, `nxos`, `junos`, `routeros`), `NetAuth`
+(`password`/`key`/`agent`), `NetPasswordSource` (`keyring`/`env`/
+`secret_provider`), `Config::net_targets` и `Config::net_target(name)`.
+Устроено как `[[winrm_targets]]` (#707): сырая форма `NetTargetFields` с
+`deny_unknown_fields` и `try_from`, чтобы неизвестный или отсутствующий
+`vendor` назывался вместе с целью и полем; `validate()` называет цель и
+поле; имена в общем пространстве с SSH/kube/WinRM.
+
+**Решения.**
+- Секретов в конфиге нет вообще: пароль входа — только селектор источника
+  (`net_target:<name>` в keyring/secret_provider, `NET_PASSWORD` в env);
+  enable-секрет — только имя (`enable_secret_name`), значение берётся через
+  `SecretProvider` при использовании. Ключи `password`, `enable_secret`,
+  `enable_password` отклоняются структурной проверкой до типизированного
+  разбора (`reject_secret_values`), поэтому TOML-ошибка не цитирует значение.
+- `prompt_regex` проверяется при загрузке; в `filar-core` добавлена
+  зависимость `regex = "1"` (уже была в дереве).
+- `vendor` обязателен — дефолта нет, чтобы не угадывать профиль устройства.
+- `host_key_policy` в задаче нет и не добавлялся; подключение (#717) возьмёт
+  дефолт TOFU, как у SSH.
+
+**Контракты.** `CommandExecutor`/`LlmClient` не менялись. Новые публичные
+типы `filar-core` — в `docs/ENGINE_API.md`.
+
+**Тесты.** 9 в `config::tests::net_*`: отсутствие по умолчанию, дефолты,
+каждый vendor (и сериализация), неизвестный/отсутствующий vendor, все поля и
+теги в `tag_policy_floor`, валидация с именем поля, отказ от значений
+секретов без их эха, отсутствие секрета в сериализации и `Debug`, конфликт
+имён со всеми видами целей.
+
+**Не проверено.** Пользовательского сценария нет: цели пока не подключены к
+TUI (#717).
+
+**Дальше.** #714 (профили Cisco/Juniper).

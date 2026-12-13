@@ -1938,6 +1938,7 @@ version = "3.4.0"
 dependencies = [
  "dirs",
  "keyring",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.11.0",
