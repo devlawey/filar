@@ -1,0 +1,7 @@
+{master:0}
+## Last commit: 2026-12-11 14:02:11 UTC by netops
+set version 21.4R3.15
+set system host-name edge-1
+set system root-authentication encrypted-password "$6$salt$hash"
+set snmp community public authorization read-only
+set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/30

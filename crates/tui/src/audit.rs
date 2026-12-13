@@ -335,6 +335,12 @@ pub fn fleet_host_targets(
                     host: Some(format!("{}@{}:{}", t.user, t.host, t.port)),
                     tags: t.tags.clone(),
                 },
+                FleetTarget::Net(n) => AuditTarget {
+                    kind: "net".into(),
+                    name: n.target.name.clone(),
+                    host: Some(format!("{}@{}:{}", n.target.username, n.target.host, n.target.port)),
+                    tags: n.target.tags.clone(),
+                },
                 FleetTarget::KubePod(p) => AuditTarget {
                     kind: "kube".into(),
                     name: format!("{}/{}", p.cluster, p.namespace),
@@ -2030,6 +2036,7 @@ mod tests {
         });
         let view = FleetView {
             canary: None,
+            config_diff: None,
             operation: op.id(),
             source: op.id(),
             command: "uname -r".into(),
@@ -2400,6 +2407,7 @@ mod tests {
         });
         let view = FleetView {
             canary: None,
+            config_diff: None,
             operation: op.id(),
             source: op.id(),
             command: "uname -r".into(),
@@ -2574,6 +2582,7 @@ mod tests {
         assert_ne!(run.id(), op.id());
         let view = FleetView {
             canary: None,
+            config_diff: None,
             operation: run.id(),
             source: op.id(),
             command: "uname -r".into(),

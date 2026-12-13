@@ -174,6 +174,45 @@ pub fn fleet_gate_for(command: &str, ctx: &FleetGateContext) -> FleetGate {
     }
 }
 
+/// [`fleet_gate_for`] over a fleet whose members are held to `catalogs`
+/// (#718): a command at least one member's catalog takes is a read — one
+/// approval for the radius (members whose catalog does not take it are not
+/// asked). Empty `catalogs` means POSIX only, i.e. [`fleet_gate_for`].
+///
+/// A fleet with network devices never writes, whatever its policy: a
+/// canary write needs an SSH canary host (#701), and there is no staged
+/// write for a device CLI.
+pub fn fleet_gate_over(
+    command: &str,
+    ctx: &FleetGateContext,
+    catalogs: &[filar_transport::ReadOnlyCatalog],
+) -> FleetGate {
+    use filar_transport::ReadOnlyCatalog;
+    if catalogs.is_empty() || catalogs == [ReadOnlyCatalog::Posix] {
+        return fleet_gate_for(command, ctx);
+    }
+    if command.contains("$FILAR_SECRET") {
+        return FleetGate::Refuse(read_only_refusal(
+            "Ctrl+P secrets ($FILAR_SECRET_N) are not available in a fleet",
+        ));
+    }
+    let mut reason = None;
+    for catalog in catalogs {
+        match catalog.check(command) {
+            Ok(()) => return FleetGate::Ask(ApprovalScope::Once),
+            Err(r) => {
+                reason.get_or_insert(r);
+            }
+        }
+    }
+    let reason = reason.unwrap_or_default();
+    if catalogs.iter().any(|c| matches!(c, ReadOnlyCatalog::Network(_))) {
+        return FleetGate::Refuse(read_only_refusal(&reason));
+    }
+    // Only shell catalogs: the ordinary policy decides.
+    fleet_gate_for(command, ctx)
+}
+
 /// The tool result for a write refused by a read-only group.
 fn read_only_refusal(reason: &str) -> String {
     format!(
@@ -204,6 +243,34 @@ pub fn radius_line(hosts: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_network_fleet_asks_once_for_a_vendor_read_and_never_lets_a_write_through() {
+        use filar_core::NetVendor;
+        use filar_transport::ReadOnlyCatalog;
+        let cisco = [ReadOnlyCatalog::Network(NetVendor::Iosxe)];
+        let canary = FleetGateContext {
+            policy: HostGroupPolicy::Canary,
+            confirm_mode: CommandConfirmMode::Always,
+        };
+        for cmd in ["show running-config", "show ip interface brief"] {
+            assert_eq!(fleet_gate_over(cmd, &canary, &cisco), FleetGate::Ask(ApprovalScope::Once), "{cmd}");
+        }
+        for cmd in ["reload", "configure terminal", "uname -r"] {
+            assert!(
+                matches!(fleet_gate_over(cmd, &canary, &cisco), FleetGate::Refuse(_)),
+                "{cmd} must be refused, canary policy or not"
+            );
+        }
+        // A mixed fleet: a shell read and a vendor read both pass.
+        let mixed = [ReadOnlyCatalog::Posix, ReadOnlyCatalog::Network(NetVendor::Routeros)];
+        let ro = FleetGateContext::read_only();
+        assert_eq!(fleet_gate_over("uname -r", &ro, &mixed), FleetGate::Ask(ApprovalScope::Once));
+        assert_eq!(fleet_gate_over("/export", &ro, &mixed), FleetGate::Ask(ApprovalScope::Once));
+        assert!(matches!(fleet_gate_over("/system reboot", &ro, &mixed), FleetGate::Refuse(_)));
+        // POSIX only is the old gate.
+        assert_eq!(fleet_gate_over("uname -r", &ro, &[]), fleet_gate("uname -r"));
+    }
 
     #[test]
     fn a_read_only_command_needs_one_approval_for_the_whole_radius() {

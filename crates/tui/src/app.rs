@@ -2465,6 +2465,17 @@ pub(crate) fn messages_to_markdown_rated(
             ChatBlock::Error(s) => {
                 md.push_str(&format!("**Error:** {s}\n\n"));
             }
+            // A multi-line note — a configuration diff (#718) — keeps its
+            // lines as written: italics would turn `- line` into a list.
+            ChatBlock::System(s) if s.contains('\n') => {
+                let longest = s
+                    .split(|c| c != '`')
+                    .map(str::len)
+                    .max()
+                    .unwrap_or(0);
+                let fence = "`".repeat(longest.max(2) + 1);
+                md.push_str(&format!("{fence}text\n{}\n{fence}\n\n", s.trim_end()));
+            }
             ChatBlock::System(s) => {
                 md.push_str(&format!("*{s}*\n\n"));
             }
@@ -7634,7 +7645,20 @@ impl App {
                 // The fleet gate (#435): the radius is the fleet's frozen
                 // composition — the same snapshot the typed call or command
                 // runs on.
-                let (radius, radius_kind, radius_context) = self.fleet_radius_details();
+                let (mut radius, radius_kind, radius_context) = self.fleet_radius_details();
+                // Only the members the command applies to (#718 review): a
+                // switch is not asked `uname -r`, a Junos device not
+                // `show running-config`.
+                // Only fleets with devices: an all-SSH fleet keeps its radius
+                // as it was, a canary write included.
+                if let (Some(op), Some(creds)) = (
+                    self.active_session().fleet.as_ref(),
+                    self.active_session().fleet_credentials.as_ref(),
+                ) {
+                    if op.members().iter().any(|m| m.target().as_net().is_some()) {
+                        radius = filar_agent::fleet_exec::applicable_radius(op, creds, &command);
+                    }
+                }
                 pending.radius = radius;
                 pending.radius_kind = radius_kind;
                 pending.radius_context = radius_context;
@@ -7776,6 +7800,15 @@ impl App {
                     .as_ref()
                     .is_some_and(|current| current.operation > view.operation);
                 if !stale {
+                    // A configuration comparison (#718) puts its diff in the
+                    // feed too: it is the result the person asked for, and
+                    // the feed is what Ctrl+S exports. The model has only
+                    // the counts.
+                    if let Some(diff) = view.config_diff.clone() {
+                        // `push_message`: it also resets the log dedup, so a
+                        // repeated log line cannot replace the diff.
+                        self.push_message(ChatBlock::System(diff));
+                    }
                     self.active_session_mut().fleet_view = Some(view);
                     if !is_background {
                         self.side_panel.selected = 0;
@@ -8189,6 +8222,7 @@ pub(crate) fn test_fleet_view() -> filar_agent::fleet_view::FleetView {
     );
     FleetView {
         canary: None,
+        config_diff: None,
         operation: op.id(),
         source: op.id(),
         command: "cat /etc/os-release".into(),
@@ -8299,6 +8333,28 @@ fn fleet_intro(
                 "Save a password in the launcher (keyring {}), then reopen.",
                 filar_agent::fleet_creds::target_secret_name("<host>")
             ));
+        }
+        // A network device's password lives under its own name (#718).
+        let net_skipped = |reason: filar_agent::fleet_creds::MissingCredentials| {
+            creds.skipped(op).iter().any(|(name, why)| {
+                *why == reason
+                    && op.members().iter().any(|m| m.name() == *name && m.target().as_net().is_some())
+            })
+        };
+        if net_skipped(filar_agent::fleet_creds::MissingCredentials::NoPassword) {
+            lines.push(
+                "Network device: store its password in the OS keyring as net_target:<device> \
+                 (service filar), then reopen."
+                    .into(),
+            );
+        }
+        // Storing a password does not help here: the source must change.
+        if net_skipped(filar_agent::fleet_creds::MissingCredentials::PasswordSourceNotForFleet) {
+            lines.push(
+                "Network device with password_source env or secret_provider: set \
+                 password_source = \"keyring\", store net_target:<device>, restart filar."
+                    .into(),
+            );
         }
         // The launcher cannot store a key passphrase; `--target` offers to.
         let missing_passphrase = creds
@@ -8449,7 +8505,9 @@ impl App {
         if group.kube.is_some() {
             return self.enter_kube_fleet(group);
         }
-        let op = filar_core::FleetOperation::open(&group, &self.ssh_targets);
+        // SSH hosts and network devices (#718), in config order: the group's
+        // tag rule picks from both.
+        let op = filar_core::FleetOperation::open(&group, &self.fleet_candidates());
         let base = &self.sessions[self.active];
         let mut session = Session::new(format!("fleet:{}", group.name), base.confirm_mode);
         session.llm_profile = op
@@ -8521,6 +8579,17 @@ impl App {
         )));
     }
 
+    /// Every configured target a fleet can be made of: SSH hosts, then
+    /// network devices (#718), each in config order.
+    fn fleet_candidates(&self) -> Vec<filar_core::FleetTarget> {
+        self.ssh_targets
+            .iter()
+            .cloned()
+            .map(filar_core::FleetTarget::Ssh)
+            .chain(self.net_targets.iter().cloned().map(filar_core::FleetTarget::from))
+            .collect()
+    }
+
     /// Reopen a saved fleet session as the fleet layer (#442).
     ///
     /// The composition comes from the session, not from the group's tag rule
@@ -8559,12 +8628,7 @@ impl App {
                     filar_core::FleetTarget::KubePod(_) | filar_core::FleetTarget::KubeCluster(_)
                 )
             });
-        let mut targets: Vec<_> = self
-            .ssh_targets
-            .iter()
-            .cloned()
-            .map(filar_core::FleetTarget::Ssh)
-            .collect();
+        let mut targets = self.fleet_candidates();
         targets.extend(
             snapshot
                 .targets
@@ -8573,7 +8637,9 @@ impl App {
                     let cluster = match target {
                         filar_core::FleetTarget::KubePod(pod) => &pod.cluster,
                         filar_core::FleetTarget::KubeCluster(scope) => &scope.cluster,
-                        filar_core::FleetTarget::Ssh(_) => return false,
+                        filar_core::FleetTarget::Ssh(_) | filar_core::FleetTarget::Net(_) => {
+                            return false
+                        }
                     };
                     self.kube_clusters
                         .iter()
@@ -9524,6 +9590,59 @@ mod tests {
         assert_eq!(tabs_after, tabs_before);
         assert!(app.take_pending_local_executors().is_empty());
         assert_eq!(executors_before, 1);
+    }
+
+    #[test]
+    fn a_group_takes_network_devices_by_their_tags() {
+        let mut app = app_with_groups();
+        let mut sw = filar_core::NetTarget::new("sw-1", "10.0.0.2", filar_core::NetVendor::Iosxe, "netops");
+        sw.tags = vec!["web".into()];
+        let mut other = filar_core::NetTarget::new("sw-2", "10.0.0.3", filar_core::NetVendor::Junos, "netops");
+        other.tags = vec!["core".into()];
+        app.net_targets = vec![sw, other];
+        assert!(app.enter_fleet("web"));
+        let fleet = app.fleet().expect("fleet open");
+        let names: Vec<String> = fleet.members().iter().map(|m| m.name()).collect();
+        assert_eq!(names, ["web-1", "web-2", "sw-1"]);
+        assert!(fleet.members()[2].target().as_net().is_some());
+        // Its password is looked up under its own name; none is stored, so
+        // the intro says where to put it.
+        let intro: Vec<String> = app
+            .messages
+            .iter()
+            .filter_map(|b| match b {
+                ChatBlock::System(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(intro.iter().any(|l| l.contains("net_target:<device>")), "{intro:?}");
+    }
+
+    #[test]
+    fn a_configuration_comparison_puts_its_diff_in_the_feed() {
+        let mut app = app_with_groups();
+        app.enter_fleet("web");
+        let before = app.messages.len();
+        let sid = app.sessions[app.active].id;
+        let mut view = test_fleet_view();
+        view.config_diff = Some("Configuration comparison (show running-config):\n+ ntp server 10.0.0.2".into());
+        app.handle_agent_event(TuiEvent::FleetSummary { session_id: sid, view });
+        assert_eq!(app.messages.len(), before + 1);
+        assert!(matches!(
+            app.messages.last(),
+            Some(ChatBlock::System(s)) if s.contains("+ ntp server 10.0.0.2")
+        ));
+    }
+
+    #[test]
+    fn a_multi_line_note_is_exported_as_written() {
+        let blocks = vec![
+            ChatBlock::System("Configuration comparison:\n- vlan 10\n+ vlan 20".into()),
+            ChatBlock::System("connected".into()),
+        ];
+        let md = messages_to_markdown(&blocks, "fleet:core", &None);
+        assert!(md.contains("```text\nConfiguration comparison:\n- vlan 10\n+ vlan 20\n```"), "{md}");
+        assert!(md.contains("*connected*"), "{md}");
     }
 
     // ── Fleet summary panel (#438) ──────────────────────────────────
@@ -17929,6 +18048,7 @@ mod tests {
         );
         let view = FleetView {
             canary: None,
+            config_diff: None,
             operation: op.id(),
             source: op.id(),
             command: "uname -r".into(),

@@ -48,7 +48,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::config::{target_matches_group, HostGroup, HostGroupPolicy, SshTarget};
+use crate::config::{
+    net_target_matches_group, target_matches_group, HostGroup, HostGroupPolicy, NetTarget, SshTarget,
+};
 use serde::{Deserialize, Serialize};
 
 /// Source of [`OperationId`] values, one per process.
@@ -171,6 +173,36 @@ pub enum FleetTarget {
     KubePod(KubePodRef),
     /// A cluster and namespace without a pod selector.
     KubeCluster(KubeScopeRef),
+    /// A network device from `[[net_targets]]` (#718).
+    Net(NetMember),
+}
+
+/// A network device taking part in a fleet (#718): the configured target
+/// and the SSH connection it is reached over.
+///
+/// `ssh` starts as [`NetTarget::ssh_target`] — no secret. The fleet's
+/// credential resolution fills in the device's own password, the way it
+/// does for an SSH member; `SshAuth`'s `Debug` never prints it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetMember {
+    /// The device as configured.
+    pub target: NetTarget,
+    /// How it is reached.
+    pub ssh: SshTarget,
+}
+
+impl NetMember {
+    /// A member for `target`, with its connection and no secret.
+    pub fn new(target: NetTarget) -> Self {
+        let ssh = target.ssh_target();
+        Self { target, ssh }
+    }
+}
+
+impl From<NetTarget> for FleetTarget {
+    fn from(target: NetTarget) -> Self {
+        Self::Net(NetMember::new(target))
+    }
 }
 
 impl FleetTarget {
@@ -183,6 +215,15 @@ impl FleetTarget {
                 target.cluster, target.namespace, target.pod, target.container
             ),
             Self::KubeCluster(target) => format!("{}/{}", target.cluster, target.namespace),
+            Self::Net(member) => member.target.name.clone(),
+        }
+    }
+
+    /// The network device, or `None` for any other member (#718).
+    pub fn as_net(&self) -> Option<&NetMember> {
+        match self {
+            Self::Net(member) => Some(member),
+            Self::Ssh(_) | Self::KubePod(_) | Self::KubeCluster(_) => None,
         }
     }
 
@@ -190,8 +231,19 @@ impl FleetTarget {
     pub fn as_ssh(&self) -> Option<&SshTarget> {
         match self {
             Self::Ssh(target) => Some(target),
-            Self::KubePod(_) | Self::KubeCluster(_) => None,
+            Self::KubePod(_) | Self::KubeCluster(_) | Self::Net(_) => None,
         }
+    }
+
+    /// A saved session's name-only network member (#718). Restore replaces
+    /// it with the currently configured device of the same name.
+    pub(crate) fn saved_net(name: String) -> Self {
+        Self::Net(NetMember::new(NetTarget::new(
+            name,
+            String::new(),
+            crate::config::NetVendor::Ios,
+            String::new(),
+        )))
     }
 
     /// An old session's name-only SSH member. Restore replaces this
@@ -209,12 +261,17 @@ impl FleetTarget {
     }
 
     fn selected_by(&self, group: &HostGroup) -> bool {
-        self.as_ssh().is_some_and(|target| target_matches_group(group, target))
+        match self {
+            Self::Ssh(target) => target_matches_group(group, target),
+            Self::Net(member) => net_target_matches_group(group, &member.target),
+            Self::KubePod(_) | Self::KubeCluster(_) => false,
+        }
     }
 
     fn same_identity(&self, saved: &Self) -> bool {
         match (self, saved) {
             (Self::Ssh(current), Self::Ssh(saved)) => current.name == saved.name,
+            (Self::Net(current), Self::Net(saved)) => current.target.name == saved.target.name,
             _ => self == saved,
         }
     }
@@ -539,6 +596,31 @@ mod tests {
             host_key_policy: HostKeyPolicy::default(),
             tags: tags.iter().map(|t| (*t).to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn network_devices_join_by_tags_and_restore_by_name() {
+        let mut sw = NetTarget::new("sw1", "10.0.0.2", crate::config::NetVendor::Iosxe, "netops");
+        sw.tags = vec!["core".into()];
+        let mut other = sw.clone();
+        other.name = "sw2".into();
+        other.tags = vec!["edge".into()];
+        let group = HostGroup {
+            name: "core".into(),
+            match_tags: vec!["core".into()],
+            ..HostGroup::default()
+        };
+        let all: Vec<FleetTarget> = vec![sw.clone().into(), other.into()];
+        let op = FleetOperation::open(&group, &all);
+        assert_eq!(op.members().iter().map(FleetMember::name).collect::<Vec<_>>(), ["sw1"]);
+        let net = op.members()[0].target().as_net().expect("network member");
+        assert_eq!(net.ssh.host, "10.0.0.2", "the connection is the device's");
+        assert!(op.members()[0].target().as_ssh().is_none());
+        // Restore keeps the saved name, with today's connection details.
+        let (restored, missing) =
+            FleetOperation::restore(&group, &[FleetTarget::saved_net("sw1".into())], &all);
+        assert!(missing.is_empty());
+        assert_eq!(restored.members()[0].target().as_net().unwrap().target.host, "10.0.0.2");
     }
 
     fn fleet_targets(targets: &[SshTarget]) -> Vec<FleetTarget> {

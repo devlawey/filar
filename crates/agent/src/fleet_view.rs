@@ -109,9 +109,34 @@ pub struct FleetView {
     /// The canary stage of a fleet write (#703): its output, snapshots,
     /// diff and verdict. `None` for a read.
     pub canary: Option<CanaryReport>,
+    /// A configuration comparison of network devices (#718): the diff of
+    /// every differing device against the reference, for the feed (and so
+    /// the Ctrl+S export). `None` for any other operation.
+    pub config_diff: Option<String>,
 }
 
 impl FleetView {
+    /// The view of a configuration comparison (#718): the reference and the
+    /// differing devices as groups, the devices without a configuration as
+    /// dropped, and the full diff text for the feed.
+    pub fn config_comparison(
+        op: &FleetOperation,
+        source: OperationId,
+        fold: &crate::net_config::ConfigFold,
+        summary: &OperationSummary,
+    ) -> Self {
+        Self {
+            operation: op.id(),
+            source,
+            command: fold.command().to_string(),
+            headline: summary.headline(),
+            groups: fold.view_groups(),
+            dropped: fold.view_dropped(),
+            canary: None,
+            config_diff: Some(fold.diff_text()),
+        }
+    }
+
     /// The view of a canary stage on its own (#703): the canary host's
     /// report, no groups. `operation` is a fresh id for this stage.
     pub fn canary_only(operation: OperationId, source: OperationId, report: CanaryReport) -> Self {
@@ -123,6 +148,7 @@ impl FleetView {
             groups: Vec::new(),
             dropped: Vec::new(),
             canary: Some(report),
+            config_diff: None,
         }
     }
 
@@ -222,6 +248,7 @@ impl FleetView {
             groups,
             dropped,
             canary: None,
+            config_diff: None,
         }
     }
 }

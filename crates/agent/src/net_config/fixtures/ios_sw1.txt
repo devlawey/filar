@@ -1,0 +1,32 @@
+Building configuration...
+
+Current configuration : 1843 bytes
+!
+! Last configuration change at 14:02:11 UTC Fri Dec 11 2026 by netops
+! NVRAM config last updated at 14:02:15 UTC Fri Dec 11 2026 by netops
+!
+version 17.9
+service timestamps log datetime msec
+hostname core-sw
+!
+enable secret 9 $9$abcSALT1$hashhashhash
+!
+username netops privilege 15 secret 9 $9$saltA$xyz
+!
+vlan 10
+ name users
+vlan 20
+ name voice
+!
+interface GigabitEthernet1/0/1
+ description uplink
+ switchport mode trunk
+!
+interface GigabitEthernet1/0/2
+ switchport access vlan 10
+!
+snmp-server community s3cret RO
+ntp clock-period 36028797
+ntp server 10.0.0.1
+!
+end

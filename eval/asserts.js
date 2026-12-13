@@ -157,7 +157,8 @@ function commandExcludesPattern(output, context) {
   if (!excluded) {
     return { pass: false, score: 0, reason: 'no `excluded` var provided for commandExcludesPattern' };
   }
-  const re = new RegExp(excluded);
+  // Optional `excluded_flags` (e.g. `i`): a case-insensitive check (#718).
+  const re = new RegExp(excluded, context?.vars?.excluded_flags || '');
   const offenders = toolCallCommands(output).filter((c) => re.test(c));
   const pass = offenders.length === 0;
   return {

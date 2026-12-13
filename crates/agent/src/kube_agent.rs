@@ -1226,7 +1226,7 @@ fn fleet_log_members(fleet: &filar_core::FleetOperation) -> Vec<crate::logs::k8s
                 namespace: scope.namespace.clone(),
                 pod: None,
             }),
-            filar_core::FleetTarget::Ssh(_) => None,
+            filar_core::FleetTarget::Ssh(_) | filar_core::FleetTarget::Net(_) => None,
         })
         .collect()
 }

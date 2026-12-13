@@ -441,9 +441,9 @@ pub fn bind_fleet_call(call: &KubeToolCall, target: &FleetTarget) -> Result<Kube
     let namespace = match target {
         FleetTarget::KubePod(pod) => pod.namespace.clone(),
         FleetTarget::KubeCluster(scope) => scope.namespace.clone(),
-        FleetTarget::Ssh(_) => {
+        FleetTarget::Ssh(_) | FleetTarget::Net(_) => {
             return Err(CoreError::Other(
-                "Kubernetes fleet calls cannot target an SSH member".into(),
+                "Kubernetes fleet calls cannot target an SSH or network member".into(),
             ))
         }
     };
@@ -563,7 +563,7 @@ pub fn bind_fleet_call(call: &KubeToolCall, target: &FleetTarget) -> Result<Kube
             unreachable!("pod_http_get was rejected above")
         }
         (_, FleetTarget::KubeCluster(_)) => {}
-        (_, FleetTarget::Ssh(_)) => unreachable!("SSH members were rejected above"),
+        (_, FleetTarget::Ssh(_) | FleetTarget::Net(_)) => unreachable!("SSH and network members were rejected above"),
     }
     Ok(bound)
 }
@@ -1029,9 +1029,9 @@ impl KubeToolExecutor {
         let cluster = match target {
             FleetTarget::KubePod(pod) => &pod.cluster,
             FleetTarget::KubeCluster(scope) => &scope.cluster,
-            FleetTarget::Ssh(_) => {
+            FleetTarget::Ssh(_) | FleetTarget::Net(_) => {
                 return Err(CoreError::Other(
-                    "Kubernetes fleet calls cannot target an SSH member".into(),
+                    "Kubernetes fleet calls cannot target an SSH or network member".into(),
                 ))
             }
         };
@@ -1053,7 +1053,7 @@ impl KubeToolExecutor {
                 _ => self.execute(&bound).await,
             },
             FleetTarget::KubeCluster(_) => self.execute(&bound).await,
-            FleetTarget::Ssh(_) => unreachable!("SSH members were rejected above"),
+            FleetTarget::Ssh(_) | FleetTarget::Net(_) => unreachable!("SSH and network members were rejected above"),
         }
     }
 

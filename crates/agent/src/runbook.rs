@@ -123,6 +123,12 @@ impl FleetIdentifiers {
                     ids.hosts.push(pod.pod.clone());
                 }
                 FleetTarget::KubeCluster(_) => {}
+                // A network device (#718): its name, address and login.
+                FleetTarget::Net(member) => {
+                    ids.hosts.push(member.target.name.clone());
+                    ids.hosts.push(member.target.host.clone());
+                    ids.users.push(member.target.username.clone());
+                }
             }
         }
         ids
