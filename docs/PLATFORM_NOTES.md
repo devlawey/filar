@@ -19,6 +19,7 @@ Add findings here whenever a platform difference is discovered.
 | Ctrl+letter on a Cyrillic layout | [Ctrl keys and keyboard layout](#ctrl-keys-and-keyboard-layout-528) | #528 |
 | File panels: path styles, Windows drive list | [Пути и диски в `FileTransfer`](#пути-и-диски-в-filetransfer-532) | #532 |
 | Audit journal directory | [Audit journal data directory](#audit-journal-data-directory-699) | #699 |
+| Network device CLIs | [Network device CLIs](#network-device-clis-714) | #712, #714 |
 
 ## Clipboard
 
@@ -880,4 +881,35 @@ What the WinRM agent prompt assumes and why:
 - **Server Core / Nano.** Server Core has the same PowerShell 5.1 but no
   GUI tools; Nano Server is unsupported by WinRM PSRP in practice. Not
   probed: the prompt states only what holds across editions.
+
+## Network device CLIs (#714)
+
+`PromptExecutor` (#712) talks to vendor CLIs over an SSH PTY. Their
+differences live in data (`PromptProfile::for_vendor`), not in executor
+branches:
+
+| | Cisco IOS / IOS-XE | Cisco NX-OS | Juniper Junos |
+|---|---|---|---|
+| Prompt | `host>` (user), `host#` (privileged), `host(config-if)#` | `host#` only (no user EXEC) | `user@host>` (operational), `user@host#` (configuration) |
+| Pager off for the session | `terminal length 0` | `terminal length 0` | `set cli screen-length 0` |
+| Pager marker and erasure | ` --More-- `, erased with backspaces, spaces, backspaces | same as IOS | `---(more 45%)---`, erased with `\r`, spaces, `\r` |
+| Error lines | `% Invalid input detected…`, `% Ambiguous command…`, `% Incomplete command` | `% Invalid command at '^' marker.` | `syntax error, expecting <command>.`, `error: …`, `unknown command.` |
+| Privileged mode | `enable` + `Password:` with the enable secret | none (roles) | none (login class) |
+| Configuration model | running config changes as typed; `write memory` / `copy run start` saves | same as IOS | candidate config: `configure`, edits, `show \| compare`, `commit` |
+| Noise lines | — | — | `{master:0}` before every prompt on multi-RE chassis (stripped) |
+| Command echo | the command | the command | the command plus a trailing space |
+
+Consequences worth knowing:
+
+- A bare `\r` (not part of `\r\n`) returns to the start of the line, so the
+  Junos pager erasure does not leave 40 spaces in the output.
+- Junos `[edit …]` lines stay in the output: in `show | compare` they are
+  the diff headers, including a bare `[edit]` for top-level changes.
+- `commit` (Junos) and `write memory` / `copy … startup-config` / `reload`
+  (Cisco) are flagged by `is_destructive` and always need confirmation; on
+  Cisco, configuration commands change the running config immediately, so
+  the gate above the executor must treat configuration mode itself with
+  care (#716).
+- Privileged mode is entered only through `PromptExecutor::enable`, on an
+  explicit user action. A reconnect starts unprivileged again.
 

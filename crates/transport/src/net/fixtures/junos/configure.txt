@@ -1,0 +1,5 @@
+configure 
+Entering configuration mode
+
+[edit]
+netops@mx1# 

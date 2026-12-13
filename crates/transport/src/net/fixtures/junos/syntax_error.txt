@@ -1,0 +1,6 @@
+show bogus 
+           ^
+syntax error, expecting <command>.
+
+{master:0}
+netops@mx1> 

@@ -1,0 +1,5 @@
+set cli screen-length 0 
+Screen length set to 0
+
+{master:0}
+netops@mx1> 

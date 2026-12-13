@@ -1,0 +1,4 @@
+Last login: Sun Dec 13 10:02:11 2026 from 10.0.0.50
+--- JUNOS 21.4R3-S5.4 Kernel 64-bit  JNPR-12.1-20230719.dd6a0a7_buil
+{master:0}
+netops@mx1> 

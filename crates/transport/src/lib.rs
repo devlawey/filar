@@ -80,7 +80,7 @@ pub use key::{
 };
 #[cfg(feature = "local")]
 pub use local::LocalExecutor;
-pub use net::{PromptExecutor, PromptProfile};
+pub use net::{ConfigModel, EnableSpec, PromptExecutor, PromptProfile};
 pub use readonly::{ReadOnlyCatalog, ReadOnlyExecutor};
 pub use readonly_powershell::check_read_only_powershell;
 pub use secret::{

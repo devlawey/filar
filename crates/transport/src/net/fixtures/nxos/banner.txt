@@ -1,0 +1,4 @@
+
+Cisco NX-OS Software
+Copyright (c) 2002-2022, Cisco Systems, Inc. All rights reserved.
+nx1# 

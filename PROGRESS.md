@@ -15652,3 +15652,47 @@ TUI (#717).
 таблиц (или элемент не таблица) отклоняется без цитирования исходника, так
 как TOML-ошибка типизированного разбора цитирует строку целиком (вне
 скоупа: та же форма для `winrm_targets` из #707).
+
+## 2026-12-13 — #714: профили Cisco IOS/IOS-XE/NX-OS и Juniper Junos (веха 3.5.0)
+
+**Сделано.** `crates/transport/src/net/profiles.rs`:
+`PromptProfile::for_vendor(NetVendor)` (`cisco-ios`, `cisco-iosxe`,
+`cisco-nxos`, `juniper-junos`; RouterOS → `None` до #715) и
+`PromptProfile::for_target(&NetTarget)` с подменой промпта `prompt_regex`.
+`PromptProfile` расширен данными: `strip_patterns`, `destructive_patterns`
+(+ `is_destructive`), `enable: Option<EnableSpec>`, `config_model:
+ConfigModel` (`Running` / `Candidate { enter, compare, commit, discard,
+leave }`). `PromptExecutor::enable(secrets, secret_name)`, `is_privileged`,
+`is_destructive`, `config_model`.
+
+**Решения.**
+- Профили — только данные, executor про вендоров не знает.
+- Enable — только явным вызовом `enable` (действие пользователя); секрет
+  берётся из `SecretProvider` в `spawn_blocking`, лежит в `Zeroizing`, в
+  ошибки/вывод не попадает (маскируется, даже если устройство его эхнёт).
+  Уже привилегированная сессия — ничего не шлётся. Переподключение
+  возвращает в непривилегированный режим, автоматически не восстанавливается.
+- Junos: candidate-модель описана в профиле; `commit` и `request system …`
+  — деструктивные. Подтверждение — дело гейта над executor'ом (#716).
+- Одиночный `\r` теперь возвращает к началу строки (Junos стирает
+  `---(more)---` через `\r`, пробелы, `\r`), `\r\n` — перевод строки.
+- `read_until_prompt` рассматривает уже собранный хвост как кандидата
+  промпта (`prompt_settle`) — нужно для enable без пароля.
+- `zeroize` в `filar-transport` стал обязательной зависимостью (был только
+  под feature `winrm`).
+
+**Тесты.** Фикстуры ответов устройств в `src/net/fixtures/{ios,nxos,junos}`
+(LF в репозитории, CRLF при отправке): промпт, ошибки, пейджер с
+backspace- и `\r`-стиранием, enable (успех, отказ, повтор, отсутствующий
+секрет, профили без enable), Junos `configure` / `show | compare` и
+деструктивность `commit`, шум `{master:0}`. Плюс юнит-тесты профилей. Итого
+`net::` — 61. Живое устройство — `#[ignore]` `live_device_roundtrip`
+(`FILAR_TEST_NET_*`), вручную.
+
+**PLATFORM_NOTES.** Раздел «Network device CLIs» — таблица различий
+вендоров.
+
+**Не проверено.** Реальное железо/эмулятор; фикстуры составлены по
+документации и типовым выводам, а не записаны с устройства в этом окружении.
+
+**Дальше.** #715 (RouterOS), #716 (агент).

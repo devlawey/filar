@@ -1,0 +1,5 @@
+        hostname core-sw1
+!
+end
+
+core-sw1#

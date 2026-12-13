@@ -12,7 +12,7 @@ local = ["dep:portable-pty"]
 kube = ["dep:kube", "dep:k8s-openapi", "dep:serde", "dep:serde_json", "dep:serde-saphyr", "dep:x509-cert"]
 # WinRM executor (WSMan/PSRP) for Windows targets (#708). Not default:
 # sspi/picky pull in a large dependency tree and are only needed for WinRM.
-winrm = ["dep:base64", "dep:quick-xml", "dep:picky", "dep:reqwest", "dep:sspi", "dep:zeroize"]
+winrm = ["dep:base64", "dep:quick-xml", "dep:picky", "dep:reqwest", "dep:sspi"]
 
 [dependencies]
 filar-core = { workspace = true }
@@ -47,7 +47,9 @@ x509-cert = { version = "0.3", optional = true, default-features = false, featur
 base64 = { version = "0.22", optional = true }
 quick-xml = { version = "0.38", optional = true }
 reqwest = { workspace = true, optional = true }
-zeroize = { workspace = true, optional = true }
+# Scrubs resolved credentials: WinRM passwords (#708) and the network
+# enable secret (#714).
+zeroize = { workspace = true }
 sspi = { version = "0.15", optional = true, default-features = false, features = ["ring", "network_client", "dns_resolver"] }
 # Pinned alongside sspi: sspi depends on picky too, and picky 7.0.0-rc.18+
 # pulls rsa 0.10/crypto-bigint 0.7 which require rustc > 1.85. The pin keeps
