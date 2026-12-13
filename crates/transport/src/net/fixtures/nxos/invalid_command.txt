@@ -1,0 +1,5 @@
+show interfaces brief
+                ^
+% Invalid command at '^' marker.
+
+nx1# 

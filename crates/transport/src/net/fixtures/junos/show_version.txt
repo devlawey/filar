@@ -1,0 +1,7 @@
+show version 
+Hostname: mx1
+Model: mx204
+Junos: 21.4R3-S5.4
+
+{master:0}
+netops@mx1> 

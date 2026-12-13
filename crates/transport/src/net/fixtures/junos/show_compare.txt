@@ -1,0 +1,7 @@
+show | compare 
+[edit system]
+-  host-name mx1;
++  host-name mx1-new;
+
+[edit]
+netops@mx1# 

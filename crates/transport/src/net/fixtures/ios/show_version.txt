@@ -1,0 +1,11 @@
+show version
+Cisco IOS Software, C2960 Software (C2960-LANBASEK9-M), Version 15.0(2)SE11, RELEASE SOFTWARE (fc3)
+Technical Support: http://www.cisco.com/techsupport
+Copyright (c) 1986-2017 by Cisco Systems, Inc.
+Compiled Sat 19-Aug-17 09:34 by prod_rel_team
+
+ROM: Bootstrap program is C2960 boot loader
+
+core-sw1 uptime is 12 weeks, 3 days, 4 hours, 2 minutes
+System image file is "flash:c2960-lanbasek9-mz.150-2.SE11.bin"
+core-sw1>

@@ -1,0 +1,8 @@
+show version
+Cisco Nexus Operating System (NX-OS) Software
+Software
+  NXOS: version 9.3(10)
+Hardware
+  cisco Nexus9000 C93180YC-EX chassis
+
+nx1# 

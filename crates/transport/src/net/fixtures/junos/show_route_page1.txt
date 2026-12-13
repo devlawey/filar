@@ -1,0 +1,7 @@
+show route 
+
+inet.0: 12 destinations, 12 routes (12 active, 0 holddown, 0 hidden)
++ = Active Route, - = Last Active, * = Both
+
+0.0.0.0/0          *[Static/5] 30w2d 01:12:44
+---(more 45%)---

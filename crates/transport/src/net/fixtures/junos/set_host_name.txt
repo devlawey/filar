@@ -1,0 +1,4 @@
+set system host-name mx1-new 
+
+[edit]
+netops@mx1# 

@@ -1,0 +1,8 @@
+show running-config
+Building configuration...
+
+Current configuration : 1834 bytes
+!
+version 15.0
+no service pad
+ --More-- 

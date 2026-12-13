@@ -38,6 +38,8 @@ use tracing::{debug, info, warn};
 use filar_core::{CoreError, Result, SecretProvider, SshTarget};
 
 use crate::ssh::{connect_authenticated, SshHandler, SshTransportConfig};
+
+mod profiles;
 use crate::{CommandResult, StreamEvent};
 
 // ---------------------------------------------------------------------------
@@ -134,6 +136,56 @@ pub struct PromptProfile {
     pub interrupt: String,
     /// Line ending written after each command (usually `\n`).
     pub line_ending: String,
+    /// Output lines dropped from the result (status noise such as Junos
+    /// `{master:0}` before a prompt). Empty by default.
+    pub strip_patterns: Vec<String>,
+    /// Commands that change the device's stored state (`commit`,
+    /// `write memory`, `reload`): see [`is_destructive`](Self::is_destructive).
+    /// The executor runs them like any other; the confirmation gate above it
+    /// uses this to flag them (#714).
+    pub destructive_patterns: Vec<String>,
+    /// How to reach privileged mode, if the device has one (Cisco
+    /// `enable`). `None`: no separate privileged mode.
+    pub enable: Option<EnableSpec>,
+    /// How configuration changes take effect on this device.
+    pub config_model: ConfigModel,
+}
+
+/// How a device enters privileged mode: a command, a password prompt
+/// answered with a secret from the `SecretProvider`, and the prompt that
+/// proves it worked. Used only by [`PromptExecutor::enable`], an explicit
+/// user action — the agent never sends the enable command itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnableSpec {
+    /// The command that asks for privileged mode (`enable`).
+    pub command: String,
+    /// The device's password prompt (regex on the last line, `^Password: ?$`).
+    pub password_prompt: String,
+    /// A prompt that only privileged mode shows (regex, e.g. `#\s?$`).
+    pub privileged_prompt: String,
+}
+
+/// How configuration changes take effect on a device (#714).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigModel {
+    /// Changes apply to the running configuration as they are typed
+    /// (Cisco IOS, IOS-XE, NX-OS); saving them is a separate command.
+    Running,
+    /// Changes go to a candidate configuration and take effect only on
+    /// commit (Juniper Junos). The commit is destructive and always needs
+    /// confirmation.
+    Candidate {
+        /// Enters configuration mode (`configure`).
+        enter: String,
+        /// Shows the pending candidate diff (`show | compare`).
+        compare: String,
+        /// Applies the candidate (`commit`).
+        commit: String,
+        /// Discards the candidate (`rollback 0`).
+        discard: String,
+        /// Leaves configuration mode (`exit`).
+        leave: String,
+    },
 }
 
 impl PromptProfile {
@@ -159,7 +211,23 @@ impl PromptProfile {
             ],
             interrupt: "\u{3}".into(),
             line_ending: "\n".into(),
+            strip_patterns: Vec::new(),
+            destructive_patterns: Vec::new(),
+            enable: None,
+            config_model: ConfigModel::Running,
         }
+    }
+
+    /// Whether `command` changes the device's stored state according to
+    /// this profile's [`destructive_patterns`](Self::destructive_patterns).
+    /// An invalid pattern counts as a match (fail closed). The patterns are
+    /// compiled on every call: for repeated checks use
+    /// [`PromptExecutor::is_destructive`], which uses the compiled profile.
+    pub fn is_destructive(&self, command: &str) -> bool {
+        let command = command.trim();
+        self.destructive_patterns
+            .iter()
+            .any(|p| Regex::new(p).map_or(true, |r| r.is_match(command)))
     }
 
     /// Check the profile: at least one prompt pattern, every pattern a valid
@@ -203,11 +271,32 @@ impl PromptProfile {
                 })
                 .collect()
         };
+        let enable = match &self.enable {
+            None => None,
+            Some(spec) => {
+                if spec.command.trim().is_empty() {
+                    return Err(CoreError::Config(format!(
+                        "network profile `{}` has an empty enable command",
+                        self.name
+                    )));
+                }
+                let one = |kind: &str, p: &String| compile(kind, std::slice::from_ref(p)).map(|mut v| v.remove(0));
+                Some(CompiledEnable {
+                    command: spec.command.clone(),
+                    password_prompt: one("enable password prompt", &spec.password_prompt)?,
+                    privileged_prompt: one("privileged prompt", &spec.privileged_prompt)?,
+                })
+            }
+        };
         Ok(CompiledProfile {
             name: self.name.clone(),
             prompts: compile("prompt", &self.prompt_patterns)?,
             pagers: compile("pager", &self.pager_patterns)?,
             errors: compile("error", &self.error_patterns)?,
+            strips: compile("strip", &self.strip_patterns)?,
+            destructive: compile("destructive", &self.destructive_patterns)?,
+            config_model: self.config_model.clone(),
+            enable,
             pager_continue: self.pager_continue.clone(),
             pager_quit: self.pager_quit.clone(),
             setup_commands: self.setup_commands.clone(),
@@ -224,6 +313,10 @@ struct CompiledProfile {
     prompts: Vec<Regex>,
     pagers: Vec<Regex>,
     errors: Vec<Regex>,
+    strips: Vec<Regex>,
+    destructive: Vec<Regex>,
+    config_model: ConfigModel,
+    enable: Option<CompiledEnable>,
     pager_continue: String,
     pager_quit: String,
     setup_commands: Vec<String>,
@@ -231,7 +324,19 @@ struct CompiledProfile {
     line_ending: String,
 }
 
+/// An [`EnableSpec`] with its patterns compiled.
+#[derive(Debug)]
+struct CompiledEnable {
+    command: String,
+    password_prompt: Regex,
+    privileged_prompt: Regex,
+}
+
 impl CompiledProfile {
+    fn is_strip(&self, line: &str) -> bool {
+        self.strips.iter().any(|r| r.is_match(line))
+    }
+
     fn is_prompt(&self, line: &str) -> bool {
         self.prompts.iter().any(|r| r.is_match(line))
     }
@@ -256,8 +361,8 @@ impl CompiledProfile {
 // Terminal output cleaning
 // ---------------------------------------------------------------------------
 
-/// Turns raw PTY bytes into plain text: escape sequences dropped, `\r`
-/// dropped, backspace erasing the previous character of the current line,
+/// Turns raw PTY bytes into plain text: escape sequences dropped, a bare
+/// `\r` returning to the start of the line (`\r\n` is a line ending), backspace erasing the previous character of the current line,
 /// other control characters dropped. A sequence or UTF-8 character split
 /// across chunks is held back until the rest arrives.
 #[derive(Debug, Default)]
@@ -269,6 +374,13 @@ struct Cleaner {
     /// output: the device erases the marker with them, and they must not
     /// eat the output that preceded it on the line.
     absorb_backspaces: usize,
+    /// A bare `\r` was seen: unless `\n` follows (a line ending), the
+    /// next character starts the line over (Junos erases its pager marker
+    /// with `\r`, spaces, `\r`).
+    carriage_return: bool,
+    /// Length of the output that a pager erasure must not touch: the text
+    /// before a pager marker cut from the middle of a line.
+    protected_len: usize,
 }
 
 impl Cleaner {
@@ -329,12 +441,22 @@ impl Cleaner {
 
         // Pass 3: line discipline.
         for c in text.chars() {
+            if c == '\r' {
+                self.carriage_return = true;
+                continue;
+            }
+            if std::mem::take(&mut self.carriage_return) && c != '\n' {
+                let line_start = out.rfind('\n').map_or(0, |p| p + 1);
+                out.truncate(line_start.max(self.protected_len.min(out.len())));
+            }
             match c {
                 '\n' | '\t' => out.push(c),
                 '\u{8}' => {
                     if self.absorb_backspaces > 0 {
                         self.absorb_backspaces -= 1;
-                    } else if out.chars().next_back().is_some_and(|last| last != '\n') {
+                    } else if out.len() > self.protected_len
+                        && out.chars().next_back().is_some_and(|last| last != '\n')
+                    {
                         out.pop();
                     }
                 }
@@ -990,7 +1112,14 @@ impl NetSession {
         // and the deadline is a timeout. Connect and recovery reads accept
         // any prompt-shaped line and confirm a pending one at the deadline.
         let strict = ticket.is_some();
-        let mut prompt_until: Option<Instant> = None;
+        // Text already collected may end in a prompt (it arrived before this
+        // read started): that is a candidate too.
+        let mut prompt_until: Option<Instant> = if collected.text.is_empty() {
+            None
+        } else {
+            self.prompt_settle(last_line(&collected.text), strict)
+                .map(|settle| Instant::now() + settle)
+        };
         loop {
             let settled = prompt_until.is_some_and(|p| {
                 let now = Instant::now();
@@ -1042,6 +1171,7 @@ impl NetSession {
                         let cut = collected.text.len() - tail.len() + start;
                         cleaner.absorb_backspaces = collected.text[cut..].chars().count();
                         collected.text.truncate(cut);
+                        cleaner.protected_len = cut;
                         // At the pager from now on, whether or not the
                         // reply below gets queued.
                         collected.at_pager = true;
@@ -1056,28 +1186,40 @@ impl NetSession {
                             WriteOutcome::TimedOut => return ReadEnd::Timeout,
                             WriteOutcome::Cancelled => return ReadEnd::Cancelled,
                         }
-                    } else if self.profile.is_prompt(tail) {
-                        let last = self
-                            .last_prompt
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .clone();
-                        let known = last.as_deref() == Some(tail);
-                        let same_host = match last.as_deref() {
-                            Some(last) if !prompt_base(last).is_empty() => {
-                                prompt_base(tail) == prompt_base(last)
-                                    && prompt_char_compatible(prompt_char(last), prompt_char(tail))
-                            }
-                            _ => true,
-                        };
-                        if known || same_host || !strict {
-                            let settle = if known { PROMPT_SETTLE_KNOWN } else { PROMPT_SETTLE_NEW };
-                            prompt_until = Some(Instant::now() + settle);
-                        }
+                    } else if let Some(settle) = self.prompt_settle(tail, strict) {
+                        prompt_until = Some(Instant::now() + settle);
                     }
                 }
                 Some(NetEvent::Closed) | None => return ReadEnd::Closed,
             }
+        }
+    }
+
+    /// How long a prompt-shaped `tail` must stay the last thing printed to
+    /// be confirmed, or `None` when it is no prompt candidate. In a strict
+    /// read a new prompt must keep the host name and prompt character of
+    /// the last confirmed one (see [`read_until_prompt`](Self::read_until_prompt)).
+    fn prompt_settle(&self, tail: &str, strict: bool) -> Option<Duration> {
+        if !self.profile.is_prompt(tail) {
+            return None;
+        }
+        let last = self
+            .last_prompt
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let known = last.as_deref() == Some(tail);
+        let same_host = match last.as_deref() {
+            Some(last) if !prompt_base(last).is_empty() => {
+                prompt_base(tail) == prompt_base(last)
+                    && prompt_char_compatible(prompt_char(last), prompt_char(tail))
+            }
+            _ => true,
+        };
+        if known || same_host || !strict {
+            Some(if known { PROMPT_SETTLE_KNOWN } else { PROMPT_SETTLE_NEW })
+        } else {
+            None
         }
     }
 
@@ -1189,8 +1331,9 @@ impl NetSession {
         let mut collected = Collected::default();
         let mut sink = on_line;
         let mut echo_filter = EchoFilter::new(command, self.profile.clone());
+        let strip_profile = self.profile.clone();
         let mut forward = |l: &str| {
-            if echo_filter.pass(l) {
+            if echo_filter.pass(l) && !strip_profile.is_strip(l.trim()) {
                 if let Some(f) = sink.as_mut() {
                     f(l);
                 }
@@ -1292,6 +1435,139 @@ impl NetSession {
                 .await,
             ReadEnd::Prompt
         )
+    }
+
+    /// Whether the last confirmed prompt is the profile's privileged one.
+    fn is_privileged(&self) -> bool {
+        let Some(spec) = &self.profile.enable else {
+            return false;
+        };
+        self.last_prompt
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_deref()
+            .is_some_and(|p| spec.privileged_prompt.is_match(p))
+    }
+
+    /// Enter privileged mode: send the enable command, answer the password
+    /// prompt with `secret`, and check that the privileged prompt appears.
+    /// The secret never reaches a log, an error or the returned output.
+    async fn enable(&self, secret: &str) -> Result<()> {
+        let spec = self.profile.enable.as_ref().ok_or_else(|| {
+            CoreError::Other(format!(
+                "network profile `{}` has no privileged mode to enter",
+                self.profile.name
+            ))
+        })?;
+        let _guard = self.run_lock.lock().await;
+        let mut events = self.events.lock().await;
+        if let Err(e) = self.drain_stale(&mut events) {
+            if !matches!(e, CoreError::ConnectionLost(_)) {
+                drop(events);
+                self.close().await;
+            }
+            return Err(e);
+        }
+        if self.is_privileged() {
+            return Ok(());
+        }
+        let deadline = Instant::now().checked_add(self.timings.command).ok_or_else(|| {
+            CoreError::Config("command_timeout is too large to be represented".into())
+        })?;
+        let mut in_flight = InFlightGuard {
+            dead: &self.dead,
+            armed: true,
+        };
+        let line = format!("{}{}", spec.command, self.profile.line_ending);
+        if self.write_by(line.as_bytes(), deadline).await.is_err() {
+            drop(events);
+            self.close().await;
+            return Err(CoreError::Other(
+                "could not send the enable command; the session was closed".into(),
+            ));
+        }
+
+        // Either a password prompt or (no password configured) a prompt.
+        let mut cleaner = Cleaner::default();
+        let mut collected = Collected::default();
+        // A device prompt ends the negotiation only once it settles: the
+        // echo can start with a reprinted prompt (`core-sw1>` then
+        // `enable`, `Password:` in later packets).
+        let mut prompt_until: Option<Instant> = None;
+        let asked = loop {
+            let wake = prompt_until.map_or(deadline, |p| p.min(deadline));
+            let event = tokio::select! {
+                ev = events.recv() => ev,
+                _ = tokio::time::sleep_until(wake.into()) => {
+                    if prompt_until.is_some() {
+                        break false;
+                    }
+                    None
+                }
+            };
+            match event {
+                Some(NetEvent::Data(bytes)) => {
+                    self.stats.took(bytes.len());
+                    cleaner.feed(&bytes, &mut collected.text);
+                    let tail = last_line(&collected.text);
+                    if spec.password_prompt.is_match(tail) {
+                        break true;
+                    }
+                    prompt_until = self
+                        .profile
+                        .is_prompt(tail)
+                        .then(|| Instant::now() + PROMPT_SETTLE_NEW);
+                }
+                Some(NetEvent::Closed) | None => {
+                    drop(events);
+                    self.close().await;
+                    return Err(CoreError::Other(
+                        "no password prompt or device prompt after the enable command; the session \
+                         was closed"
+                            .into(),
+                    ));
+                }
+            }
+        };
+        if asked {
+            let answer = zeroize::Zeroizing::new(format!("{secret}{}", self.profile.line_ending));
+            if self.write_by(answer.as_bytes(), deadline).await.is_err() {
+                drop(events);
+                self.close().await;
+                return Err(CoreError::Other("could not send the enable secret".into()));
+            }
+            collected = Collected::default();
+        }
+        // Confirm whatever prompt comes back (already on screen when no
+        // password was asked), then judge it.
+        let end = self
+            .read_until_prompt(&mut events, &mut cleaner, &mut collected, deadline, None, false, &mut |_| {})
+            .await;
+        if !matches!(end, ReadEnd::Prompt) {
+            drop(events);
+            self.close().await;
+            return Err(CoreError::Other(
+                "the device did not return to a prompt after enable; the session was closed".into(),
+            ));
+        }
+        in_flight.armed = false;
+        if self.is_privileged() {
+            return Ok(());
+        }
+        // The device's own message (`% Access denied`, `% Bad secrets`) —
+        // never the secret, which is masked should a device echo it.
+        let said = collected
+            .text
+            .lines()
+            .filter(|l| self.profile.is_error(l.trim_start()))
+            .map(|l| if secret.is_empty() { l.to_string() } else { l.replace(secret, "‹secret›") })
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(CoreError::Other(if said.is_empty() {
+            "enable failed: the device did not reach privileged mode".into()
+        } else {
+            format!("enable failed: {said}")
+        }))
     }
 
     /// Mark the session dead and disconnect.
@@ -1399,6 +1675,7 @@ fn finish_output(text: &str, command: &str, profile: &CompiledProfile) -> String
     if lines.first().is_some_and(|l| is_echo(l, command.trim(), profile)) {
         lines.remove(0);
     }
+    lines.retain(|l| !profile.is_strip(l.trim()));
     while lines.first().is_some_and(|l| l.is_empty()) {
         lines.remove(0);
     }
@@ -1500,6 +1777,51 @@ impl PromptExecutor {
         };
         exec.inner.ensure_session().await?;
         Ok(exec)
+    }
+
+    /// Enter privileged mode (Cisco `enable`) — an explicit user action,
+    /// never something the agent does on its own. The enable secret is
+    /// looked up as `secret_name` in `secrets` (off the async runtime, as
+    /// the provider may block), sent to the device's password prompt and
+    /// dropped; it never appears in a log, an error or command output.
+    /// Succeeds without sending anything if the session is already
+    /// privileged. A reconnect starts unprivileged again: privileged mode is
+    /// not restored automatically.
+    pub async fn enable(&self, secrets: Arc<dyn SecretProvider>, secret_name: &str) -> Result<()> {
+        if self.inner.profile.enable.is_none() {
+            return Err(CoreError::Other(format!(
+                "network profile `{}` has no privileged mode to enter",
+                self.inner.profile.name
+            )));
+        }
+        let session = self.inner.ensure_session().await?;
+        if session.is_privileged() {
+            return Ok(());
+        }
+        let name = secret_name.to_string();
+        let secret = tokio::task::spawn_blocking(move || secrets.get(&name))
+            .await
+            .map_err(|e| CoreError::Other(format!("enable secret lookup failed: {e}")))??;
+        let secret = zeroize::Zeroizing::new(secret);
+        session.enable(&secret).await
+    }
+
+    /// Whether the session is in privileged mode (its last prompt is the
+    /// profile's privileged prompt). `false` without a session.
+    pub fn is_privileged(&self) -> bool {
+        self.inner.current().is_some_and(|s| !s.is_dead() && s.is_privileged())
+    }
+
+    /// Whether `command` changes the device's stored state per the
+    /// profile's destructive patterns (Junos `commit`, Cisco
+    /// `write memory`). Such commands always need confirmation.
+    pub fn is_destructive(&self, command: &str) -> bool {
+        self.inner.profile.destructive.iter().any(|r| r.is_match(command.trim()))
+    }
+
+    /// How configuration changes take effect on this device.
+    pub fn config_model(&self) -> &ConfigModel {
+        &self.inner.profile.config_model
     }
 
     /// Name of the profile this executor drives.
@@ -1661,7 +1983,353 @@ impl crate::CommandExecutor for PromptExecutor {
 mod tests {
     use super::*;
     use crate::CommandExecutor;
+    use filar_core::NetVendor;
     use std::sync::atomic::AtomicUsize;
+
+    // ── Vendor fixtures (#714) ───────────────────────────────
+    //
+    // Device transcripts in `src/net/fixtures/`, kept with `\n` line ends in
+    // the repository and sent as the device's `\r\n`.
+
+    fn fixture(path: &str) -> Vec<u8> {
+        let raw = match path {
+            "ios/banner" => include_str!("net/fixtures/ios/banner.txt"),
+            "ios/terminal_length" => include_str!("net/fixtures/ios/terminal_length.txt"),
+            "ios/show_version" => include_str!("net/fixtures/ios/show_version.txt"),
+            "ios/invalid_input" => include_str!("net/fixtures/ios/invalid_input.txt"),
+            "ios/ambiguous" => include_str!("net/fixtures/ios/ambiguous.txt"),
+            "ios/enable_password_prompt" => include_str!("net/fixtures/ios/enable_password_prompt.txt"),
+            "ios/enable_ok" => include_str!("net/fixtures/ios/enable_ok.txt"),
+            "ios/enable_denied" => include_str!("net/fixtures/ios/enable_denied.txt"),
+            "ios/show_run_page1" => include_str!("net/fixtures/ios/show_run_page1.txt"),
+            "ios/show_run_page2" => include_str!("net/fixtures/ios/show_run_page2.txt"),
+            "nxos/banner" => include_str!("net/fixtures/nxos/banner.txt"),
+            "nxos/terminal_length" => include_str!("net/fixtures/nxos/terminal_length.txt"),
+            "nxos/show_version" => include_str!("net/fixtures/nxos/show_version.txt"),
+            "nxos/invalid_command" => include_str!("net/fixtures/nxos/invalid_command.txt"),
+            "junos/banner" => include_str!("net/fixtures/junos/banner.txt"),
+            "junos/screen_length" => include_str!("net/fixtures/junos/screen_length.txt"),
+            "junos/show_version" => include_str!("net/fixtures/junos/show_version.txt"),
+            "junos/syntax_error" => include_str!("net/fixtures/junos/syntax_error.txt"),
+            "junos/configure" => include_str!("net/fixtures/junos/configure.txt"),
+            "junos/set_host_name" => include_str!("net/fixtures/junos/set_host_name.txt"),
+            "junos/show_compare" => include_str!("net/fixtures/junos/show_compare.txt"),
+            "junos/show_route_page1" => include_str!("net/fixtures/junos/show_route_page1.txt"),
+            "junos/show_route_page2" => include_str!("net/fixtures/junos/show_route_page2.txt"),
+            other => panic!("no fixture {other}"),
+        };
+        let mut out = String::with_capacity(raw.len() + 64);
+        let mut prev = '\0';
+        for c in raw.chars() {
+            if c == '\n' && prev != '\r' {
+                out.push('\r');
+            }
+            out.push(c);
+            prev = c;
+        }
+        out.into_bytes()
+    }
+
+    /// A device that answers each input with fixtures, by exact input.
+    async fn fixture_device(
+        vendor: NetVendor,
+        banner: &str,
+        script: Vec<(&'static str, Vec<&'static str>)>,
+    ) -> Harness {
+        let script: Vec<(String, Vec<Vec<u8>>)> = script
+            .into_iter()
+            .map(|(input, files)| (input.to_string(), files.into_iter().map(fixture).collect()))
+            .collect();
+        let connects = Arc::new(AtomicUsize::new(0));
+        let inputs = Arc::new(StdMutex::new(Vec::new()));
+        let last_io = Arc::new(StdMutex::new(None));
+        let connector = MockConnector {
+            respond: Arc::new(move |input, _| {
+                match script.iter().find(|(i, _)| i == input) {
+                    Some((_, chunks)) => DeviceAction::Print(chunks.clone()),
+                    None => DeviceAction::Silent,
+                }
+            }),
+            banner: String::from_utf8(fixture(banner)).unwrap(),
+            connects: connects.clone(),
+            inputs: inputs.clone(),
+            last_io: last_io.clone(),
+        };
+        let timings = NetTimings {
+            command: Duration::from_secs(3),
+            initial_prompt: Duration::from_secs(2),
+            interrupt_grace: Duration::from_millis(300),
+        };
+        let profile = PromptProfile::for_vendor(vendor).unwrap();
+        let exec = PromptExecutor::with_connector(Box::new(connector), &profile, timings, true)
+            .await
+            .expect("connect");
+        Harness {
+            exec: Arc::new(exec),
+            connects,
+            inputs,
+            last_io,
+        }
+    }
+
+    /// A secret provider holding one secret.
+    struct OneSecret(&'static str, &'static str);
+
+    impl SecretProvider for OneSecret {
+        fn get(&self, name: &str) -> Result<String> {
+            if name == self.0 {
+                Ok(self.1.to_string())
+            } else {
+                Err(CoreError::Secret(name.to_string()))
+            }
+        }
+        fn secret_names(&self) -> Vec<String> {
+            vec![self.0.to_string()]
+        }
+    }
+
+    #[tokio::test]
+    async fn ios_fixture_prompt_output_and_errors() {
+        let h = fixture_device(
+            NetVendor::Ios,
+            "ios/banner",
+            vec![
+                ("terminal length 0\n", vec!["ios/terminal_length"]),
+                ("show version\n", vec!["ios/show_version"]),
+                ("show interfaces stauts\n", vec!["ios/invalid_input"]),
+                ("sh i\n", vec!["ios/ambiguous"]),
+            ],
+        )
+        .await;
+        let r = h.exec.run("show version").await.unwrap();
+        assert!(r.stdout.starts_with("Cisco IOS Software, C2960"), "{}", r.stdout);
+        assert!(r.stdout.ends_with("c2960-lanbasek9-mz.150-2.SE11.bin\""), "{}", r.stdout);
+        assert_eq!(r.stderr, "");
+        let r = h.exec.run("show interfaces stauts").await.unwrap();
+        assert_eq!(r.stderr, "% Invalid input detected at '^' marker.");
+        let r = h.exec.run("sh i").await.unwrap();
+        assert_eq!(r.stderr, "% Ambiguous command:  \"sh i\"");
+        assert_eq!(h.inputs.lock().unwrap()[0], "terminal length 0\n", "pager off first");
+    }
+
+    #[tokio::test]
+    async fn ios_fixture_pager_with_backspace_erasure() {
+        let h = fixture_device(
+            NetVendor::Ios,
+            "ios/banner",
+            vec![
+                ("terminal length 0\n", vec!["ios/terminal_length"]),
+                ("show running-config\n", vec!["ios/show_run_page1"]),
+                (" ", vec!["ios/show_run_page2"]),
+            ],
+        )
+        .await;
+        let r = h.exec.run("show running-config").await.unwrap();
+        assert!(r.stdout.contains("no service pad\nhostname core-sw1\n!\nend"), "{}", r.stdout);
+        assert!(!r.stdout.contains("More"), "{}", r.stdout);
+    }
+
+    #[tokio::test]
+    async fn ios_fixture_enable_uses_the_provider_secret_only_on_request() {
+        let h = fixture_device(
+            NetVendor::Ios,
+            "ios/banner",
+            vec![
+                ("terminal length 0\n", vec!["ios/terminal_length"]),
+                ("enable\n", vec!["ios/enable_password_prompt"]),
+                ("en-s3cret\n", vec!["ios/enable_ok"]),
+                ("show version\n", vec!["ios/show_version"]),
+            ],
+        )
+        .await;
+        // Nothing privileged happens by itself.
+        h.exec.run("show version").await.unwrap();
+        assert!(!h.exec.is_privileged());
+        assert!(!h.inputs.lock().unwrap().iter().any(|i| i.starts_with("enable")));
+
+        let secrets: Arc<dyn SecretProvider> = Arc::new(OneSecret("core-sw1-enable", "en-s3cret"));
+        h.exec.enable(secrets.clone(), "core-sw1-enable").await.unwrap();
+        assert!(h.exec.is_privileged());
+        let sent = h.inputs.lock().unwrap().len();
+        // Already privileged: nothing is sent again.
+        h.exec.enable(secrets, "core-sw1-enable").await.unwrap();
+        assert_eq!(h.inputs.lock().unwrap().len(), sent);
+    }
+
+    #[tokio::test]
+    async fn ios_fixture_enable_denied_reports_the_device_not_the_secret() {
+        let h = fixture_device(
+            NetVendor::Ios,
+            "ios/banner",
+            vec![
+                ("terminal length 0\n", vec!["ios/terminal_length"]),
+                ("enable\n", vec!["ios/enable_password_prompt"]),
+                ("wrong-s3cret\n", vec!["ios/enable_denied"]),
+            ],
+        )
+        .await;
+        let secrets: Arc<dyn SecretProvider> = Arc::new(OneSecret("core-sw1-enable", "wrong-s3cret"));
+        let err = h.exec.enable(secrets, "core-sw1-enable").await.unwrap_err().to_string();
+        assert!(err.contains("% Access denied"), "{err}");
+        assert!(!err.contains("wrong-s3cret"), "{err}");
+        assert!(!h.exec.is_privileged());
+
+        let missing: Arc<dyn SecretProvider> = Arc::new(OneSecret("other", "x"));
+        assert!(h.exec.enable(missing, "core-sw1-enable").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn profiles_without_privileged_mode_refuse_enable() {
+        let h = fixture_device(
+            NetVendor::Nxos,
+            "nxos/banner",
+            vec![("terminal length 0\n", vec!["nxos/terminal_length"])],
+        )
+        .await;
+        let secrets: Arc<dyn SecretProvider> = Arc::new(OneSecret("x", "y"));
+        let err = h.exec.enable(secrets, "x").await.unwrap_err().to_string();
+        assert!(err.contains("no privileged mode"), "{err}");
+        assert_eq!(h.inputs.lock().unwrap().len(), 1, "nothing but the setup command was sent");
+    }
+
+    #[tokio::test]
+    async fn nxos_fixture_prompt_output_and_errors() {
+        let h = fixture_device(
+            NetVendor::Nxos,
+            "nxos/banner",
+            vec![
+                ("terminal length 0\n", vec!["nxos/terminal_length"]),
+                ("show version\n", vec!["nxos/show_version"]),
+                ("show interfaces brief\n", vec!["nxos/invalid_command"]),
+            ],
+        )
+        .await;
+        let r = h.exec.run("show version").await.unwrap();
+        assert!(r.stdout.contains("NXOS: version 9.3(10)"), "{}", r.stdout);
+        assert_eq!(r.stderr, "");
+        let r = h.exec.run("show interfaces brief").await.unwrap();
+        assert_eq!(r.stderr, "% Invalid command at '^' marker.");
+    }
+
+    #[tokio::test]
+    async fn junos_fixture_prompt_noise_and_errors() {
+        let h = fixture_device(
+            NetVendor::Junos,
+            "junos/banner",
+            vec![
+                ("set cli screen-length 0\n", vec!["junos/screen_length"]),
+                ("show version\n", vec!["junos/show_version"]),
+                ("show bogus\n", vec!["junos/syntax_error"]),
+            ],
+        )
+        .await;
+        let r = h.exec.run("show version").await.unwrap();
+        assert_eq!(r.stdout, "Hostname: mx1\nModel: mx204\nJunos: 21.4R3-S5.4");
+        let r = h.exec.run("show bogus").await.unwrap();
+        assert_eq!(r.stderr, "syntax error, expecting <command>.");
+        assert!(!r.stdout.contains("{master:0}"));
+    }
+
+    #[tokio::test]
+    async fn junos_fixture_candidate_compare_and_commit_is_destructive() {
+        let h = fixture_device(
+            NetVendor::Junos,
+            "junos/banner",
+            vec![
+                ("set cli screen-length 0\n", vec!["junos/screen_length"]),
+                ("configure\n", vec!["junos/configure"]),
+                ("set system host-name mx1-new\n", vec!["junos/set_host_name"]),
+                ("show | compare\n", vec!["junos/show_compare"]),
+            ],
+        )
+        .await;
+        let ConfigModel::Candidate { enter, compare, commit, .. } = h.exec.config_model().clone() else {
+            panic!("Junos uses a candidate configuration");
+        };
+        let r = h.exec.run(&enter).await.unwrap();
+        assert!(r.stdout.starts_with("Entering configuration mode"), "{}", r.stdout);
+        h.exec.run("set system host-name mx1-new").await.unwrap();
+        let diff = h.exec.run(&compare).await.unwrap();
+        assert!(
+            diff.stdout.starts_with("[edit system]\n-  host-name mx1;\n+  host-name mx1-new;"),
+            "{}",
+            diff.stdout
+        );
+        assert_eq!(diff.stderr, "");
+        assert!(h.exec.is_destructive(&commit));
+        assert!(!h.exec.is_destructive(&compare));
+    }
+
+    #[tokio::test]
+    async fn junos_fixture_pager_erased_with_carriage_returns() {
+        let h = fixture_device(
+            NetVendor::Junos,
+            "junos/banner",
+            vec![
+                ("set cli screen-length 0\n", vec!["junos/screen_length"]),
+                ("show route\n", vec!["junos/show_route_page1"]),
+                (" ", vec!["junos/show_route_page2"]),
+            ],
+        )
+        .await;
+        let r = h.exec.run("show route").await.unwrap();
+        assert!(
+            r.stdout.ends_with("0.0.0.0/0          *[Static/5] 30w2d 01:12:44\n                    >  to 10.0.0.1 via xe-0/0/0.0"),
+            "{:?}",
+            r.stdout
+        );
+    }
+
+    #[tokio::test]
+    async fn carriage_return_erasure_keeps_text_before_a_mid_line_pager() {
+        let pages = Arc::new(AtomicUsize::new(0));
+        let h = harness(move |input, _| match (input, pages.fetch_add(1, Ordering::SeqCst)) {
+            ("show x\n", _) => print(&["show x\r\nfirst\r\nlast item--More--"]),
+            (_, _) => print(&["\r        \r\nnext\r\nR1#"]),
+        })
+        .await;
+        assert_eq!(h.exec.run("show x").await.unwrap().stdout, "first\nlast item\nnext");
+    }
+
+    #[tokio::test]
+    async fn enable_waits_for_a_prompt_prefixed_echo_to_reach_the_password_prompt() {
+        let mut profile = PromptProfile::for_vendor(NetVendor::Ios).unwrap();
+        profile.setup_commands.clear();
+        let connector = MockConnector {
+            respond: Arc::new(|input, _| match input {
+                "enable\n" => DeviceAction::PrintDelayed(vec![
+                    (0, b"core-sw1>".to_vec()),
+                    (30, b"enable\r\nPassword: ".to_vec()),
+                ]),
+                "s3cret\n" => print(&["\r\ncore-sw1#"]),
+                _ => DeviceAction::Silent,
+            }),
+            banner: "core-sw1>".into(),
+            connects: Arc::new(AtomicUsize::new(0)),
+            inputs: Arc::new(StdMutex::new(Vec::new())),
+            last_io: Arc::new(StdMutex::new(None)),
+        };
+        let timings = NetTimings {
+            command: Duration::from_secs(3),
+            initial_prompt: Duration::from_secs(1),
+            interrupt_grace: Duration::from_millis(200),
+        };
+        let exec = PromptExecutor::with_connector(Box::new(connector), &profile, timings, true)
+            .await
+            .unwrap();
+        let secrets: Arc<dyn SecretProvider> = Arc::new(OneSecret("en", "s3cret"));
+        exec.enable(secrets, "en").await.unwrap();
+        assert!(exec.is_privileged());
+    }
+
+    #[test]
+    fn bare_carriage_return_starts_the_line_over() {
+        let mut c = Cleaner::default();
+        let mut out = String::new();
+        c.feed(b"progress 10%\rprogress 100%\r", &mut out);
+        c.feed(b"\ndone\r\r\n", &mut out);
+        assert_eq!(out, "progress 100%\ndone\n");
+    }
 
     const PROMPT: &str = "R1#";
 

@@ -1,0 +1,5 @@
+show interfaces stauts
+                     ^
+% Invalid input detected at '^' marker.
+
+core-sw1>

@@ -162,6 +162,26 @@ exec.close().await?;
   progress.
 - **Zero-install.** Nothing is written to the device: no markers, no files,
   no scripts.
+- **Vendor profiles (#714).** `PromptProfile::for_vendor(NetVendor)` returns
+  the built-in profile for Cisco IOS / IOS-XE (`cisco-ios`, `cisco-iosxe`),
+  NX-OS (`cisco-nxos`) and Juniper Junos (`juniper-junos`); RouterOS returns
+  `None` until #715. `PromptProfile::for_target(&NetTarget)` applies the
+  target's `prompt_regex` override. Profiles are data: besides prompts,
+  pagers, setup and error patterns they carry `strip_patterns` (output noise
+  such as Junos `{master:0}`), `destructive_patterns`
+  (`PromptProfile::is_destructive` / `PromptExecutor::is_destructive`:
+  Junos `commit`, Cisco `write memory`, `copy … startup-config`, `reload`),
+  `enable: Option<EnableSpec>` and `config_model: ConfigModel` (`Running`, or
+  `Candidate { enter, compare, commit, discard, leave }` for Junos).
+- **Privileged mode.** `PromptExecutor::enable(secrets, secret_name)` is the
+  only way into Cisco privileged mode and is meant for an explicit user
+  action: it resolves the secret through the `SecretProvider` (off the async
+  runtime), answers the `Password:` prompt, checks the privileged prompt
+  and reports the device's own message (`% Access denied`) on failure. The
+  secret is zeroized after use and never appears in logs, errors or output.
+  `is_privileged()` reports the mode; a reconnect starts unprivileged.
+  Profiles without privileged mode (NX-OS, Junos) refuse `enable` without
+  sending anything.
 
 ## WinRM — `WinrmExecutor` (#708)
 

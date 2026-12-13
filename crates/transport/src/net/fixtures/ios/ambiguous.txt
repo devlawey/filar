@@ -1,0 +1,3 @@
+sh i
+% Ambiguous command:  "sh i"
+core-sw1>
