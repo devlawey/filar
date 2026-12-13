@@ -1,0 +1,3 @@
+/interface print where type=foo
+input does not match any value of type
+[admin@MikroTik] > 

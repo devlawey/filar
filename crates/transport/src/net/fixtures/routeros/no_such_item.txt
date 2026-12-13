@@ -1,0 +1,3 @@
+/interface disable ether9
+no such item
+[admin@MikroTik] > 

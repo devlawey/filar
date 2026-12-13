@@ -1,0 +1,17 @@
+/system resource print
+                   uptime: 3d4h12m
+                  version: 7.12.1 (stable)
+               build-time: 2023-11-17 11:38:45
+         factory-software: 7.1
+              free-memory: 925.4MiB
+             total-memory: 1024.0MiB
+                      cpu: QEMU
+                cpu-count: 1
+            cpu-frequency: 2496MHz
+                 cpu-load: 0%
+           free-hdd-space: 82.3MiB
+          total-hdd-space: 89.2MiB
+        architecture-name: x86_64
+               board-name: CHR
+                 platform: MikroTik
+[admin@MikroTik] > 
