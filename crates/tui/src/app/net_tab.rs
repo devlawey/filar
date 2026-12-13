@@ -388,4 +388,30 @@ mod tests {
         assert!(app.pending_net_enable);
         assert!(last_system(&app).contains("core-enable"));
     }
+
+    #[test]
+    fn a_reconnect_clears_the_enable_badge_and_never_sets_it() {
+        let mut app = app_with_net();
+        connected(&mut app, 0);
+        let sid = app.sessions[app.active].id;
+        // Not privileged: nothing to clear, nothing said.
+        let before = app.messages.len();
+        app.net_privilege_lost(sid);
+        assert_eq!(app.messages.len(), before);
+        app.net.as_mut().unwrap().privileged = true;
+        app.net_privilege_lost(sid);
+        assert!(!app.net.as_ref().unwrap().privileged);
+        assert!(last_system(&app).contains("!enable"));
+    }
+
+    #[test]
+    fn an_enable_failure_is_a_note_that_leaves_a_running_turn_alone() {
+        let mut app = app_with_net();
+        connected(&mut app, 0);
+        let sid = app.sessions[app.active].id;
+        app.agent_running = true;
+        app.handle_agent_event(crate::event::TuiEvent::Notice { session_id: sid, text: "enable failed: no secret".into() });
+        assert!(app.agent_running, "the turn keeps running and cancellable");
+        assert_eq!(last_system(&app), "enable failed: no secret");
+    }
 }

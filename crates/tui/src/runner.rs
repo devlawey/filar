@@ -499,6 +499,24 @@ fn winrm_secret_provider(
 }
 
 
+/// Clear the `enable` badge of tab `sid` when its device session is no
+/// longer privileged (#717 review): `PromptExecutor` reconnects on its own
+/// after a cancel or a timeout, in the login mode. Never sets the badge —
+/// only `!enable` does — and never re-enters privileged mode.
+fn sync_net_privilege(app: &mut App, executors: &HashMap<SessionId, ExecutorEntry>, sid: SessionId) {
+    let Some(idx) = app.find_session_idx(sid) else { return };
+    let privileged_shown = app.sessions[idx].net.as_ref().is_some_and(|n| n.privileged);
+    if !privileged_shown {
+        return;
+    }
+    let Some(entry) = executors.get(&sid) else { return };
+    // A busy slot (a swap in progress) is checked on the next command.
+    let Ok(slot) = entry.net_exec.try_read() else { return };
+    if slot.as_ref().is_some_and(|exec| !exec.is_privileged()) {
+        app.net_privilege_lost(sid);
+    }
+}
+
 /// Close the SSH session of a network device a tab is leaving (#717), off
 /// the event loop. A running command is cancelled first.
 async fn release_net(
@@ -1035,11 +1053,18 @@ fn forward_pod_events(
 /// Start every queued cluster connection or namespace discovery (#575).
 fn start_pending_kube_connects(
     app: &mut App,
+    executors: &HashMap<SessionId, ExecutorEntry>,
     kube_apis: &mut HashMap<SessionId, Arc<dyn ClusterApi>>,
     kube_tx: &mpsc::UnboundedSender<KubeConnectionResult>,
 ) {
     for request in app.take_pending_kube_connects() {
         kube_apis.remove(&request.session_id);
+        // The tab leaves a network device for the cluster (#717 review):
+        // close the device session now, as a swap to SSH or local does.
+        if let Some(entry) = executors.get(&request.session_id) {
+            let net = entry.net_exec.clone();
+            tokio::spawn(async move { release_net(&net).await });
+        }
         let tx = kube_tx.clone();
         tokio::spawn(async move {
             let session_id = request.session_id;
@@ -2328,7 +2353,7 @@ async fn run_app(
     if let Some(name) = config.initial_net.take() {
         app.connect_net_by_name(&name);
     }
-    start_pending_kube_connects(&mut app, &mut kube_apis, &kube_tx);
+    start_pending_kube_connects(&mut app, &executors, &mut kube_apis, &kube_tx);
     start_pending_kube_fleets(&mut app, &mut kube_fleets, &kube_fleet_tx);
     start_pending_kube_pod_connects(&mut app, &pod_tx);
     start_pending_kube_debug_creates(&mut app, &pod_tx);
@@ -2772,7 +2797,7 @@ async fn run_app(
                 }
 
                 // Start cluster or fleet work selected by this key before consuming input.
-                start_pending_kube_connects(&mut app, &mut kube_apis, &kube_tx);
+                start_pending_kube_connects(&mut app, &executors, &mut kube_apis, &kube_tx);
                 start_pending_kube_fleets(&mut app, &mut kube_fleets, &kube_fleet_tx);
                 start_pending_kube_pod_lists(&mut app, &kube_apis, &pod_tx);
                 start_pending_kube_pod_connects(&mut app, &pod_tx);
@@ -3326,19 +3351,20 @@ async fn run_app(
             if let (Some(name), Some(slot)) = (secret_name, slot) {
                 tokio::spawn(async move {
                     let exec = slot.read().await.clone();
-                    let event = match exec {
-                        None => filar_agent::AgentEvent::Error(
-                            "enable: the device is not connected yet".into(),
-                        ),
+                    // A failure is a feed note, not an agent error: an
+                    // agent turn started meanwhile keeps running and stays
+                    // cancellable (#717 review).
+                    let text = match exec {
+                        None => "enable: the device is not connected yet".to_string(),
                         Some(exec) => match exec.enable(provider, &name).await {
                             Ok(()) => {
                                 let _ = tx.send(TuiEvent::NetPrivileged { session_id: sid });
                                 return;
                             }
-                            Err(e) => filar_agent::AgentEvent::Error(format!("enable failed: {e}")),
+                            Err(e) => format!("enable failed: {e}"),
                         },
                     };
-                    let _ = tx.send(TuiEvent::Agent { session_id: sid, event });
+                    let _ = tx.send(TuiEvent::Notice { session_id: sid, text });
                 });
             }
         }
@@ -3493,6 +3519,41 @@ async fn run_app(
                                         filar_core::SshAuth::Password { password: Some(password) }
                                 }
                                 Err(message) => return fail(message),
+                            }
+                        }
+                        // An encrypted key (#717 review): its passphrase is
+                        // looked up as for an SSH host — the chain, else the
+                        // OS keyring and SSH_KEY_PASSPHRASE — off the loop,
+                        // since decrypting blocks.
+                        if target.auth == filar_core::NetAuth::Key {
+                            let chain = chain_for_swap.clone();
+                            let mut key_target = ssh_target.clone();
+                            let looked_up = tokio::task::spawn_blocking(move || {
+                                let filled = match &chain {
+                                    Some(chain) => filar_transport::fill_key_passphrase(
+                                        &mut key_target,
+                                        chain.as_ref(),
+                                        None,
+                                    ),
+                                    None => {
+                                        let store = filar_core::KeyringSecretProvider::new();
+                                        let env = filar_core::EnvSecretProvider::new();
+                                        filar_transport::fill_key_passphrase(&mut key_target, &store, Some(&env))
+                                    }
+                                };
+                                filled.map(|found| (key_target, found))
+                            })
+                            .await;
+                            match looked_up {
+                                Ok(Ok((_, filar_transport::KeyPassphrase::Missing(_)))) => {
+                                    return fail(format!(
+                                        "the SSH key is encrypted and no passphrase is stored as {}",
+                                        filar_core::ssh_key_passphrase_name(&target.name)
+                                    ))
+                                }
+                                Ok(Ok((filled, _))) => ssh_target = filled,
+                                Ok(Err(e)) => return fail(e.to_string()),
+                                Err(e) => return fail(format!("key check task failed: {e}")),
                             }
                         }
                         let profile = match filar_transport::PromptProfile::for_target(&target) {
@@ -4035,7 +4096,21 @@ async fn run_app(
                             audit.send(input);
                         }
                     }
+                    // A finished command in a network tab (#717 review): the
+                    // device session may have been replaced meanwhile (after
+                    // a cancel or a timeout), back at the login prompt.
+                    let finished_in = match &event {
+                        TuiEvent::Agent {
+                            session_id,
+                            event: filar_agent::AgentEvent::CommandFinished { .. },
+                        }
+                        | TuiEvent::Shell { session_id, .. } => Some(*session_id),
+                        _ => None,
+                    };
                     app.handle_agent_event(event);
+                    if let Some(sid) = finished_in {
+                        sync_net_privilege(&mut app, &executors, sid);
+                    }
                     // A background-job tool call may have started, polled or
                     // cancelled a job: pick that up for the side panel.
                     if may_touch_jobs {
@@ -4216,7 +4291,7 @@ async fn run_app(
         }
 
         // Non-terminal events can also queue a restored or selected target.
-        start_pending_kube_connects(&mut app, &mut kube_apis, &kube_tx);
+        start_pending_kube_connects(&mut app, &executors, &mut kube_apis, &kube_tx);
         start_pending_kube_fleets(&mut app, &mut kube_fleets, &kube_fleet_tx);
         start_pending_kube_pod_lists(&mut app, &kube_apis, &pod_tx);
         // A runner event (a created debug container) can open a tab too.
@@ -6696,7 +6771,7 @@ mod tests {
         let (kube_tx, mut kube_rx) = mpsc::unbounded_channel();
         let mut kube_apis: HashMap<SessionId, Arc<dyn ClusterApi>> = HashMap::new();
 
-        start_pending_kube_connects(&mut app, &mut kube_apis, &kube_tx);
+        start_pending_kube_connects(&mut app, &HashMap::new(), &mut kube_apis, &kube_tx);
 
         assert!(app.take_pending_kube_connects().is_empty());
         let completed = tokio::time::timeout(Duration::from_secs(2), kube_rx.recv())

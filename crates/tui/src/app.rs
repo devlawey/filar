@@ -7663,6 +7663,7 @@ impl App {
                 // Handled by the runner before reaching here — no-op.
             }
             TuiEvent::NetPrivileged { .. } => {
+                // Success only; a failure arrives as a `Notice` (#717 review).
                 // `self` is the originating tab here (see above).
                 if let Some(net) = self.net.as_mut() {
                     net.privileged = true;
@@ -8472,6 +8473,22 @@ impl App {
         });
         self.sync_confirm_mode();
         true
+    }
+
+    /// The device session of tab `sid` is no longer privileged (#717
+    /// review): it reconnected in the login mode. Clears the badge and says
+    /// so; privileged mode is entered again only with `!enable`.
+    pub fn net_privilege_lost(&mut self, sid: SessionId) {
+        let Some(idx) = self.find_session_idx(sid) else { return };
+        let Some(net) = self.sessions[idx].net.as_mut() else { return };
+        if !net.privileged {
+            return;
+        }
+        net.privileged = false;
+        let name = net.target.name.clone();
+        self.sessions[idx].messages.push(ChatBlock::System(format!(
+            "{name}: сессия переподключилась, привилегированный режим снят; снова — `!enable`."
+        )));
     }
 
     /// Reopen a saved fleet session as the fleet layer (#442).

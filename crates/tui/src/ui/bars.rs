@@ -429,28 +429,39 @@ fn net_segment(
         glyphs,
     );
     let vendor = crate::app::net_tab::vendor_label(target.vendor);
-    let mut out = format!("{} {dot} {endpoint} {dot} {vendor}", target.name);
-    // Model and version only where they fit next to the confirmation mode
-    // on the right; on a narrow bar the vendor alone stays.
-    if bar_width >= 120 {
-        match (&net.device.model, &net.device.version) {
-            (Some(model), Some(version)) => out.push_str(&format!(" {model} {version}")),
-            (Some(one), None) | (None, Some(one)) => out.push_str(&format!(" {one}")),
-            (None, None) => {}
-        }
-    }
+    let mut tail = String::new();
     if net.read_only {
-        out.push_str(&format!(" {dot} read-only"));
+        tail.push_str(&format!(" {dot} read-only"));
     }
     if net.privileged {
-        out.push_str(&format!(" {dot} enable"));
+        tail.push_str(&format!(" {dot} enable"));
     }
     if let Some(tags) = tags {
-        out.push(' ');
-        out.push_str(tags);
+        tail.push(' ');
+        tail.push_str(tags);
     }
-    out
+    let head = format!("{} {dot} {endpoint} {dot} {vendor}", target.name);
+    // Model and version are optional: added only when the whole segment
+    // still leaves the rest of the bar — the confirmation mode above all —
+    // its room (#717 review). Otherwise the vendor alone stays.
+    let details = match (&net.device.model, &net.device.version) {
+        (Some(model), Some(version)) => format!(" {model} {version}"),
+        (Some(one), None) | (None, Some(one)) => format!(" {one}"),
+        (None, None) => String::new(),
+    };
+    let width = |s: &str| unicode_width::UnicodeWidthStr::width(s);
+    let fits = width(&head) + width(&details) + width(&tail) + NET_BAR_RESERVE <= bar_width;
+    if fits {
+        format!("{head}{details}{tail}")
+    } else {
+        format!("{head}{tail}")
+    }
 }
+
+/// Cells the rest of the status bar needs next to a network tab's target
+/// segment: `filar `, the mode, the confirmation mode, separators and the
+/// context indicator (#717 review).
+const NET_BAR_RESERVE: usize = 40;
 
 /// Status-bar target of a WinRM tab (#711): name, endpoint, OS and, when
 /// set, the read-only policy and the target's tags.
@@ -1253,6 +1264,16 @@ mod tests {
         assert!(row.contains("enable"), "{row}");
         let narrow = render_status_row(&mut app, 80);
         assert!(narrow.trim_end().ends_with(" Always"), "confirm mode stays: {narrow}");
+        // A long name at 120 columns (#717 review): the details give way to
+        // the confirmation mode.
+        let mut long = app.net.clone().expect("net tab");
+        long.target.name = "core-distribution-switch-01".into();
+        long.read_only = true;
+        app.net = Some(long);
+        for width in [120, 130, 160] {
+            let row = render_status_row(&mut app, width);
+            assert!(row.trim_end().ends_with(" Always"), "{width}: confirm mode stays: {row}");
+        }
     }
 
     #[test]
