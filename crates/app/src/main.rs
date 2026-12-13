@@ -81,7 +81,7 @@ fn parse_args() -> Args {
                 eprintln!();
                 eprintln!("Options:");
                 eprintln!(
-                    "  --target <name>   Connect to 'local', an SSH target, or a Kubernetes cluster (cluster[/namespace[/pod or selector]])"
+                    "  --target <name>   Connect to 'local', an SSH target, winrm/<name>, net/<name> (network device), or a Kubernetes cluster (cluster[/namespace[/pod or selector]])"
                 );
                 eprintln!("  --group <name>    Open the fleet layer over this host group ([[host_groups]])");
                 eprintln!(
