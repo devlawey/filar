@@ -525,10 +525,10 @@ async fn release_net(
     if let Some(previous) = slot.write().await.take() {
         tokio::spawn(async move {
             if let Err(error) = CommandExecutor::cancel(previous.as_ref()).await {
-                debug!(error = %error, "cancelling a network command on release failed");
+                warn!(error = %error, "cancelling a network command on release failed");
             }
             if let Err(error) = previous.close().await {
-                debug!(error = %error, "closing a network device session failed");
+                warn!(error = %error, "closing a network device session failed");
             }
         });
     }
@@ -1053,18 +1053,11 @@ fn forward_pod_events(
 /// Start every queued cluster connection or namespace discovery (#575).
 fn start_pending_kube_connects(
     app: &mut App,
-    executors: &HashMap<SessionId, ExecutorEntry>,
     kube_apis: &mut HashMap<SessionId, Arc<dyn ClusterApi>>,
     kube_tx: &mpsc::UnboundedSender<KubeConnectionResult>,
 ) {
     for request in app.take_pending_kube_connects() {
         kube_apis.remove(&request.session_id);
-        // The tab leaves a network device for the cluster (#717 review):
-        // close the device session now, as a swap to SSH or local does.
-        if let Some(entry) = executors.get(&request.session_id) {
-            let net = entry.net_exec.clone();
-            tokio::spawn(async move { release_net(&net).await });
-        }
         let tx = kube_tx.clone();
         tokio::spawn(async move {
             let session_id = request.session_id;
@@ -2353,7 +2346,7 @@ async fn run_app(
     if let Some(name) = config.initial_net.take() {
         app.connect_net_by_name(&name);
     }
-    start_pending_kube_connects(&mut app, &executors, &mut kube_apis, &kube_tx);
+    start_pending_kube_connects(&mut app, &mut kube_apis, &kube_tx);
     start_pending_kube_fleets(&mut app, &mut kube_fleets, &kube_fleet_tx);
     start_pending_kube_pod_connects(&mut app, &pod_tx);
     start_pending_kube_debug_creates(&mut app, &pod_tx);
@@ -2797,7 +2790,7 @@ async fn run_app(
                 }
 
                 // Start cluster or fleet work selected by this key before consuming input.
-                start_pending_kube_connects(&mut app, &executors, &mut kube_apis, &kube_tx);
+                start_pending_kube_connects(&mut app, &mut kube_apis, &kube_tx);
                 start_pending_kube_fleets(&mut app, &mut kube_fleets, &kube_fleet_tx);
                 start_pending_kube_pod_lists(&mut app, &kube_apis, &pod_tx);
                 start_pending_kube_pod_connects(&mut app, &pod_tx);
@@ -3331,6 +3324,15 @@ async fn run_app(
         // the local one created afterwards would run the tab's commands on
         // this machine under the host's name.
         create_pending_local_executors(&mut app, &mut executors, command_timeout).await;
+
+        // A tab that left a network device for a cluster (#717 review):
+        // close the device session, as a swap to SSH or local does.
+        for sid in app.take_pending_net_releases() {
+            if let Some(entry) = executors.get(&sid) {
+                let net = entry.net_exec.clone();
+                tokio::spawn(async move { release_net(&net).await });
+            }
+        }
 
         // ── `!enable` in a network tab (#717) ────────────────────────
         // An explicit user request: the enable secret is looked up by name
@@ -4291,7 +4293,7 @@ async fn run_app(
         }
 
         // Non-terminal events can also queue a restored or selected target.
-        start_pending_kube_connects(&mut app, &executors, &mut kube_apis, &kube_tx);
+        start_pending_kube_connects(&mut app, &mut kube_apis, &kube_tx);
         start_pending_kube_fleets(&mut app, &mut kube_fleets, &kube_fleet_tx);
         start_pending_kube_pod_lists(&mut app, &kube_apis, &pod_tx);
         // A runner event (a created debug container) can open a tab too.
@@ -6771,7 +6773,7 @@ mod tests {
         let (kube_tx, mut kube_rx) = mpsc::unbounded_channel();
         let mut kube_apis: HashMap<SessionId, Arc<dyn ClusterApi>> = HashMap::new();
 
-        start_pending_kube_connects(&mut app, &HashMap::new(), &mut kube_apis, &kube_tx);
+        start_pending_kube_connects(&mut app, &mut kube_apis, &kube_tx);
 
         assert!(app.take_pending_kube_connects().is_empty());
         let completed = tokio::time::timeout(Duration::from_secs(2), kube_rx.recv())
