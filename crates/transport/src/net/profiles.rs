@@ -118,6 +118,8 @@ fn cisco_nxos() -> PromptProfile {
         line_ending: "\n".into(),
         strip_patterns: Vec::new(),
         destructive_patterns: vec![
+            // NX-OS has no `write memory`, but a `cli alias` can add it.
+            CISCO_DESTRUCTIVE[0].into(),
             r"^(?i)copy\s+\S+\s+(startup-config|start)\b".into(),
             r"^(?i)write\s+erase\b".into(),
             r"^(?i)reload\b".into(),
@@ -227,6 +229,7 @@ mod tests {
         }
         let nxos = PromptProfile::for_vendor(NetVendor::Nxos).unwrap();
         assert!(nxos.is_destructive("copy running-config startup-config"));
+        assert!(nxos.is_destructive("write memory"));
         assert!(!nxos.is_destructive("show running-config"));
     }
 

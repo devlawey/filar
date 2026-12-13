@@ -376,6 +376,9 @@ struct Cleaner {
     /// next character starts the line over (Junos erases its pager marker
     /// with `\r`, spaces, `\r`).
     carriage_return: bool,
+    /// Length of the output that a pager erasure must not touch: the text
+    /// before a pager marker cut from the middle of a line.
+    protected_len: usize,
 }
 
 impl Cleaner {
@@ -442,14 +445,16 @@ impl Cleaner {
             }
             if std::mem::take(&mut self.carriage_return) && c != '\n' {
                 let line_start = out.rfind('\n').map_or(0, |p| p + 1);
-                out.truncate(line_start);
+                out.truncate(line_start.max(self.protected_len.min(out.len())));
             }
             match c {
                 '\n' | '\t' => out.push(c),
                 '\u{8}' => {
                     if self.absorb_backspaces > 0 {
                         self.absorb_backspaces -= 1;
-                    } else if out.chars().next_back().is_some_and(|last| last != '\n') {
+                    } else if out.len() > self.protected_len
+                        && out.chars().next_back().is_some_and(|last| last != '\n')
+                    {
                         out.pop();
                     }
                 }
@@ -1164,6 +1169,7 @@ impl NetSession {
                         let cut = collected.text.len() - tail.len() + start;
                         cleaner.absorb_backspaces = collected.text[cut..].chars().count();
                         collected.text.truncate(cut);
+                        cleaner.protected_len = cut;
                         // At the pager from now on, whether or not the
                         // reply below gets queued.
                         collected.at_pager = true;
@@ -1479,10 +1485,20 @@ impl NetSession {
         // Either a password prompt or (no password configured) a prompt.
         let mut cleaner = Cleaner::default();
         let mut collected = Collected::default();
+        // A device prompt ends the negotiation only once it settles: the
+        // echo can start with a reprinted prompt (`core-sw1>` then
+        // `enable`, `Password:` in later packets).
+        let mut prompt_until: Option<Instant> = None;
         let asked = loop {
+            let wake = prompt_until.map_or(deadline, |p| p.min(deadline));
             let event = tokio::select! {
                 ev = events.recv() => ev,
-                _ = tokio::time::sleep_until(deadline.into()) => None,
+                _ = tokio::time::sleep_until(wake.into()) => {
+                    if prompt_until.is_some() {
+                        break false;
+                    }
+                    None
+                }
             };
             match event {
                 Some(NetEvent::Data(bytes)) => {
@@ -1492,9 +1508,10 @@ impl NetSession {
                     if spec.password_prompt.is_match(tail) {
                         break true;
                     }
-                    if self.profile.is_prompt(tail) {
-                        break false;
-                    }
+                    prompt_until = self
+                        .profile
+                        .is_prompt(tail)
+                        .then(|| Instant::now() + PROMPT_SETTLE_NEW);
                 }
                 Some(NetEvent::Closed) | None => {
                     drop(events);
@@ -2256,6 +2273,48 @@ mod tests {
             "{:?}",
             r.stdout
         );
+    }
+
+    #[tokio::test]
+    async fn carriage_return_erasure_keeps_text_before_a_mid_line_pager() {
+        let pages = Arc::new(AtomicUsize::new(0));
+        let h = harness(move |input, _| match (input, pages.fetch_add(1, Ordering::SeqCst)) {
+            ("show x\n", _) => print(&["show x\r\nfirst\r\nlast item--More--"]),
+            (_, _) => print(&["\r        \r\nnext\r\nR1#"]),
+        })
+        .await;
+        assert_eq!(h.exec.run("show x").await.unwrap().stdout, "first\nlast item\nnext");
+    }
+
+    #[tokio::test]
+    async fn enable_waits_for_a_prompt_prefixed_echo_to_reach_the_password_prompt() {
+        let mut profile = PromptProfile::for_vendor(NetVendor::Ios).unwrap();
+        profile.setup_commands.clear();
+        let connector = MockConnector {
+            respond: Arc::new(|input, _| match input {
+                "enable\n" => DeviceAction::PrintDelayed(vec![
+                    (0, b"core-sw1>".to_vec()),
+                    (30, b"enable\r\nPassword: ".to_vec()),
+                ]),
+                "s3cret\n" => print(&["\r\ncore-sw1#"]),
+                _ => DeviceAction::Silent,
+            }),
+            banner: "core-sw1>".into(),
+            connects: Arc::new(AtomicUsize::new(0)),
+            inputs: Arc::new(StdMutex::new(Vec::new())),
+            last_io: Arc::new(StdMutex::new(None)),
+        };
+        let timings = NetTimings {
+            command: Duration::from_secs(3),
+            initial_prompt: Duration::from_secs(1),
+            interrupt_grace: Duration::from_millis(200),
+        };
+        let exec = PromptExecutor::with_connector(Box::new(connector), &profile, timings, true)
+            .await
+            .unwrap();
+        let secrets: Arc<dyn SecretProvider> = Arc::new(OneSecret("en", "s3cret"));
+        exec.enable(secrets, "en").await.unwrap();
+        assert!(exec.is_privileged());
     }
 
     #[test]
