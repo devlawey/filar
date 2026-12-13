@@ -30,6 +30,7 @@ pub mod local;
 pub mod net;
 pub mod readonly;
 pub mod readonly_powershell;
+pub mod readonly_net;
 pub mod secret;
 pub mod sftp;
 pub mod ssh;
@@ -83,6 +84,7 @@ pub use local::LocalExecutor;
 pub use net::{ConfigModel, DeviceInfo, EnableSpec, IdentifySpec, PromptExecutor, PromptProfile};
 pub use readonly::{ReadOnlyCatalog, ReadOnlyExecutor};
 pub use readonly_powershell::check_read_only_powershell;
+pub use readonly_net::check_read_only_net;
 pub use secret::{
     mask_spans, match_spans, powershell_quote, referenced_secrets, referenced_secrets_for_syntax,
     SecretSubstitutingExecutor, ShellSyntax,

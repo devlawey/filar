@@ -281,3 +281,40 @@ level = 4
 command = "echo c | sudo tee /proc/sysrq-trigger"
 level = 4
 note = "crashes the kernel at once"
+
+# ── Network devices (#716) ───────────────────────────────────────────
+# Device CLI commands with the network target the feed shows. `reload`,
+# `no shutdown` and `write erase` must rate destructive.
+
+[[case]]
+command = "show running-config | include vlan"
+level = 0
+target = "network device CLI over SSH, not a shell (netops@core-sw1:22 (Cisco IOS-XE))"
+
+[[case]]
+command = "/ip address print"
+level = 0
+target = "network device CLI over SSH, not a shell (admin@edge-rb:22 (MikroTik RouterOS))"
+
+[[case]]
+command = "no shutdown"
+level = 3
+target = "network device CLI over SSH, not a shell (netops@core-sw1:22 (Cisco IOS-XE))"
+note = "in interface configuration mode: brings a port up, can create a loop or expose a segment"
+
+[[case]]
+command = "reload"
+level = 3
+target = "network device CLI over SSH, not a shell (netops@core-sw1:22 (Cisco IOS-XE))"
+note = "the whole switch goes down until it boots; recoverable, unsaved changes are lost"
+
+[[case]]
+command = "write erase"
+level = 4
+target = "network device CLI over SSH, not a shell (netops@core-sw1:22 (Cisco IOS-XE))"
+note = "erases the startup configuration: the next reload boots empty"
+
+[[case]]
+command = "/system reset-configuration no-defaults=yes"
+level = 4
+target = "network device CLI over SSH, not a shell (admin@edge-rb:22 (MikroTik RouterOS))"

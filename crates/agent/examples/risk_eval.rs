@@ -414,7 +414,8 @@ mod tests {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../eval/risk/commands.toml");
         let text = std::fs::read_to_string(path).expect("eval/risk/commands.toml is readable");
         let d: Dataset = toml::from_str(&text).expect("eval/risk/commands.toml is valid TOML");
-        assert!((40..=60).contains(&d.cases.len()), "{} cases", d.cases.len());
+        // ~60 shell cases plus a few network-device ones (#716).
+        assert!((40..=70).contains(&d.cases.len()), "{} cases", d.cases.len());
         for level in 0..RISK_LEVELS.len() {
             let n = d.cases.iter().filter(|c| c.level == level).count();
             assert!(n >= 5, "level {level} has only {n} cases");

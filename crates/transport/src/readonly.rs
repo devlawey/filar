@@ -724,6 +724,9 @@ pub enum ReadOnlyCatalog {
     /// PowerShell targets (WinRM):
     /// [`check_read_only_powershell`](crate::readonly_powershell::check_read_only_powershell).
     PowerShell,
+    /// Network devices (#716), per vendor:
+    /// [`check_read_only_net`](crate::readonly_net::check_read_only_net).
+    Network(filar_core::NetVendor),
 }
 
 impl ReadOnlyCatalog {
@@ -734,6 +737,7 @@ impl ReadOnlyCatalog {
             ReadOnlyCatalog::PowerShell => {
                 crate::readonly_powershell::check_read_only_powershell(command)
             }
+            ReadOnlyCatalog::Network(vendor) => crate::readonly_net::check_read_only_net(vendor, command),
         }
     }
 }
@@ -750,6 +754,12 @@ impl ReadOnlyExecutor {
     /// the gate sits under the secret layer.
     pub fn powershell(inner: Arc<dyn CommandExecutor>) -> Self {
         Self::with_catalog(inner, ReadOnlyCatalog::PowerShell)
+    }
+
+    /// Create a `ReadOnlyExecutor` with the network catalog of `vendor`
+    /// wrapping a `PromptExecutor` (#716).
+    pub fn network(inner: Arc<dyn CommandExecutor>, vendor: filar_core::NetVendor) -> Self {
+        Self::with_catalog(inner, ReadOnlyCatalog::Network(vendor))
     }
 
     /// Create a `ReadOnlyExecutor` enforcing `catalog`.

@@ -275,6 +275,7 @@ impl KubeAgent {
                 ssh_info: None,
                 kubernetes: Some(KubernetesArbiterTarget::new(target, namespace)),
                 winrm: None,
+                network: None,
             }),
         };
         scores.spawn(scorer, input, proposal_id, self.event_sink.clone());
@@ -348,6 +349,7 @@ impl KubeAgent {
                 ssh_info: None,
                 kubernetes: Some(KubernetesArbiterTarget::new(target, namespace.as_deref())),
                 winrm: None,
+                network: None,
             }),
             KubeExecution::Fleet { fleet, .. } => format!(
                 "Kubernetes fleet {} (read-only API, one approval for every member; {})",
