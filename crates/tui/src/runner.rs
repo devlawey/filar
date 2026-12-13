@@ -3327,10 +3327,20 @@ async fn run_app(
 
         // A tab that left a network device for a cluster (#717 review):
         // close the device session, as a swap to SSH or local does.
+        // The tab's executor is detached from the device as well — a
+        // local one takes its place, as when a tab goes back to local —
+        // so nothing can reconnect the device behind the cluster tab.
         for sid in app.take_pending_net_releases() {
             if let Some(entry) = executors.get(&sid) {
                 let net = entry.net_exec.clone();
-                tokio::spawn(async move { release_net(&net).await });
+                let tab = entry.executor.clone();
+                tokio::spawn(async move {
+                    release_net(&net).await;
+                    match filar_transport::LocalExecutor::with_timeout(command_timeout).await {
+                        Ok(local) => tab.swap_executor(sid, Arc::new(local)).await,
+                        Err(error) => warn!(error = %error, "no local executor to replace a released device"),
+                    }
+                });
             }
         }
 
@@ -4098,13 +4108,16 @@ async fn run_app(
                             audit.send(input);
                         }
                     }
-                    // A finished command in a network tab (#717 review): the
-                    // device session may have been replaced meanwhile (after
-                    // a cancel or a timeout), back at the login prompt.
+                    // A finished or cancelled command in a network tab (#717
+                    // review): the device session may have been replaced
+                    // meanwhile (after a cancel or a timeout), back at the
+                    // login prompt.
                     let finished_in = match &event {
                         TuiEvent::Agent {
                             session_id,
-                            event: filar_agent::AgentEvent::CommandFinished { .. },
+                            event:
+                                filar_agent::AgentEvent::CommandFinished { .. }
+                                | filar_agent::AgentEvent::Cancelled { .. },
                         }
                         | TuiEvent::Shell { session_id, .. } => Some(*session_id),
                         _ => None,
