@@ -19,7 +19,7 @@ Add findings here whenever a platform difference is discovered.
 | Ctrl+letter on a Cyrillic layout | [Ctrl keys and keyboard layout](#ctrl-keys-and-keyboard-layout-528) | #528 |
 | File panels: path styles, Windows drive list | [Пути и диски в `FileTransfer`](#пути-и-диски-в-filetransfer-532) | #532 |
 | Audit journal directory | [Audit journal data directory](#audit-journal-data-directory-699) | #699 |
-| Network device CLIs | [Network device CLIs](#network-device-clis-714) | #712, #714 |
+| Network device CLIs | [Network device CLIs](#network-device-clis-714) | #712, #714, #715 |
 
 ## Clipboard
 
@@ -888,16 +888,18 @@ What the WinRM agent prompt assumes and why:
 differences live in data (`PromptProfile::for_vendor`), not in executor
 branches:
 
-| | Cisco IOS / IOS-XE | Cisco NX-OS | Juniper Junos |
-|---|---|---|---|
-| Prompt | `host>` (user), `host#` (privileged), `host(config-if)#` | `host#` only (no user EXEC) | `user@host>` (operational), `user@host#` (configuration) |
-| Pager off for the session | `terminal length 0` | `terminal length 0` | `set cli screen-length 0` |
-| Pager marker and erasure | ` --More-- `, erased with backspaces, spaces, backspaces | same as IOS | `---(more 45%)---`, erased with `\r`, spaces, `\r` |
-| Error lines | `% Invalid input detected…`, `% Ambiguous command…`, `% Incomplete command` | `% Invalid command at '^' marker.` | `syntax error, expecting <command>.`, `error: …`, `unknown command.` |
-| Privileged mode | `enable` + `Password:` with the enable secret | none (roles) | none (login class) |
-| Configuration model | running config changes as typed; `write memory` / `copy run start` saves | same as IOS | candidate config: `configure`, edits, `show \| compare`, `commit` |
-| Noise lines | — | — | `{master:0}` before every prompt on multi-RE chassis (stripped) |
-| Command echo | the command | the command | the command plus a trailing space |
+| | Cisco IOS / IOS-XE | Cisco NX-OS | Juniper Junos | MikroTik RouterOS |
+|---|---|---|---|---|
+| Prompt | `host>` (user), `host#` (privileged), `host(config-if)#` | `host#` only (no user EXEC) | `user@host>` (operational), `user@host#` (configuration) | `[user@identity] >`, `[user@identity] /ip address>` in a menu, `<SAFE>` in safe mode |
+| Pager off for the session | `terminal length 0` | `terminal length 0` | `set cli screen-length 0` | no command: terminal options in the login name, `admin+ct511w4098h` (no colours, no detection, 511×4098) |
+| Pager marker and erasure | ` --More-- `, erased with backspaces, spaces, backspaces | same as IOS | `---(more 45%)---`, erased with `\r`, spaces, `\r` | `-- [Q quit\|D dump\|down]`, `d` dumps the rest; erased with `\r` |
+| Error lines | `% Invalid input detected…`, `% Ambiguous command…`, `% Incomplete command` | `% Invalid command at '^' marker.` | `syntax error, expecting <command>.`, `error: …`, `unknown command.` | no prefix: `bad command name …`, `no such item`, `input does not match …`, `failure: …` |
+| Privileged mode | `enable` + `Password:` with the enable secret | none (roles) | none (login class) | none (user groups) |
+| Configuration model | running config changes as typed; `write memory` / `copy run start` saves | same as IOS | candidate config: `configure`, edits, `show \| compare`, `commit` | changes apply at once and persist; safe mode (Ctrl+X) undoes them if the session drops |
+| Noise lines | — | — | `{master:0}` before every prompt on multi-RE chassis (stripped) | — |
+| Command echo | the command | the command | the command plus a trailing space | the command |
+| Line ending | `\n` | `\n` | `\n` | `\r\n` |
+| Model / version | — | — | — | `/system resource print`: `board-name`, `version` |
 
 Consequences worth knowing:
 
@@ -912,4 +914,10 @@ Consequences worth knowing:
   care (#716).
 - Privileged mode is entered only through `PromptExecutor::enable`, on an
   explicit user action. A reconnect starts unprivileged again.
+- RouterOS: a change is saved the moment it is typed, there is no separate
+  save step. `remove`, `disable`, `reboot`, `shutdown`,
+  `reset-configuration` and package downgrades are flagged destructive;
+  safe mode is worth mentioning before any change (#716 explains it).
+  RouterOS error lines have no common prefix, so the error heuristic lists
+  them one by one; an unlisted message counts as output.
 

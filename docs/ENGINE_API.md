@@ -164,15 +164,22 @@ exec.close().await?;
   no scripts.
 - **Vendor profiles (#714).** `PromptProfile::for_vendor(NetVendor)` returns
   the built-in profile for Cisco IOS / IOS-XE (`cisco-ios`, `cisco-iosxe`),
-  NX-OS (`cisco-nxos`) and Juniper Junos (`juniper-junos`); RouterOS returns
-  `None` until #715. `PromptProfile::for_target(&NetTarget)` applies the
-  target's `prompt_regex` override. Profiles are data: besides prompts,
+  NX-OS (`cisco-nxos`), Juniper Junos (`juniper-junos`) and MikroTik
+  RouterOS (`mikrotik-routeros`, #715). `PromptProfile::for_target(&NetTarget)`
+  applies the target's `prompt_regex` override. Profiles are data: besides prompts,
   pagers, setup and error patterns they carry `strip_patterns` (output noise
   such as Junos `{master:0}`), `destructive_patterns`
   (`PromptProfile::is_destructive` / `PromptExecutor::is_destructive`:
   Junos `commit`, Cisco `write memory`, `copy … startup-config`, `reload`),
-  `enable: Option<EnableSpec>` and `config_model: ConfigModel` (`Running`, or
-  `Candidate { enter, compare, commit, discard, leave }` for Junos).
+  `enable: Option<EnableSpec>` and `config_model: ConfigModel` (`Running`,
+  `Candidate { enter, compare, commit, discard, leave }` for Junos, or
+  `SafeMode { toggle }` for RouterOS). `login_suffix` is appended to the SSH
+  user by `PromptExecutor::connect` (RouterOS `+ct511w4098h` turns colours,
+  terminal detection and paging off — RouterOS has no pager command).
+  `identify: Option<IdentifySpec>` names a read-only command and two
+  capture patterns; `PromptExecutor::identify()` runs it and returns a
+  `DeviceInfo { model, version }` for the status bar (RouterOS:
+  `/system resource print` → `board-name`, `version`).
 - **Privileged mode.** `PromptExecutor::enable(secrets, secret_name)` is the
   only way into Cisco privileged mode and is meant for an explicit user
   action: it resolves the secret through the `SecretProvider` (off the async

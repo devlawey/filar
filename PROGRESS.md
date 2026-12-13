@@ -15702,3 +15702,39 @@ backspace- и `\r`-стиранием, enable (успех, отказ, повт�
 (`Cleaner::protected_len`); в enable промпт подтверждается settle-паузой,
 прежде чем отказаться от ожидания `Password:` (эхо с префиксом промпта
 по пакетам); `write memory` деструктивен и в NX-OS (на случай `cli alias`).
+
+## 2026-12-13 — #715: профиль MikroTik RouterOS (веха 3.5.0)
+
+**Сделано.** `mikrotik_routeros()` в `net/profiles.rs`; `for_vendor` теперь
+возвращает профиль для каждого вендора (без `Option`). Новые данные
+профиля: `login_suffix` (применяется в `PromptExecutor::connect` через
+`apply_login_suffix`, один раз) и `identify: Option<IdentifySpec>`;
+`ConfigModel::SafeMode { toggle }`; `PromptExecutor::identify() ->
+Option<DeviceInfo { model, version }>`, `identify_command()`.
+
+**Решения.**
+- Пейджер RouterOS выключается не командой (её нет), а опциями терминала в
+  имени пользователя `+ct511w4098h`; `-- [Q quit|D dump|down]` остаётся
+  запасным вариантом (`d` — выгрузить остальное).
+- Ошибки RouterOS без префикса — перечислены поимённо; неизвестное
+  сообщение считается выводом.
+- Деструктивные: `remove`, `disable`, `reboot`, `shutdown`,
+  `reset-configuration`, `system package downgrade|uninstall`,
+  `routerboard upgrade`, изменения пользователей. Read-only (`print`,
+  `/system resource print`, `/export`) — нет. Read-only каталог и
+  объяснение safe mode — #716.
+- Перевод строки `\r\n`.
+- `identify` — общий механизм (команда + два regex с группой); задан пока
+  только для RouterOS, прочим вендорам — по мере надобности (#717).
+
+**Тесты.** Фикстуры `net/fixtures/routeros`: промпт (в т.ч. меню
+`/ip address>`), `print`, три вида ошибок, identify (CHR, 7.12.1),
+пейджер со стиранием `\r`. Юнит: промпты/пейджер/ошибки, деструктивные и
+read-only команды, safe mode, разбор identify, `login_suffix` один раз.
+`net::` — 70. Живой CHR — `live_device_roundtrip` с
+`FILAR_TEST_NET_VENDOR=routeros` (`#[ignore]`).
+
+**Не проверено.** Реальный RouterOS/CHR; фикстуры составлены по
+документации.
+
+**Дальше.** #716.

@@ -1,0 +1,7 @@
+/ip address print
+Flags: D - DYNAMIC
+Columns: ADDRESS, NETWORK, INTERFACE
+#   ADDRESS          NETWORK       INTERFACE
+0   192.168.88.1/24  192.168.88.0  bridge
+1 D 10.0.2.15/24     10.0.2.0      ether1
+[admin@MikroTik] > 

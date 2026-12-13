@@ -149,6 +149,38 @@ pub struct PromptProfile {
     pub enable: Option<EnableSpec>,
     /// How configuration changes take effect on this device.
     pub config_model: ConfigModel,
+    /// Appended to the SSH user name at login by
+    /// [`PromptExecutor::connect`]. RouterOS reads terminal options from it
+    /// (`+ct511w4098h`: no colours, no terminal detection, 511×4098, so no
+    /// pager) — it has no in-session pager command (#715).
+    pub login_suffix: Option<String>,
+    /// A read-only command that reveals the device's model and version, for
+    /// the status bar ([`PromptExecutor::identify`]).
+    pub identify: Option<IdentifySpec>,
+}
+
+/// How to learn a device's model and software version with one read-only
+/// command (#715). Each pattern is a regular expression whose first capture
+/// group is the value; it is matched against the whole output, so use `(?m)`
+/// for line anchors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentifySpec {
+    /// The read-only command (`/system resource print`, `show version`).
+    pub command: String,
+    /// Captures the model / board name.
+    pub model_pattern: String,
+    /// Captures the software version.
+    pub version_pattern: String,
+}
+
+/// A device's model and software version, as far as the identify command
+/// revealed them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// Model or board name (`CHR`, `RB4011iGS+`).
+    pub model: Option<String>,
+    /// Software version (`7.12.1 (stable)`).
+    pub version: Option<String>,
 }
 
 /// How a device enters privileged mode: a command, a password prompt
@@ -186,6 +218,13 @@ pub enum ConfigModel {
         /// Leaves configuration mode (`exit`).
         leave: String,
     },
+    /// Changes apply at once (MikroTik RouterOS), but a *safe mode* can be
+    /// toggled first: if the session drops while it is on, every change made
+    /// in it is undone. Worth mentioning before a risky change.
+    SafeMode {
+        /// Turns safe mode on and off (Ctrl+X, `\u{18}`).
+        toggle: String,
+    },
 }
 
 impl PromptProfile {
@@ -215,6 +254,8 @@ impl PromptProfile {
             destructive_patterns: Vec::new(),
             enable: None,
             config_model: ConfigModel::Running,
+            login_suffix: None,
+            identify: None,
         }
     }
 
@@ -288,7 +329,31 @@ impl PromptProfile {
                 })
             }
         };
+        let identify = match &self.identify {
+            None => None,
+            Some(spec) => {
+                if spec.command.trim().is_empty() {
+                    return Err(CoreError::Config(format!(
+                        "network profile `{}` has an empty identify command",
+                        self.name
+                    )));
+                }
+                let one = |kind: &str, p: &String| compile(kind, std::slice::from_ref(p)).map(|mut v| v.remove(0));
+                Some(CompiledIdentify {
+                    command: spec.command.clone(),
+                    model: one("identify model", &spec.model_pattern)?,
+                    version: one("identify version", &spec.version_pattern)?,
+                })
+            }
+        };
+        if self.login_suffix.as_deref().is_some_and(|s| s.chars().any(char::is_whitespace)) {
+            return Err(CoreError::Config(format!(
+                "network profile `{}` has whitespace in its login suffix",
+                self.name
+            )));
+        }
         Ok(CompiledProfile {
+            identify,
             name: self.name.clone(),
             prompts: compile("prompt", &self.prompt_patterns)?,
             pagers: compile("pager", &self.pager_patterns)?,
@@ -314,6 +379,7 @@ struct CompiledProfile {
     pagers: Vec<Regex>,
     errors: Vec<Regex>,
     strips: Vec<Regex>,
+    identify: Option<CompiledIdentify>,
     destructive: Vec<Regex>,
     config_model: ConfigModel,
     enable: Option<CompiledEnable>,
@@ -322,6 +388,29 @@ struct CompiledProfile {
     setup_commands: Vec<String>,
     interrupt: String,
     line_ending: String,
+}
+
+/// An [`IdentifySpec`] with its patterns compiled.
+#[derive(Debug)]
+struct CompiledIdentify {
+    command: String,
+    model: Regex,
+    version: Regex,
+}
+
+impl CompiledIdentify {
+    fn parse(&self, output: &str) -> DeviceInfo {
+        let capture = |r: &Regex| {
+            r.captures(output)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        DeviceInfo {
+            model: capture(&self.model),
+            version: capture(&self.version),
+        }
+    }
 }
 
 /// An [`EnableSpec`] with its patterns compiled.
@@ -1685,6 +1774,16 @@ fn finish_output(text: &str, command: &str, profile: &CompiledProfile) -> String
     lines.join("\n")
 }
 
+/// Append the profile's login suffix (RouterOS terminal options) to the SSH
+/// user name, once.
+fn apply_login_suffix(target: &mut SshTarget, profile: &PromptProfile) {
+    if let Some(suffix) = &profile.login_suffix {
+        if !target.user.ends_with(suffix.as_str()) {
+            target.user.push_str(suffix);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PromptExecutor
 // ---------------------------------------------------------------------------
@@ -1731,11 +1830,12 @@ impl PromptExecutor {
     /// `secrets` supplies the SSH password for `SshAuth::Password` when the
     /// target has none set.
     pub async fn connect(
-        target: SshTarget,
+        mut target: SshTarget,
         profile: PromptProfile,
         cfg: SshTransportConfig,
         secrets: Arc<dyn SecretProvider>,
     ) -> Result<Self> {
+        apply_login_suffix(&mut target, &profile);
         let command_timeout = cfg.command_timeout;
         let auto_reconnect = cfg.auto_reconnect;
         let connector = SshNetConnector {
@@ -1817,6 +1917,31 @@ impl PromptExecutor {
     /// `write memory`). Such commands always need confirmation.
     pub fn is_destructive(&self, command: &str) -> bool {
         self.inner.profile.destructive.iter().any(|r| r.is_match(command.trim()))
+    }
+
+    /// Run the profile's read-only identify command and parse the device's
+    /// model and version (for the status bar). `Ok(None)` when the profile
+    /// has no identify command. The command goes through the executor like
+    /// any other, so a caller that gates commands should treat it as the
+    /// read-only command it is.
+    pub async fn identify(&self) -> Result<Option<DeviceInfo>> {
+        use crate::CommandExecutor;
+        let Some(spec) = &self.inner.profile.identify else {
+            return Ok(None);
+        };
+        let result = self.run(&spec.command).await?;
+        if !result.stderr.is_empty() {
+            return Err(CoreError::Other(format!(
+                "`{}` failed on the device: {}",
+                spec.command, result.stderr
+            )));
+        }
+        Ok(Some(spec.parse(&result.stdout)))
+    }
+
+    /// The identify command of the profile, if any.
+    pub fn identify_command(&self) -> Option<&str> {
+        self.inner.profile.identify.as_ref().map(|i| i.command.as_str())
     }
 
     /// How configuration changes take effect on this device.
@@ -2016,6 +2141,16 @@ mod tests {
             "junos/show_compare" => include_str!("net/fixtures/junos/show_compare.txt"),
             "junos/show_route_page1" => include_str!("net/fixtures/junos/show_route_page1.txt"),
             "junos/show_route_page2" => include_str!("net/fixtures/junos/show_route_page2.txt"),
+            "routeros/banner" => include_str!("net/fixtures/routeros/banner.txt"),
+            "routeros/system_resource" => include_str!("net/fixtures/routeros/system_resource.txt"),
+            "routeros/ip_address_print" => include_str!("net/fixtures/routeros/ip_address_print.txt"),
+            "routeros/bad_command" => include_str!("net/fixtures/routeros/bad_command.txt"),
+            "routeros/no_such_item" => include_str!("net/fixtures/routeros/no_such_item.txt"),
+            "routeros/input_mismatch" => include_str!("net/fixtures/routeros/input_mismatch.txt"),
+            "routeros/log_print_page1" => include_str!("net/fixtures/routeros/log_print_page1.txt"),
+            "routeros/log_print_page2" => include_str!("net/fixtures/routeros/log_print_page2.txt"),
+            "routeros/menu_prompt" => include_str!("net/fixtures/routeros/menu_prompt.txt"),
+            "routeros/menu_print" => include_str!("net/fixtures/routeros/menu_print.txt"),
             other => panic!("no fixture {other}"),
         };
         let mut out = String::with_capacity(raw.len() + 64);
@@ -2060,7 +2195,7 @@ mod tests {
             initial_prompt: Duration::from_secs(2),
             interrupt_grace: Duration::from_millis(300),
         };
-        let profile = PromptProfile::for_vendor(vendor).unwrap();
+        let profile = PromptProfile::for_vendor(vendor);
         let exec = PromptExecutor::with_connector(Box::new(connector), &profile, timings, true)
             .await
             .expect("connect");
@@ -2293,7 +2428,7 @@ mod tests {
 
     #[tokio::test]
     async fn enable_waits_for_a_prompt_prefixed_echo_to_reach_the_password_prompt() {
-        let mut profile = PromptProfile::for_vendor(NetVendor::Ios).unwrap();
+        let mut profile = PromptProfile::for_vendor(NetVendor::Ios);
         profile.setup_commands.clear();
         let connector = MockConnector {
             respond: Arc::new(|input, _| match input {
@@ -2320,6 +2455,97 @@ mod tests {
         let secrets: Arc<dyn SecretProvider> = Arc::new(OneSecret("en", "s3cret"));
         exec.enable(secrets, "en").await.unwrap();
         assert!(exec.is_privileged());
+    }
+
+    #[tokio::test]
+    async fn routeros_fixture_print_errors_and_identify() {
+        let h = fixture_device(
+            NetVendor::Routeros,
+            "routeros/banner",
+            vec![
+                ("/ip address print\r\n", vec!["routeros/ip_address_print"]),
+                ("/system resource print\r\n", vec!["routeros/system_resource"]),
+                ("/ip adress print\r\n", vec!["routeros/bad_command"]),
+                ("/interface disable ether9\r\n", vec!["routeros/no_such_item"]),
+                ("/interface print where type=foo\r\n", vec!["routeros/input_mismatch"]),
+            ],
+        )
+        .await;
+        // No setup command: the pager is off through the login suffix.
+        assert!(h.inputs.lock().unwrap().is_empty());
+        let r = h.exec.run("/ip address print").await.unwrap();
+        assert!(r.stdout.starts_with("Flags: D - DYNAMIC"), "{}", r.stdout);
+        assert!(r.stdout.ends_with("1 D 10.0.2.15/24     10.0.2.0      ether1"), "{}", r.stdout);
+        assert_eq!(r.stderr, "");
+
+        let info = h.exec.identify().await.unwrap().unwrap();
+        assert_eq!(info.model.as_deref(), Some("CHR"));
+        assert_eq!(info.version.as_deref(), Some("7.12.1 (stable)"));
+        assert_eq!(h.exec.identify_command(), Some("/system resource print"));
+
+        for (cmd, err) in [
+            ("/ip adress print", "bad command name adress (line 1 column 5)"),
+            ("/interface disable ether9", "no such item"),
+            ("/interface print where type=foo", "input does not match any value of type"),
+        ] {
+            let r = h.exec.run(cmd).await.unwrap();
+            assert_eq!(r.stderr, err, "{cmd}");
+            assert_eq!(r.exit_code, None);
+        }
+        assert!(h.exec.is_destructive("/interface disable ether9"));
+        assert!(!h.exec.is_destructive("/ip address print"));
+        assert!(matches!(h.exec.config_model(), ConfigModel::SafeMode { .. }));
+    }
+
+    #[tokio::test]
+    async fn routeros_fixture_pager_and_menu_prompt() {
+        let h = fixture_device(
+            NetVendor::Routeros,
+            "routeros/banner",
+            vec![
+                ("/log print\r\n", vec!["routeros/log_print_page1"]),
+                ("d", vec!["routeros/log_print_page2"]),
+                ("/ip address\r\n", vec!["routeros/menu_prompt"]),
+                ("print\r\n", vec!["routeros/menu_print"]),
+            ],
+        )
+        .await;
+        let r = h.exec.run("/log print").await.unwrap();
+        assert!(r.stdout.ends_with("got IP address 10.0.2.15"), "{:?}", r.stdout);
+        assert!(!r.stdout.contains("Q quit"), "{:?}", r.stdout);
+        // Entering a menu changes the prompt on the same identity.
+        assert_eq!(h.exec.run("/ip address").await.unwrap().stdout, "");
+        let r = h.exec.run("print").await.unwrap();
+        assert!(r.stdout.contains("192.168.88.1/24"), "{}", r.stdout);
+    }
+
+    #[tokio::test]
+    async fn identify_without_a_spec_is_none() {
+        let h = harness(|input, _| answer(input, "")).await;
+        assert_eq!(h.exec.identify().await.unwrap(), None);
+        assert!(h.inputs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn login_suffix_is_appended_to_the_ssh_user_once() {
+        let mut target = SshTarget {
+            name: "rb".into(),
+            host: "10.0.0.9".into(),
+            port: 22,
+            user: "admin".into(),
+            auth: filar_core::SshAuth::Agent,
+            host_key_policy: filar_core::HostKeyPolicy::Tofu,
+            tags: Vec::new(),
+        };
+        let routeros = PromptProfile::for_vendor(NetVendor::Routeros);
+        apply_login_suffix(&mut target, &routeros);
+        assert_eq!(target.user, "admin+ct511w4098h");
+        apply_login_suffix(&mut target, &routeros);
+        assert_eq!(target.user, "admin+ct511w4098h");
+        let mut cisco = target.clone();
+        cisco.user = "netops".into();
+        apply_login_suffix(&mut cisco, &PromptProfile::for_vendor(NetVendor::Ios));
+        assert_eq!(cisco.user, "netops");
     }
 
     #[test]
