@@ -432,4 +432,27 @@ mod tests {
         assert_eq!(app.take_pending_net_releases(), [sid]);
         assert!(app.take_pending_net_releases().is_empty(), "released once");
     }
+
+    #[test]
+    fn ctrl_o_to_a_cluster_closes_the_device_session_whether_the_chooser_is_confirmed_or_not() {
+        for confirm in [true, false] {
+            let mut app = app_with_net();
+            app.kube_clusters = vec![filar_core::KubeCluster {
+                name: "prod-eu".into(),
+                context: "ctx".into(),
+                namespaces: vec!["a".into(), "b".into()],
+                ..Default::default()
+            }];
+            connected(&mut app, 0);
+            let sid = app.sessions[app.active].id;
+            app.handle_key(ctrl('o'));
+            app.host_select_index = 1 + app.ssh_targets.len();
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(app.kube_namespace_select.is_some(), "the chooser is open");
+            let key = if confirm { KeyCode::Enter } else { KeyCode::Esc };
+            app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+            assert!(app.net.is_none(), "confirm={confirm}");
+            assert_eq!(app.take_pending_net_releases(), [sid], "confirm={confirm}");
+        }
+    }
 }

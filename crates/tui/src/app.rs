@@ -3439,7 +3439,8 @@ impl App {
             self.ctrl_o_selection = None;
             self.ssh_info = None;
             self.winrm = None;
-            self.net = None;
+            // `self.net` is left to `activate_kube_target`, which queues the
+            // device session for release (#717 review).
             self.cwd = None;
             self.connecting = None;
             self.activate_kube_target(target);

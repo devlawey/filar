@@ -784,8 +784,9 @@ pub(crate) fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
         Span::raw("filar "),
         Span::styled(glyphs.target_sep, app.theme.muted()),
         Span::raw(" "),
-        Span::styled(target, app.theme.user_style()),
     ];
+    let target_span = spans.len();
+    spans.push(Span::styled(target, app.theme.user_style()));
     if let Some((text, style)) = live {
         spans.push(Span::styled(text, style));
     }
@@ -834,8 +835,8 @@ pub(crate) fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
     {
         if let Some(net) = app.net.as_ref() {
             let plain = net_segment_with(net, tags_segment.as_deref(), glyphs, available, false);
-            left_len = left_len - width(spans[3].content.as_ref()) + width(&plain);
-            spans[3] = Span::styled(plain, app.theme.user_style());
+            left_len = left_len - width(spans[target_span].content.as_ref()) + width(&plain);
+            spans[target_span] = Span::styled(plain, app.theme.user_style());
         }
     }
     // Space for the right side is reserved before the padding is computed —
@@ -1312,6 +1313,15 @@ mod tests {
             let row = render_status_row(&mut app, width);
             assert!(row.trim_end().ends_with("Allowlist"), "{width}: {row}");
         }
+        // The full case: Confirming mode and a large session cost, so the
+        // line overflows only because of the details and the fallback runs.
+        app.mode = crate::app::AppMode::Confirming;
+        app.active_session_mut().cost_usd = Some(1000.0);
+        let row = render_status_row(&mut app, 120);
+        assert!(row.contains("$1000.0000"), "{row}");
+        assert!(row.trim_end().ends_with("Allowlist"), "{row}");
+        assert!(!row.contains("C9300-48P"), "the details gave way: {row}");
+        app.mode = crate::app::AppMode::Normal;
         let wide = render_status_row(&mut app, 200);
         assert!(wide.contains("C9300-48P 17.09.04a"), "{wide}");
     }
