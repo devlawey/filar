@@ -220,7 +220,9 @@ impl PromptProfile {
 
     /// Whether `command` changes the device's stored state according to
     /// this profile's [`destructive_patterns`](Self::destructive_patterns).
-    /// An invalid pattern counts as a match (fail closed).
+    /// An invalid pattern counts as a match (fail closed). The patterns are
+    /// compiled on every call: for repeated checks use
+    /// [`PromptExecutor::is_destructive`], which uses the compiled profile.
     pub fn is_destructive(&self, command: &str) -> bool {
         let command = command.trim();
         self.destructive_patterns
@@ -1478,8 +1480,11 @@ impl NetSession {
         };
         let line = format!("{}{}", spec.command, self.profile.line_ending);
         if self.write_by(line.as_bytes(), deadline).await.is_err() {
-            self.dead.store(true, Ordering::Relaxed);
-            return Err(CoreError::Other("could not send the enable command".into()));
+            drop(events);
+            self.close().await;
+            return Err(CoreError::Other(
+                "could not send the enable command; the session was closed".into(),
+            ));
         }
 
         // Either a password prompt or (no password configured) a prompt.
