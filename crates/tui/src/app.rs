@@ -876,6 +876,9 @@ pub struct App {
     /// `!enable` requested in the active network tab (#717); the runner
     /// takes it, looks the secret up and enters privileged mode.
     pub pending_net_enable: bool,
+    /// Tabs that left a network device for a cluster (#717 review): their
+    /// device sessions are closed by the runner.
+    pending_net_releases: Vec<SessionId>,
     /// Cluster connections and namespace discoveries awaiting the runner.
     pub pending_kube_connects: Vec<KubeConnectRequest>,
     /// Pod lists for the pod chooser, consumed by the runner (#565).
@@ -1347,6 +1350,7 @@ impl App {
             winrm_targets: Vec::new(),
             net_targets: Vec::new(),
             pending_net_enable: false,
+            pending_net_releases: Vec::new(),
             pending_kube_connects: Vec::new(),
             pending_kube_pod_lists: Vec::new(),
             pending_kube_pod_connects: Vec::new(),
@@ -3529,6 +3533,9 @@ impl App {
     /// Activate a configured target and ask for its namespace.
     fn activate_kube_target(&mut self, target: filar_core::KubeCluster) {
         let sid = self.active_session().id;
+        // Leaving a network device (#717 review): its session is closed now,
+        // whether the namespace chooser is then confirmed or cancelled.
+        self.leave_net_for_kube(sid);
         let connection_id = self.next_kube_id();
         self.target_name = target.name.clone();
         self.kube = Some(KubeTabState {
@@ -3571,6 +3578,20 @@ impl App {
         }
     }
 
+    /// The tab `sid` moves to a cluster: if it was on a network device,
+    /// drop the device state and queue its session for release (#717
+    /// review). The runner closes it with the next loop.
+    fn leave_net_for_kube(&mut self, sid: SessionId) {
+        if self.net.take().is_some() {
+            self.pending_net_releases.push(sid);
+        }
+    }
+
+    /// Device sessions to close (#717 review), taken by the runner.
+    pub fn take_pending_net_releases(&mut self) -> Vec<SessionId> {
+        std::mem::take(&mut self.pending_net_releases)
+    }
+
     /// Queue a direct cluster connection, replacing any older attempt.
     fn queue_kube_connection(
         &mut self,
@@ -3582,7 +3603,7 @@ impl App {
         self.target_name = target.name.clone();
         self.ssh_info = None;
         self.winrm = None;
-        self.net = None;
+        self.leave_net_for_kube(sid);
         self.cwd = None;
         self.kube = Some(KubeTabState {
             target: target.clone(),

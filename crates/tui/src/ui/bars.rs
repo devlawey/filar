@@ -421,6 +421,19 @@ fn net_segment(
     glyphs: &Glyphs,
     bar_width: usize,
 ) -> String {
+    net_segment_with(net, tags, glyphs, bar_width, true)
+}
+
+/// [`net_segment`], with model and version left out when `details` is
+/// false — the status bar's fallback when the whole line would not fit
+/// (#717 review).
+fn net_segment_with(
+    net: &crate::app::NetTabState,
+    tags: Option<&str>,
+    glyphs: &Glyphs,
+    bar_width: usize,
+    with_details: bool,
+) -> String {
     let dot = glyphs.middle_dot;
     let target = &net.target;
     let endpoint = kube_component(
@@ -451,7 +464,7 @@ fn net_segment(
     };
     let width = |s: &str| unicode_width::UnicodeWidthStr::width(s);
     let fits = width(&head) + width(&details) + width(&tail) + NET_BAR_RESERVE <= bar_width;
-    if fits {
+    if fits && with_details {
         format!("{head}{details}{tail}")
     } else {
         format!("{head}{tail}")
@@ -809,9 +822,22 @@ pub(crate) fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
         spans.push(Span::styled(model, app.theme.dim()));
     }
 
-    let left_len: usize = spans.iter().map(|s| width(s.content.as_ref())).sum();
+    let mut left_len: usize = spans.iter().map(|s| width(s.content.as_ref())).sum();
     let right_len = ctx_segment.as_ref().map_or(0, |s| width(s)) + width(&confirm_text);
     let toast_len = toast_span_text.as_ref().map_or(0, |t| width(t));
+    // A network tab's model and version are optional (#717 review): when
+    // the whole line does not fit, they give way before anything else.
+    if left_len + right_len + toast_len > available
+        && fleet_target.is_none()
+        && app.kube.is_none()
+        && app.winrm.is_none()
+    {
+        if let Some(net) = app.net.as_ref() {
+            let plain = net_segment_with(net, tags_segment.as_deref(), glyphs, available, false);
+            left_len = left_len - width(spans[3].content.as_ref()) + width(&plain);
+            spans[3] = Span::styled(plain, app.theme.user_style());
+        }
+    }
     // Space for the right side is reserved before the padding is computed —
     // otherwise the padding fills the whole line and the trailing spans,
     // pushed afterwards, start at column == width and get clipped by
@@ -1274,6 +1300,20 @@ mod tests {
             let row = render_status_row(&mut app, width);
             assert!(row.trim_end().ends_with(" Always"), "{width}: confirm mode stays: {row}");
         }
+        // The reviewer's second case: a shorter name, no flags, Allowlist.
+        let mut state = app.net.clone().expect("net tab");
+        state.target.name = "core-distribution-xxxxxx".into();
+        state.read_only = false;
+        state.privileged = false;
+        state.target.tags.clear();
+        app.net = Some(state);
+        app.confirm_mode = CommandConfirmMode::Allowlist;
+        for width in [110, 120, 121, 125] {
+            let row = render_status_row(&mut app, width);
+            assert!(row.trim_end().ends_with("Allowlist"), "{width}: {row}");
+        }
+        let wide = render_status_row(&mut app, 200);
+        assert!(wide.contains("C9300-48P 17.09.04a"), "{wide}");
     }
 
     #[test]

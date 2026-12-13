@@ -414,4 +414,22 @@ mod tests {
         assert!(app.agent_running, "the turn keeps running and cancellable");
         assert_eq!(last_system(&app), "enable failed: no secret");
     }
+
+    #[test]
+    fn moving_to_a_cluster_closes_the_device_session_even_from_the_chooser() {
+        let mut app = app_with_net();
+        connected(&mut app, 0);
+        let sid = app.sessions[app.active].id;
+        let cluster = filar_core::KubeCluster {
+            name: "prod-eu".into(),
+            context: "ctx".into(),
+            namespaces: vec!["a".into(), "b".into()],
+            ..Default::default()
+        };
+        // With namespaces the chooser opens and nothing is connected yet.
+        app.activate_kube_target(cluster);
+        assert!(app.net.is_none());
+        assert_eq!(app.take_pending_net_releases(), [sid]);
+        assert!(app.take_pending_net_releases().is_empty(), "released once");
+    }
 }
