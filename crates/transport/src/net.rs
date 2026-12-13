@@ -219,8 +219,11 @@ pub enum ConfigModel {
         leave: String,
     },
     /// Changes apply at once (MikroTik RouterOS), but a *safe mode* can be
-    /// toggled first: if the session drops while it is on, every change made
-    /// in it is undone. Worth mentioning before a risky change.
+    /// toggled first: if the session drops while it is on, the changes made
+    /// in it are undone — within limits: commands that need a reboot (such
+    /// as `reset-configuration`) are not undone, and past 100 changes the
+    /// session leaves safe mode and nothing is undone. Worth mentioning
+    /// before a risky change.
     SafeMode {
         /// Turns safe mode on and off (Ctrl+X, `\u{18}`).
         toggle: String,

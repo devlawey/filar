@@ -15718,9 +15718,10 @@ Option<DeviceInfo { model, version }>`, `identify_command()`.
   запасным вариантом (`d` — выгрузить остальное).
 - Ошибки RouterOS без префикса — перечислены поимённо; неизвестное
   сообщение считается выводом.
-- Деструктивные: `remove`, `disable`, `reboot`, `shutdown`,
+- Деструктивные: `remove`, `disable`, `enable`, `reboot`, `shutdown`,
   `reset-configuration`, `system package downgrade|uninstall`,
-  `routerboard upgrade`, изменения пользователей. Read-only (`print`,
+  `routerboard upgrade`, `/user … set|add`, `/password` — с пробелами или
+  `/` между частями пути (`/system/package/downgrade`). Read-only (`print`,
   `/system resource print`, `/export`) — нет. Read-only каталог и
   объяснение safe mode — #716.
 - Перевод строки `\r\n`.
@@ -15738,3 +15739,10 @@ read-only команды, safe mode, разбор identify, `login_suffix` од�
 документации.
 
 **Дальше.** #716.
+
+Ревью PR #789 (CodeRabbit, round 1): промпт safe mode — `<SAFE>` вместо
+последнего `>` (`[admin@MikroTik] /ip/route<SAFE>`); деструктивные правила
+понимают `/` между частями пути и `enable`; ограничения safe mode
+(команды с перезагрузкой, предел 100 изменений) в доке `SafeMode` и
+PLATFORM_NOTES; live-тест для RouterOS берёт `/system resource print`
+вместо `show version`.

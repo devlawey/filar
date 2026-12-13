@@ -890,12 +890,12 @@ branches:
 
 | | Cisco IOS / IOS-XE | Cisco NX-OS | Juniper Junos | MikroTik RouterOS |
 |---|---|---|---|---|
-| Prompt | `host>` (user), `host#` (privileged), `host(config-if)#` | `host#` only (no user EXEC) | `user@host>` (operational), `user@host#` (configuration) | `[user@identity] >`, `[user@identity] /ip address>` in a menu, `<SAFE>` in safe mode |
+| Prompt | `host>` (user), `host#` (privileged), `host(config-if)#` | `host#` only (no user EXEC) | `user@host>` (operational), `user@host#` (configuration) | `[user@identity] >`, `[user@identity] /ip address>` in a menu; in safe mode `<SAFE>` replaces the final `>` (`[admin@MikroTik] /ip/route<SAFE>`) |
 | Pager off for the session | `terminal length 0` | `terminal length 0` | `set cli screen-length 0` | no command: terminal options in the login name, `admin+ct511w4098h` (no colours, no detection, 511×4098) |
 | Pager marker and erasure | ` --More-- `, erased with backspaces, spaces, backspaces | same as IOS | `---(more 45%)---`, erased with `\r`, spaces, `\r` | `-- [Q quit\|D dump\|down]`, `d` dumps the rest; erased with `\r` |
 | Error lines | `% Invalid input detected…`, `% Ambiguous command…`, `% Incomplete command` | `% Invalid command at '^' marker.` | `syntax error, expecting <command>.`, `error: …`, `unknown command.` | no prefix: `bad command name …`, `no such item`, `input does not match …`, `failure: …` |
 | Privileged mode | `enable` + `Password:` with the enable secret | none (roles) | none (login class) | none (user groups) |
-| Configuration model | running config changes as typed; `write memory` / `copy run start` saves | same as IOS | candidate config: `configure`, edits, `show \| compare`, `commit` | changes apply at once and persist; safe mode (Ctrl+X) undoes them if the session drops |
+| Configuration model | running config changes as typed; `write memory` / `copy run start` saves | same as IOS | candidate config: `configure`, edits, `show \| compare`, `commit` | changes apply at once and persist; safe mode (Ctrl+X) undoes them if the session drops — not commands that need a reboot (`reset-configuration`), and not at all past 100 changes (safe mode ends) |
 | Noise lines | — | — | `{master:0}` before every prompt on multi-RE chassis (stripped) | — |
 | Command echo | the command | the command | the command plus a trailing space | the command |
 | Line ending | `\n` | `\n` | `\n` | `\r\n` |
@@ -915,8 +915,10 @@ Consequences worth knowing:
 - Privileged mode is entered only through `PromptExecutor::enable`, on an
   explicit user action. A reconnect starts unprivileged again.
 - RouterOS: a change is saved the moment it is typed, there is no separate
-  save step. `remove`, `disable`, `reboot`, `shutdown`,
-  `reset-configuration` and package downgrades are flagged destructive;
+  save step. `remove`, `disable`, `enable`, `reboot`, `shutdown`,
+  `reset-configuration`, package downgrades and user/password changes are
+  flagged destructive, with spaces or slashes between path components
+  (`/system/package/downgrade`);
   safe mode is worth mentioning before any change (#716 explains it).
   RouterOS error lines have no common prefix, so the error heuristic lists
   them one by one; an unlisted message counts as output.

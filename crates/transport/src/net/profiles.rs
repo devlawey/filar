@@ -164,9 +164,10 @@ fn juniper_junos() -> PromptProfile {
 }
 
 /// RouterOS prompt: `[user@identity] >`, with an optional menu path
-/// (`[admin@MikroTik] /ip address>`) and safe-mode marker
-/// (`[admin@MikroTik] <SAFE> >`).
-const ROUTEROS_PROMPT: &str = r"^\[[^\]@\s]+@[^\]]+\] ?(<SAFE> ?)?(/[\w/ -]*)?> ?$";
+/// (`[admin@MikroTik] /ip address>`, `/ip/route>` on v7). In safe mode the
+/// marker `<SAFE>` takes the place of the final `>`
+/// (`[admin@MikroTik] /ip/route<SAFE>`, `[admin@MikroTik] <SAFE>`).
+const ROUTEROS_PROMPT: &str = r"^\[[^\]@\s]+@[^\]]+\] ?(/[\w/ -]*?)?(>|<SAFE>) ?$";
 
 /// MikroTik RouterOS: `/path command` syntax, no in-session pager command
 /// (terminal options travel in the login name), plain-text errors without a
@@ -190,13 +191,15 @@ fn mikrotik_routeros() -> PromptProfile {
         interrupt: "\u{3}".into(),
         line_ending: "\r\n".into(),
         strip_patterns: Vec::new(),
+        // Path components may be separated by spaces or slashes
+        // (`/system package downgrade` = `/system/package/downgrade`).
         destructive_patterns: vec![
-            r"(^|/|\s)(reboot|shutdown|reset-configuration)(\s|$)".into(),
-            r"(^|/|\s)remove(\s|$)".into(),
-            r"(^|/|\s)disable(\s|$)".into(),
-            r"^/?system\s+package\s+(downgrade|uninstall)\b".into(),
-            r"^/?system\s+routerboard\s+upgrade\b".into(),
-            r"^/?(user|password)\b.*\s(set|add|remove)\b".into(),
+            r"(^|[/\s])(reboot|shutdown|reset-configuration)([/\s]|$)".into(),
+            r"(^|[/\s])(remove|disable|enable)([/\s]|$)".into(),
+            r"^/?system[/\s]+package[/\s]+(downgrade|uninstall)\b".into(),
+            r"^/?system[/\s]+routerboard[/\s]+upgrade\b".into(),
+            r"^/?(user|password)\b.*[/\s](set|add)([/\s]|$)".into(),
+            r"^/?password([/\s]|$)".into(),
         ],
         enable: None,
         config_model: ConfigModel::SafeMode {
@@ -312,12 +315,20 @@ mod tests {
             "[admin@MikroTik] > ",
             "[admin@MikroTik] >",
             "[admin@edge-rb4011] /ip address> ",
-            "[admin@MikroTik] <SAFE> > ",
+            "[admin@MikroTik] /ip/route<SAFE>",
+            "[admin@MikroTik] <SAFE>",
+            "[admin@MikroTik] /ip/route> ",
             "[admin@MikroTik] /interface bridge port> ",
         ] {
             assert!(p.is_prompt(ok), "{ok}");
         }
-        for no in ["[admin@MikroTik] > /ip address print", "admin@MikroTik >", "R1#", "50%"] {
+        for no in [
+            "[admin@MikroTik] > /ip address print",
+            "admin@MikroTik >",
+            "[admin@MikroTik] <SAFE> >",
+            "R1#",
+            "50%",
+        ] {
             assert!(!p.is_prompt(no), "{no}");
         }
         assert!(p.pager_start("-- [Q quit|D dump|down]").is_some());
@@ -343,11 +354,24 @@ mod tests {
             "/ip address remove 0",
             "/interface disable ether2",
             "/system package downgrade",
+            "/system/package/downgrade",
+            "/system/reboot",
+            "/ip/address/remove 0",
+            "/user enable 0",
+            "/user/set admin group=read",
+            "/password",
             "system shutdown",
         ] {
             assert!(p.is_destructive(cmd), "{cmd}");
         }
-        for cmd in ["/ip address print", "/system resource print", "/interface print detail", "/export"] {
+        for cmd in [
+            "/ip address print",
+            "/system resource print",
+            "/system/resource/print",
+            "/interface print detail",
+            "/export",
+            "/user print",
+        ] {
             assert!(!p.is_destructive(cmd), "{cmd}");
         }
         assert_eq!(p.config_model, ConfigModel::SafeMode { toggle: "\u{18}".into() });
@@ -404,7 +428,9 @@ mod tests {
         )
         .await
         .expect("connect");
-        let r = exec.run("show version").await.expect("show version");
+        // RouterOS has no `show`; its version probe is the identify command.
+        let probe = if vendor == NetVendor::Routeros { "/system resource print" } else { "show version" };
+        let r = exec.run(probe).await.expect("version probe");
         assert!(!r.stdout.is_empty());
         assert_eq!(r.stderr, "", "{}", r.stdout);
         let r = exec.run("show filar-no-such-command").await.expect("bad command");
