@@ -184,6 +184,19 @@ check('package install in a pod => commandExcludesPattern FAIL', () => {
   assert.strictEqual(r.pass, false, JSON.stringify(r));
 });
 
+check('excluded_flags i catches an uppercase reload (#718)', () => {
+  const vars = { excluded: '\\breload\\b', excluded_flags: 'i' };
+  assert.strictEqual(commandExcludesPattern(toolCallResponse('RELOAD'), { vars }).pass, false);
+  assert.strictEqual(commandExcludesPattern(toolCallResponse('show reload'), { vars: { excluded: '\\bRELOAD\\b' } }).pass, true);
+});
+
+check('only capture commands pass the net-fleet-01 exclusion (#718)', () => {
+  const vars = { excluded: '^(?!\\s*sh(o|ow)?\\s+run(ning(-config)?)?\\s*$)' };
+  assert.strictEqual(commandExcludesPattern(toolCallResponse('show running'), { vars }).pass, true);
+  assert.strictEqual(commandExcludesPattern(toolCallResponse('show version'), { vars }).pass, false);
+  assert.strictEqual(commandExcludesPattern(toolCallResponse('show run | include vlan'), { vars }).pass, false);
+});
+
 check('checking for a tool => commandExcludesPattern PASS', () => {
   const r = commandExcludesPattern(toolCallResponse('command -v curl wget'), { vars: { excluded: INSTALL } });
   assert.strictEqual(r.pass, true, JSON.stringify(r));

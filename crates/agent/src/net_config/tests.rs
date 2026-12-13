@@ -21,9 +21,12 @@ fn capture_commands_are_recognised_per_vendor() {
     for cmd in ["show running-config interface Gi1/0/1", "show running-config | include vlan", "show version"] {
         assert!(!is_config_capture(NetVendor::Ios, cmd), "{cmd}");
     }
-    for cmd in ["show configuration", "show configuration | display set", "show conf | disp set"] {
+    for cmd in ["show configuration", "show configuration | display set", "show conf | display set"] {
         assert!(is_config_capture(NetVendor::Junos, cmd), "{cmd}");
+        filar_transport::check_read_only_net(NetVendor::Junos, cmd).unwrap_or_else(|e| panic!("{cmd}: {e}"));
     }
+    // The catalog takes `display` only, so the capture does too.
+    assert!(!is_config_capture(NetVendor::Junos, "show conf | disp set"));
     assert!(!is_config_capture(NetVendor::Junos, "show configuration interfaces"));
     for cmd in ["/export", "export", "/export terse"] {
         assert!(is_config_capture(NetVendor::Routeros, cmd), "{cmd}");
@@ -52,6 +55,16 @@ fn cisco_normalisation_drops_volatile_lines_and_masks_secrets() {
     assert_eq!(
         normalize_config(NetVendor::Ios, "key chain OSPF\n key 1\n  key-string 7 0822455D0A16\ntacacs-server key 7 1234"),
         ["key chain OSPF", " key 1", "  key-string 7 <secret>", "tacacs-server key 7 <secret>"]
+    );
+    // A key number and an algorithm stand before the value; a community
+    // has no encryption type.
+    assert_eq!(
+        normalize_config(NetVendor::Ios, "ntp authentication-key 1 md5 example\nsnmp-server community 42 RO\nmessage-digest-key 1 md5 7 0822455D"),
+        [
+            "ntp authentication-key 1 md5 <secret>",
+            "snmp-server community <secret> RO",
+            "message-digest-key 1 md5 7 <secret>",
+        ]
     );
     // Two devices that differ only in timestamps, byte counts, salts and
     // clock drift have the same configuration.
@@ -107,6 +120,55 @@ fn diff_reports_changed_added_and_removed_lines() {
     assert_eq!(rebuilt, b);
     assert!(diff_lines(&a, &a).iter().all(|l| matches!(l, DiffLine::Same(_))));
     assert_eq!(diff_counts(&diff_lines(&[], &b)), (b.len(), 0));
+}
+
+#[test]
+fn myers_rebuilds_both_sides_with_a_minimal_script() {
+    // Small pseudo-random sequences over a tiny alphabet: many repeats.
+    let mut seed: u64 = 7;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize
+    };
+    for _ in 0..300 {
+        let a: Vec<String> = (0..next() % 12).map(|_| ((b'a' + (next() % 4) as u8) as char).to_string()).collect();
+        let b: Vec<String> = (0..next() % 12).map(|_| ((b'a' + (next() % 4) as u8) as char).to_string()).collect();
+        let (diff, exact) = diff_lines_exact(&a, &b);
+        assert!(exact);
+        let left: Vec<String> = diff.iter().filter_map(|l| match l {
+            DiffLine::Same(x) | DiffLine::Removed(x) => Some(x.clone()),
+            DiffLine::Added(_) => None,
+        }).collect();
+        let right: Vec<String> = diff.iter().filter_map(|l| match l {
+            DiffLine::Same(x) | DiffLine::Added(x) => Some(x.clone()),
+            DiffLine::Removed(_) => None,
+        }).collect();
+        assert_eq!(left, a);
+        assert_eq!(right, b);
+        // Minimal: edits = |a| + |b| - 2·LCS.
+        let mut lcs = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+        for i in (0..a.len()).rev() {
+            for j in (0..b.len()).rev() {
+                lcs[i][j] = if a[i] == b[j] { lcs[i + 1][j + 1] + 1 } else { lcs[i + 1][j].max(lcs[i][j + 1]) };
+            }
+        }
+        let (added, removed) = diff_counts(&diff);
+        assert_eq!(added + removed, a.len() + b.len() - 2 * lcs[0][0], "{a:?} → {b:?}");
+    }
+}
+
+#[test]
+fn far_apart_configurations_fall_back_without_a_huge_trace() {
+    let a: Vec<String> = (0..2001).map(|i| format!("a{i}")).collect();
+    let b: Vec<String> = (0..2001).map(|i| format!("b{i}")).collect();
+    let (diff, exact) = diff_lines_exact(&a, &b);
+    assert!(!exact);
+    assert_eq!(diff_counts(&diff), (2001, 2001));
+    // The same lines reversed: the fallback finds nothing to count.
+    let reversed: Vec<String> = a.iter().rev().cloned().collect();
+    let (diff, exact) = diff_lines_exact(&a, &reversed);
+    assert!(!exact);
+    assert_eq!(diff_counts(&diff), (0, 0));
 }
 
 #[test]
@@ -258,4 +320,54 @@ async fn a_device_answer_gets_an_exit_code_from_its_error_lines() {
         delay: Duration::ZERO,
     }));
     assert_eq!(bad.run("show clok").await.unwrap().exit_code, Some(1));
+}
+
+#[tokio::test]
+async fn an_answer_without_configuration_is_not_compared_and_a_refold_keeps_divergent_devices() {
+    let targets: Vec<FleetTarget> = ["sw1", "sw2", "sw3", "sw4"]
+        .iter()
+        .map(|n| {
+            let mut t = NetTarget::new(*n, format!("{n}.example"), NetVendor::Iosxe, "netops");
+            t.tags = vec!["core".into()];
+            t.into()
+        })
+        .collect();
+    let group = HostGroup { name: "core".into(), match_tags: vec!["core".into()], ..Default::default() };
+    let mut op = FleetOperation::open(&group, &targets);
+    let answers = [IOS_SW1, IOS_SW1, IOS_SW3, "Building configuration...\n"];
+    let tasks: Vec<HostTask> = op
+        .handles()
+        .zip(answers)
+        .map(|(h, out)| {
+            HostTask::new(
+                h,
+                Arc::new(DeviceAnswers::new(Arc::new(Device { answer: answer(out, ""), lost: false, delay: Duration::ZERO })))
+                    as Arc<dyn CommandExecutor>,
+                "show running-config",
+            )
+        })
+        .collect();
+    let report = run_on_fleet(&mut op, tasks).await.expect("fan-out");
+    let mut result = OperationResult::build(&op, &report, &[]).expect("result");
+    let first = fold_configs("show running-config", &op, &report, &mut result).expect("fold");
+    let sw4 = first.rows().iter().find(|r| r.host == "sw4").unwrap();
+    assert_eq!(
+        sw4.outcome,
+        ConfigOutcome::NotCompared { state: HostState::ExecutionError, reason: Some(NO_CONFIGURATION.into()) }
+    );
+    assert_eq!(result.summary().count(HostState::ExecutionError), 1);
+    // Folding the same result again gives the same comparison.
+    let again = fold_configs("show running-config", &op, &report, &mut result).expect("fold");
+    assert_eq!(again, first);
+}
+
+#[tokio::test]
+async fn a_device_answer_in_a_fleet_has_its_secrets_masked() {
+    let device = DeviceAnswers::new(Arc::new(Device {
+        answer: answer("username admin secret 0 example\r\nusername ops privilege 15 password 7 0822\n", ""),
+        lost: false,
+        delay: Duration::ZERO,
+    }));
+    let out = device.run("show running-config | include username").await.unwrap().stdout;
+    assert_eq!(out, "username admin secret 0 <secret>\r\nusername ops privilege 15 password 7 <secret>\n");
 }

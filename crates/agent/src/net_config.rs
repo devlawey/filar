@@ -91,7 +91,7 @@ pub fn is_config_capture(vendor: NetVendor, command: &str) -> bool {
             [show, conf, "|", display, set] => {
                 is_prefix(show, "show", 2)
                     && is_prefix(conf, "configuration", 4)
-                    && is_prefix(display, "display", 4)
+                    && *display == "display"
                     && *set == "set"
             }
             _ => false,
@@ -205,7 +205,11 @@ fn mask_secrets(line: &str) -> String {
     let (indent, body) = line.split_at(indent_len);
     let words: Vec<&str> = body.split(' ').collect();
     let mut out: Vec<String> = Vec::with_capacity(words.len());
-    let mut mask_next = false;
+    // The keyword whose value comes next, and what may still stand before
+    // the value: one encryption type, one algorithm name.
+    let mut pending: Option<&str> = None;
+    let mut type_seen = false;
+    let mut algorithm_seen = false;
     let mut quoted = false;
     for word in words {
         if quoted {
@@ -215,15 +219,28 @@ fn mask_secrets(line: &str) -> String {
             }
             continue;
         }
-        if mask_next {
-            if word.chars().all(|c| c.is_ascii_digit()) && !word.is_empty() && word.len() <= 2 {
-                // The encryption type (`secret 9 …`, `password 7 …`).
+        if let Some(keyword) = pending {
+            let is_type = !type_seen
+                && TYPED_SECRET_KEYWORDS.contains(&keyword)
+                && !word.is_empty()
+                && word.len() <= 2
+                && word.chars().all(|c| c.is_ascii_digit());
+            if is_type {
+                // The encryption type (`secret 9 …`, `password 7 …`), or a
+                // key number (`authentication-key 1 …`).
+                type_seen = true;
                 out.push(word.to_string());
                 continue;
             }
-            mask_next = false;
+            if !algorithm_seen && AUTH_ALGORITHMS.contains(&word) {
+                // `ntp authentication-key 1 md5 VALUE`.
+                algorithm_seen = true;
+                out.push(word.to_string());
+                continue;
+            }
+            pending = None;
             // `key chain NAME` names a key chain; it is not a key.
-            if word == "chain" {
+            if keyword == "key" && word == "chain" {
                 out.push(word.to_string());
                 continue;
             }
@@ -239,13 +256,33 @@ fn mask_secrets(line: &str) -> String {
                 continue;
             }
         }
-        if SECRET_KEYWORDS.contains(&word.trim_end_matches(';')) && !word.ends_with(';') {
-            mask_next = true;
+        if SECRET_KEYWORDS.contains(&word) {
+            pending = SECRET_KEYWORDS.iter().copied().find(|k| *k == word);
+            type_seen = false;
+            algorithm_seen = word == "md5";
         }
         out.push(word.to_string());
     }
     format!("{indent}{}", out.join(" "))
 }
+
+/// Secret keywords that may be followed by a numeric encryption type or key
+/// number before the value. `community` is not one: `community 42` is the
+/// community `42`.
+const TYPED_SECRET_KEYWORDS: &[&str] = &[
+    "secret",
+    "password",
+    "key",
+    "key-string",
+    "authentication-key",
+    "md5",
+];
+
+/// Algorithm names that may stand between a secret keyword and its value.
+const AUTH_ALGORITHMS: &[&str] = &[
+    "md5", "sha1", "sha256", "sha384", "sha512", "hmac-md5", "hmac-sha1", "hmac-sha-1", "hmac-sha256",
+    "hmac-sha-256",
+];
 
 // ---------------------------------------------------------------------------
 // Diff
@@ -264,27 +301,44 @@ pub enum DiffLine {
 
 /// Edit distance above which the exact diff gives way to a set difference:
 /// two configurations that far apart are not one device drifting from the
-/// other, and the exact diff would cost time and memory for nothing.
-const MAX_EXACT_EDITS: usize = 4000;
+/// other. The search keeps, per edit step `d`, only the `2d + 1` diagonals
+/// it can reach, as `i32`: about `4 · D²` bytes, 16 MiB at this bound
+/// (#718 review), whatever the configurations' length.
+const MAX_EXACT_EDITS: usize = 2000;
 
 /// A line diff turning `reference` into `other` (Myers, shortest edit
 /// script). Past [`MAX_EXACT_EDITS`] edits it degrades to "the lines only
-/// in one of them", in their own order.
+/// in one of them", in their own order — see [`diff_lines_exact`].
 pub fn diff_lines(reference: &[String], other: &[String]) -> Vec<DiffLine> {
-    myers(reference, other).unwrap_or_else(|| set_difference(reference, other))
+    diff_lines_exact(reference, other).0
+}
+
+/// [`diff_lines`], and whether the diff is exact (`false`: the set
+/// difference stood in, so line order was not compared).
+pub fn diff_lines_exact(reference: &[String], other: &[String]) -> (Vec<DiffLine>, bool) {
+    match myers(reference, other) {
+        Some(diff) => (diff, true),
+        None => (set_difference(reference, other), false),
+    }
 }
 
 fn myers(a: &[String], b: &[String]) -> Option<Vec<DiffLine>> {
-    let n = a.len() as isize;
-    let m = b.len() as isize;
-    let max = (a.len() + b.len()).min(MAX_EXACT_EDITS) as isize;
+    let n = a.len() as i64;
+    let m = b.len() as i64;
+    let max = (a.len() + b.len()).min(MAX_EXACT_EDITS) as i64;
+    // `v[k]` for the current step, indexed by `k + offset`.
     let offset = max + 1;
-    let width = (2 * max + 3) as usize;
-    let mut v = vec![0isize; width];
-    let mut trace: Vec<Vec<isize>> = Vec::new();
+    let mut v = vec![0i64; (2 * max + 3) as usize];
+    // trace[d] = v[-d ..= d] as it stood at the start of step d.
+    let mut trace: Vec<Vec<i32>> = Vec::new();
     let mut found = false;
     'outer: for d in 0..=max {
-        trace.push(v.clone());
+        trace.push(
+            v[(offset - d) as usize..=(offset + d) as usize]
+                .iter()
+                .map(|x| *x as i32)
+                .collect(),
+        );
         let mut k = -d;
         while k <= d {
             let idx = (k + offset) as usize;
@@ -309,21 +363,24 @@ fn myers(a: &[String], b: &[String]) -> Option<Vec<DiffLine>> {
     if !found {
         return None;
     }
-    // Walk back through the trace.
+    // Walk back: step d started from what trace[d] holds.
+    let at = |d: i64, k: i64| -> i64 { trace[d as usize][(k + d) as usize] as i64 };
     let mut out = Vec::new();
     let (mut x, mut y) = (n, m);
-    for d in (0..trace.len() as isize).rev() {
-        let v = &trace[d as usize];
+    for d in (0..trace.len() as i64).rev() {
         let k = x - y;
-        let idx = |k: isize| (k + offset) as usize;
-        let prev_k = if k == -d || (k != d && v[idx(k - 1)] < v[idx(k + 1)]) {
-            k + 1
+        let (prev_x, prev_y) = if d == 0 {
+            (0, 0)
         } else {
-            k - 1
+            let prev_k = if k == -d || (k != d && at(d, k - 1) < at(d, k + 1)) {
+                k + 1
+            } else {
+                k - 1
+            };
+            let prev_x = at(d, prev_k);
+            (prev_x, prev_x - prev_k)
         };
-        let prev_x = if d == 0 { 0 } else { v[idx(prev_k)] };
-        let prev_y = prev_x - prev_k;
-        while x > prev_x.max(0) && y > prev_y.max(0) {
+        while x > prev_x && y > prev_y {
             x -= 1;
             y -= 1;
             out.push(DiffLine::Same(a[x as usize].clone()));
@@ -338,11 +395,6 @@ fn myers(a: &[String], b: &[String]) -> Option<Vec<DiffLine>> {
             x -= 1;
             out.push(DiffLine::Removed(a[x as usize].clone()));
         }
-    }
-    while x > 0 && y > 0 {
-        x -= 1;
-        y -= 1;
-        out.push(DiffLine::Same(a[x as usize].clone()));
     }
     out.reverse();
     Some(out)
@@ -473,6 +525,10 @@ pub struct ConfigRow {
     pub diff: Option<String>,
     /// Lines in its normalised configuration, when it has one.
     pub lines: Option<usize>,
+    /// For a differing device: whether the diff is exact. `false` when the
+    /// configurations were too far apart and only the lines found in one
+    /// of them are counted — line order is then not compared.
+    pub exact: bool,
 }
 
 /// A configuration comparison across a fleet of network devices.
@@ -637,6 +693,17 @@ impl fmt::Display for ConfigFold {
         for row in &self.rows {
             match &row.outcome {
                 ConfigOutcome::Reference => {}
+                ConfigOutcome::Differs { added: 0, removed: 0 } if !row.exact => writeln!(
+                    f,
+                    "  {}: differs from the reference only in the order of its lines",
+                    row.host
+                )?,
+                ConfigOutcome::Differs { added, removed } if !row.exact => writeln!(
+                    f,
+                    "  {}: differs from the reference: +{added} / -{removed} lines (approximate: \
+                     too many changes for an exact diff)",
+                    row.host
+                )?,
                 ConfigOutcome::Differs { added, removed } => writeln!(
                     f,
                     "  {}: differs from the reference: +{added} / -{removed} lines",
@@ -654,6 +721,22 @@ impl fmt::Display for ConfigFold {
              not here."
         )
     }
+}
+
+/// Shown for a device whose answer had no configuration lines.
+const NO_CONFIGURATION: &str = "no configuration in the answer";
+/// Heads an approximate diff.
+const APPROXIMATE: &str =
+    "  (too many changes for an exact diff: lines found in only one of the two, order not compared)";
+/// The whole diff when the same lines stand in another order.
+const ORDER_ONLY: &str =
+    "  (the same lines in a different order; too many changes for an exact diff)";
+
+/// Whether a capture answer on `vendor` holds no configuration at all — only
+/// what the device prints around it. A RouterOS export of a reset device
+/// can be empty; a Cisco or Junos configuration never is.
+fn lacks_configuration(vendor: NetVendor, stdout: &str) -> bool {
+    vendor != NetVendor::Routeros && normalize_config(vendor, stdout).is_empty()
 }
 
 /// Fold the answers of a configuration capture: group the devices by
@@ -684,7 +767,11 @@ pub fn fold_configs(
             _ => None,
         };
         match (state, run, vendor) {
-            (HostState::Success, Some(HostRun::Answered(answer)), Some(vendor)) => {
+            // `Divergent` too: a result folded before keeps its answer
+            // (#718 review).
+            (HostState::Success | HostState::Divergent, Some(HostRun::Answered(answer)), Some(vendor))
+                if !lacks_configuration(vendor, &answer.stdout) =>
+            {
                 captured.push(Captured {
                     handle,
                     host: host.clone(),
@@ -692,15 +779,34 @@ pub fn fold_configs(
                 });
                 rows.push((
                     handle,
-                    ConfigRow { host, outcome: ConfigOutcome::Reference, diff: None, lines: None },
+                    ConfigRow { host, outcome: ConfigOutcome::Reference, diff: None, lines: None, exact: true },
                 ));
             }
-            (state, run, _) => {
-                let reason = match (state, run) {
-                    (HostState::ExecutionError, Some(HostRun::Answered(answer))) => {
-                        Failure::of(answer).reason
+            (state, run, vendor_of) => {
+                // Also on a refold, where the first fold made it an error.
+                let empty = matches!(
+                    state,
+                    HostState::Success | HostState::Divergent | HostState::ExecutionError
+                ) && match (vendor_of, run) {
+                    (Some(vendor), Some(HostRun::Answered(answer))) => {
+                        answer.stderr.trim().is_empty() && lacks_configuration(vendor, &answer.stdout)
                     }
-                    _ => None,
+                    _ => false,
+                };
+                let (state, reason) = if empty {
+                    // An answer with no configuration in it (only the echo
+                    // and the prompt): no data, not an empty configuration
+                    // that would match another such answer (#718 review).
+                    result.reclassify_answer(handle, HostState::ExecutionError);
+                    (HostState::ExecutionError, Some(NO_CONFIGURATION.to_string()))
+                } else {
+                    let reason = match (state, run) {
+                        (HostState::ExecutionError, Some(HostRun::Answered(answer))) => {
+                            Failure::of(answer).reason
+                        }
+                        _ => None,
+                    };
+                    (state, reason)
                 };
                 // A member that is not a network device answered a command
                 // it should never have been asked; it has no configuration
@@ -717,6 +823,7 @@ pub fn fold_configs(
                         outcome: ConfigOutcome::NotCompared { state, reason },
                         diff: None,
                         lines: None,
+                        exact: true,
                     },
                 ));
             }
@@ -742,21 +849,27 @@ pub fn fold_configs(
     if let Some(r) = reference {
         let (ref_lines, ref_members) = &groups[r];
         for (gi, (lines, members)) in groups.iter().enumerate() {
-            let diff = (gi != r).then(|| diff_lines(ref_lines, lines));
+            let diff = (gi != r).then(|| diff_lines_exact(ref_lines, lines));
             for &m in members {
                 let c = &captured[m];
-                let row = rows
-                    .iter_mut()
-                    .find(|(h, _)| *h == c.handle)
-                    .map(|(_, row)| row)
-                    .expect("every captured device has a row");
+                let Some(row) = rows.iter_mut().find(|(h, _)| *h == c.handle).map(|(_, row)| row)
+                else {
+                    continue;
+                };
                 row.lines = Some(c.lines.len());
                 match &diff {
                     None => row.outcome = ConfigOutcome::Reference,
-                    Some(diff) => {
+                    Some((diff, exact)) => {
                         let (added, removed) = diff_counts(diff);
                         row.outcome = ConfigOutcome::Differs { added, removed };
-                        row.diff = Some(render_diff(diff));
+                        row.exact = *exact;
+                        row.diff = Some(if *exact {
+                            render_diff(diff)
+                        } else if added == 0 && removed == 0 {
+                            ORDER_ONLY.to_string()
+                        } else {
+                            format!("{APPROXIMATE}\n{}", render_diff(diff))
+                        });
                         result.mark_divergent(c.handle);
                     }
                 }
@@ -777,14 +890,29 @@ pub fn fold_configs(
 // Device answers in a fleet
 // ---------------------------------------------------------------------------
 
+/// `text` with every line's secret values masked ([`mask_secrets`]),
+/// line breaks kept.
+fn mask_output(text: &str) -> String {
+    text.split('\n')
+        .map(|line| {
+            let (body, cr) = match line.strip_suffix('\r') {
+                Some(body) => (body, "\r"),
+                None => (line, ""),
+            };
+            format!("{}{cr}", mask_secrets(body))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// A network device's executor as a fleet member (#718).
 ///
 /// A device has no exit code (`PromptExecutor` reports `None`), and the
 /// fleet reads `None` as a command that ended abnormally. This wrapper
 /// gives the fleet what it expects: `0` for a clean answer, `1` when the
 /// device printed an error line (which `PromptExecutor` puts on stderr).
-/// Nothing else changes; the command and the output pass through as they
-/// are.
+/// Secret values in the output are masked as [`SECRET_MASK`]; the command
+/// passes through as it is.
 pub struct DeviceAnswers(Arc<dyn CommandExecutor>);
 
 impl DeviceAnswers {
@@ -801,6 +929,12 @@ impl CommandExecutor for DeviceAnswers {
         if result.exit_code.is_none() {
             result.exit_code = Some(if result.stderr.trim().is_empty() { 0 } else { 1 });
         }
+        // Secret values never leave a fleet member (#718 review): a filtered
+        // read (`show running-config | include username`) is short enough
+        // for the ordinary fold to quote to the model, and every answer
+        // reaches the side panel.
+        result.stdout = mask_output(&result.stdout);
+        result.stderr = mask_output(&result.stderr);
         Ok(result)
     }
 

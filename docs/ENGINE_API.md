@@ -695,12 +695,18 @@ only from the store under `net_target:<name>`
 (`MissingCredentials::PasswordSourceNotForFleet` for `env` /
 `secret_provider`). `HostState::AuthRejected` (from
 `filar_transport::is_auth_rejected`) is apart from `NoContact` and not
-retried. `FleetExecutor` holds every member to its own catalog
-(`fleet_exec::member_catalog`; refused members are `NotApplicable`) and
-answers a capture command of an all-device fleet with
-`net_config::fold_configs` — `ConfigFold`'s `Display` (counts) for the
-model, `FleetView::config_diff` for the UI. `net_config::DeviceAnswers`
-gives a device executor an exit code from its error lines.
+retried within the same command (#429) — the next command that applies to
+the device connects again. A device command's own timeout
+(`is_device_timeout`) is `TimedOut`. `fleet_exec::applicable_members`
+decides who a command goes to: for a capture command
+(`is_capture_for_fleet`) only the devices whose vendor takes it, otherwise
+each member by its own catalog (`member_catalog`); the others are
+`NotApplicable`, are not connected for it and are left out of the radius
+(`applicable_radius`). A capture is folded by `net_config::fold_configs` —
+`ConfigFold`'s `Display` (counts) for the model, `FleetView::config_diff`
+for the UI; a nonzero exit when nothing was compared.
+`net_config::DeviceAnswers` gives a device executor an exit code from its
+error lines and masks secret values in its output.
 `AgentBuilder::net_fleet_mode(info, vendors)` and `fleet_catalogs(..)`;
 `fleet_gate::fleet_gate_over(command, ctx, catalogs)`.
 

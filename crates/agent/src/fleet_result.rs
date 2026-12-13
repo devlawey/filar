@@ -154,6 +154,9 @@ impl HostState {
             HostRun::Failed(error) if filar_transport::is_auth_rejected(error) => {
                 Self::AuthRejected
             }
+            // A device command's own timeout is a timeout (#718 review),
+            // whichever deadline expired first.
+            HostRun::Failed(error) if filar_transport::is_device_timeout(error) => Self::TimedOut,
             HostRun::Failed(error) => {
                 if is_connection_lost(error) {
                     Self::NoContact
@@ -732,6 +735,17 @@ mod tests {
             HostState::ExecutionError,
             "a failure that is not loss of contact is not 'no contact'"
         );
+    }
+
+    #[test]
+    fn a_device_timeout_and_a_refused_login_are_their_own_states() {
+        let timeout = HostRun::Failed(CoreError::Other(
+            "timeout waiting for the device prompt after 1.0s; the command was interrupted".into(),
+        ));
+        assert_eq!(HostState::from_run(&timeout), HostState::TimedOut);
+        let refused = HostRun::Failed(CoreError::ConnectionLost("password authentication rejected".into()));
+        assert_eq!(HostState::from_run(&refused), HostState::AuthRejected);
+        assert!(!HostState::AuthRejected.worth_retrying());
     }
 
     #[test]

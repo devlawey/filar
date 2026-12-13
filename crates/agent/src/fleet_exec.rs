@@ -244,7 +244,10 @@ impl FleetExecutor {
     /// ones, fresh connections for the others. A host that cannot be
     /// connected gets a stand-in that reports the connection error, so it
     /// lands in the summary as "no contact".
-    async fn executors(&self) -> Vec<Option<Arc<dyn CommandExecutor>>> {
+    ///
+    /// Only members in `asked` are connected (#718 review): a member the
+    /// command does not apply to is never logged into for it.
+    async fn executors(&self, asked: &[bool]) -> Vec<Option<Arc<dyn CommandExecutor>>> {
         let cached = self.hosts.lock().await.clone();
         let limit = self.fleet.max_parallel().max(1) as usize;
         let deadline = self.fleet.per_host_timeout();
@@ -253,7 +256,7 @@ impl FleetExecutor {
             cached
                 .iter()
                 .enumerate()
-                .filter(|(_, slot)| slot.is_none())
+                .filter(|(i, slot)| slot.is_none() && asked.get(*i).copied().unwrap_or(false))
                 .map(|(i, _)| i)
                 .filter_map(|i| self.credentials.ready(i).map(|t| (i, t.clone())))
                 .collect::<Vec<_>>(),
@@ -342,17 +345,10 @@ impl FleetExecutor {
     /// [`run_file_check`](Self::run_file_check), which differ only in how
     /// they fold.
     async fn operate(&self, command: &str) -> Result<Operated<'_>> {
-        // Each member is held to its own read-only catalog (#718): the
-        // shell's for a host, its vendor's for a network device. A member
-        // whose catalog does not take the command is not applicable to it —
-        // `uname` means nothing to a switch — and is not asked; a command no
-        // member's catalog takes is refused before anyone is contacted.
-        let applicable: Vec<bool> = self
-            .fleet
-            .members()
-            .iter()
-            .map(|m| member_catalog(m.target()).check(command).is_ok())
-            .collect();
+        // Who the command applies to (#718): see `applicable_members`. A
+        // command that applies to nobody is refused before anyone is
+        // contacted.
+        let applicable = applicable_members(&self.fleet, command);
         if !applicable.iter().any(|ok| *ok) {
             let reason = self
                 .fleet
@@ -380,10 +376,11 @@ impl FleetExecutor {
                 .map(|i| {
                     self.credentials
                         .ready(i)
+                        .filter(|_| applicable[i])
                         .map(|_| Arc::new(Unreachable(String::new())) as Arc<dyn CommandExecutor>)
                 })
                 .collect(),
-            executors = self.executors() => executors,
+            executors = self.executors(&applicable) => executors,
         };
         let handles: Vec<_> = op.handles().collect();
         let mut tasks = Vec::new();
@@ -467,17 +464,10 @@ impl FleetExecutor {
 }
 
 impl FleetExecutor {
-    /// Whether `command` captures the configuration of every member (#718):
-    /// the fleet is made of network devices only, and the command is each
-    /// one's vendor capture command ([`crate::net_config::is_config_capture`]).
+    /// Whether `command` is a configuration capture for this fleet (#718):
+    /// see [`is_capture_for_fleet`].
     fn is_config_capture(&self, command: &str) -> bool {
-        let members = self.fleet.members();
-        !members.is_empty()
-            && members.iter().all(|m| {
-                m.target()
-                    .as_net()
-                    .is_some_and(|n| crate::net_config::is_config_capture(n.target.vendor, command))
-            })
+        is_capture_for_fleet(&self.fleet, command)
     }
 
     /// Ask every device for its configuration and compare them (#718).
@@ -493,14 +483,72 @@ impl FleetExecutor {
         if let Some(observer) = &self.observer {
             observer(FleetView::config_comparison(&done.op, self.source, &fold, &summary));
         }
+        // Nothing compared (every device failed or printed an error) is a
+        // failure too, for a caller reading only the exit code (#718 review).
+        let compared = !fold.reference().is_empty();
         Ok(CommandResult {
             stdout: format!("{}\n{}", summary.headline(), fold),
             stderr: String::new(),
-            exit_code: Some(if summary.is_failed() { 1 } else { 0 }),
+            exit_code: Some(if summary.is_failed() || !compared { 1 } else { 0 }),
             duration: done.started.elapsed(),
             cwd: None,
         })
     }
+}
+
+/// Whether `command` is a configuration capture for `fleet` (#718): at
+/// least one network member's vendor takes it as its whole-configuration
+/// command ([`crate::net_config::is_config_capture`]). Such a run takes the
+/// counts-only comparison path, and only the members it captures on are
+/// asked ([`applicable_members`]) — in a mixed fleet, too.
+pub fn is_capture_for_fleet(fleet: &FleetOperation, command: &str) -> bool {
+    fleet.members().iter().any(|m| captures(m.target(), command))
+}
+
+fn captures(target: &FleetTarget, command: &str) -> bool {
+    target
+        .as_net()
+        .is_some_and(|n| crate::net_config::is_config_capture(n.target.vendor, command))
+}
+
+/// Which members `command` is sent to (#718), in composition order.
+///
+/// - A configuration capture ([`is_capture_for_fleet`]): only the network
+///   devices whose vendor takes it as their capture command. A Junos device
+///   is not asked `show running-config`, an SSH host is not asked `/export`.
+/// - Anything else: the members whose own read-only catalog takes it — the
+///   shell's for a host, the vendor's for a device.
+///
+/// The executor asks exactly these, and the confirmation gate shows them as
+/// the radius ([`applicable_radius`]).
+pub fn applicable_members(fleet: &FleetOperation, command: &str) -> Vec<bool> {
+    if is_capture_for_fleet(fleet, command) {
+        fleet.members().iter().map(|m| captures(m.target(), command)).collect()
+    } else {
+        fleet
+            .members()
+            .iter()
+            .map(|m| member_catalog(m.target()).check(command).is_ok())
+            .collect()
+    }
+}
+
+/// The radius of `command`: members with credentials that it applies to
+/// ([`applicable_members`]), by name (#718 review).
+pub fn applicable_radius(
+    fleet: &FleetOperation,
+    credentials: &FleetCredentials,
+    command: &str,
+) -> Vec<String> {
+    let applies = applicable_members(fleet, command);
+    let ready = credentials.participants(fleet);
+    fleet
+        .members()
+        .iter()
+        .zip(applies)
+        .filter(|(m, applies)| *applies && ready.contains(&m.name()))
+        .map(|(m, _)| m.name())
+        .collect()
 }
 
 /// The read-only catalog a fleet member is held to (#718).
@@ -711,12 +759,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_capture_compares_the_devices_that_take_it_and_asks_no_other() {
+        const CFG: &str = "hostname x\nvlan 10\nend\n";
+        let group = HostGroup {
+            name: "core".into(),
+            match_tags: vec!["core".into()],
+            per_host_timeout_secs: 5,
+            ..HostGroup::default()
+        };
+        let mut targets: Vec<FleetTarget> = Vec::new();
+        for (n, vendor) in [("sw1", filar_core::NetVendor::Iosxe), ("sw2", filar_core::NetVendor::Ios), ("mx1", filar_core::NetVendor::Junos)] {
+            let mut t = filar_core::NetTarget::new(n, format!("{n}.example"), vendor, "netops");
+            t.auth = filar_core::NetAuth::Agent;
+            t.tags = vec!["core".into()];
+            targets.push(t.into());
+        }
+        let op = FleetOperation::open(&group, &targets);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let exec = executor(&op, connector(&[], &[("sw1", CFG), ("sw2", CFG)], Arc::clone(&attempts), Arc::clone(&runs)));
+        let out = exec.run("show running-config").await.expect("ran");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "the Junos device is not logged into");
+        assert!(out.stdout.contains("configuration comparison"), "{}", out.stdout);
+        assert!(out.stdout.contains("mx1: n/a"), "{}", out.stdout);
+        assert!(!out.stdout.contains("vlan"), "counts only: {}", out.stdout);
+        assert_eq!(out.exit_code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_comparison_with_nothing_compared_exits_non_zero() {
+        let op = device_fleet(&["sw1", "sw2"], &[]);
+        let exec = executor(
+            &op,
+            connector(&[], &[("sw1", "Building configuration...\n"), ("sw2", "")], Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))),
+        );
+        let out = exec.run("show running-config").await.expect("ran");
+        assert_eq!(out.exit_code, Some(1), "{}", out.stdout);
+    }
+
+    #[tokio::test]
     async fn a_member_whose_catalog_refuses_the_command_is_not_applicable() {
         let op = device_fleet(&["sw1"], &["web-1"]);
         let runs = Arc::new(AtomicUsize::new(0));
-        let exec = executor(&op, connector(&[], &[], Arc::new(AtomicUsize::new(0)), Arc::clone(&runs)));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let exec = executor(&op, connector(&[], &[], Arc::clone(&attempts), Arc::clone(&runs)));
         let out = exec.run("uname -r").await.expect("the shell host answers");
         assert_eq!(runs.load(Ordering::SeqCst), 1, "the switch is not asked");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "nor logged into");
+        assert_eq!(applicable_radius(&op, &FleetCredentials::resolve(&op, &StaticSecretProvider::new()), "uname -r"), ["web-1"]);
         assert!(out.stdout.contains("1 n/a"), "{}", out.stdout);
         let out = exec.run("show version").await.expect("the switch answers");
         assert_eq!(runs.load(Ordering::SeqCst), 2);

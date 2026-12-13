@@ -7645,7 +7645,20 @@ impl App {
                 // The fleet gate (#435): the radius is the fleet's frozen
                 // composition — the same snapshot the typed call or command
                 // runs on.
-                let (radius, radius_kind, radius_context) = self.fleet_radius_details();
+                let (mut radius, radius_kind, radius_context) = self.fleet_radius_details();
+                // Only the members the command applies to (#718 review): a
+                // switch is not asked `uname -r`, a Junos device not
+                // `show running-config`.
+                // Only fleets with devices: an all-SSH fleet keeps its radius
+                // as it was, a canary write included.
+                if let (Some(op), Some(creds)) = (
+                    self.active_session().fleet.as_ref(),
+                    self.active_session().fleet_credentials.as_ref(),
+                ) {
+                    if op.members().iter().any(|m| m.target().as_net().is_some()) {
+                        radius = filar_agent::fleet_exec::applicable_radius(op, creds, &command);
+                    }
+                }
                 pending.radius = radius;
                 pending.radius_kind = radius_kind;
                 pending.radius_context = radius_context;
@@ -7792,7 +7805,9 @@ impl App {
                     // the feed is what Ctrl+S exports. The model has only
                     // the counts.
                     if let Some(diff) = view.config_diff.clone() {
-                        self.active_session_mut().messages.push(ChatBlock::System(diff));
+                        // `push_message`: it also resets the log dedup, so a
+                        // repeated log line cannot replace the diff.
+                        self.push_message(ChatBlock::System(diff));
                     }
                     self.active_session_mut().fleet_view = Some(view);
                     if !is_background {
@@ -8320,17 +8335,24 @@ fn fleet_intro(
             ));
         }
         // A network device's password lives under its own name (#718).
-        let net_without_password = creds.skipped(op).iter().any(|(name, why)| {
-            matches!(
-                why,
-                filar_agent::fleet_creds::MissingCredentials::NoPassword
-                    | filar_agent::fleet_creds::MissingCredentials::PasswordSourceNotForFleet
-            ) && op.members().iter().any(|m| m.name() == *name && m.target().as_net().is_some())
-        });
-        if net_without_password {
+        let net_skipped = |reason: filar_agent::fleet_creds::MissingCredentials| {
+            creds.skipped(op).iter().any(|(name, why)| {
+                *why == reason
+                    && op.members().iter().any(|m| m.name() == *name && m.target().as_net().is_some())
+            })
+        };
+        if net_skipped(filar_agent::fleet_creds::MissingCredentials::NoPassword) {
             lines.push(
                 "Network device: store its password in the OS keyring as net_target:<device> \
                  (service filar), then reopen."
+                    .into(),
+            );
+        }
+        // Storing a password does not help here: the source must change.
+        if net_skipped(filar_agent::fleet_creds::MissingCredentials::PasswordSourceNotForFleet) {
+            lines.push(
+                "Network device with password_source env or secret_provider: set \
+                 password_source = \"keyring\", store net_target:<device>, restart filar."
                     .into(),
             );
         }

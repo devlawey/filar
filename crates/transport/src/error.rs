@@ -55,6 +55,17 @@ pub fn is_auth_rejected(err: &CoreError) -> bool {
     err.to_string().to_ascii_lowercase().contains(AUTH_REJECTED_MARKER)
 }
 
+/// Marker of a network device command that did not get its prompt back in
+/// time (`PromptExecutor`).
+pub const DEVICE_TIMEOUT_MARKER: &str = "timeout waiting for the device prompt";
+
+/// Whether `err` is a device command's own timeout (#718 review): the same
+/// outcome as a fleet deadline expiring, so a fleet classifies it as a
+/// timeout, not as an error the device printed.
+pub fn is_device_timeout(err: &CoreError) -> bool {
+    err.to_string().contains(DEVICE_TIMEOUT_MARKER)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
