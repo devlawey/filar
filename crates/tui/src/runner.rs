@@ -453,6 +453,36 @@ struct ExecutorEntry {
     net_exec: Arc<tokio::sync::RwLock<Option<Arc<filar_transport::PromptExecutor>>>>,
 }
 
+/// Stand-in executor of a tab that left a network device for a cluster
+/// (#717 review): refuses every command until the tab connects elsewhere.
+/// A cluster tab runs nothing through it.
+struct DetachedExecutor;
+
+#[async_trait::async_trait]
+impl CommandExecutor for DetachedExecutor {
+    async fn run(&self, _command: &str) -> Result<filar_transport::CommandResult> {
+        Err(CoreError::Other("this tab is not connected to a host".into()))
+    }
+
+    async fn cancel(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Detach tab `sid` from the network device it left (#717 review). The
+/// tab's executor is replaced **now**, inside the event loop, before any
+/// later input can run — so no command can reach the device behind the
+/// cluster tab, and a swap made later (Ctrl+O, a restored session) is never
+/// overwritten. Only closing the device session runs in the background.
+async fn detach_released_net(entry: &ExecutorEntry, sid: SessionId) {
+    entry
+        .executor
+        .swap_executor(sid, Arc::new(DetachedExecutor) as Arc<dyn CommandExecutor>)
+        .await;
+    let net = entry.net_exec.clone();
+    tokio::spawn(async move { release_net(&net).await });
+}
+
 /// Close the WinRM shell a tab is leaving (#711), off the event loop: the
 /// Delete is a network round trip and must not hold up the swap.
 ///
@@ -3327,20 +3357,9 @@ async fn run_app(
 
         // A tab that left a network device for a cluster (#717 review):
         // close the device session, as a swap to SSH or local does.
-        // The tab's executor is detached from the device as well — a
-        // local one takes its place, as when a tab goes back to local —
-        // so nothing can reconnect the device behind the cluster tab.
         for sid in app.take_pending_net_releases() {
             if let Some(entry) = executors.get(&sid) {
-                let net = entry.net_exec.clone();
-                let tab = entry.executor.clone();
-                tokio::spawn(async move {
-                    release_net(&net).await;
-                    match filar_transport::LocalExecutor::with_timeout(command_timeout).await {
-                        Ok(local) => tab.swap_executor(sid, Arc::new(local)).await,
-                        Err(error) => warn!(error = %error, "no local executor to replace a released device"),
-                    }
-                });
+                detach_released_net(entry, sid).await;
             }
         }
 
@@ -6718,6 +6737,45 @@ mod tests {
         let json = serde_json::to_string(&snapshot).expect("snapshot serialises");
         assert!(!json.contains("private-context"));
         assert!(!json.contains("secret-path"));
+    }
+
+    #[tokio::test]
+    async fn a_released_device_is_detached_at_once_and_a_later_swap_stands() {
+        struct Named(&'static str);
+        #[async_trait::async_trait]
+        impl CommandExecutor for Named {
+            async fn run(&self, _c: &str) -> Result<filar_transport::CommandResult> {
+                Ok(filar_transport::CommandResult {
+                    stdout: self.0.into(),
+                    stderr: String::new(),
+                    exit_code: Some(0),
+                    duration: Duration::ZERO,
+                    cwd: None,
+                })
+            }
+            async fn cancel(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let entry = ExecutorEntry {
+            executor: Arc::new(TuiExecutor {
+                inner: Arc::new(tokio::sync::RwLock::new(Arc::new(Named("device")) as Arc<dyn CommandExecutor>)),
+            }),
+            ssh_target: Arc::new(tokio::sync::RwLock::new(None)),
+            ssh_exec: Arc::new(tokio::sync::RwLock::new(None)),
+            winrm_exec: Arc::new(tokio::sync::RwLock::new(None)),
+            net_exec: Arc::new(tokio::sync::RwLock::new(None)),
+        };
+        let sid = SessionId(3);
+        detach_released_net(&entry, sid).await;
+        // Nothing reaches the device, before any background work ran.
+        assert!(entry.executor.run("show run").await.is_err());
+        // A session restored right after keeps its own executor.
+        entry.executor.swap_executor(sid, Arc::new(Named("local"))).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(entry.executor.run("ls").await.unwrap().stdout, "local");
     }
 
     #[test]
