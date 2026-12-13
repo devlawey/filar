@@ -101,18 +101,27 @@ fn check_filters(filters: &[&str], allowed: &[&str], vendor: &str) -> Result<(),
 /// Cisco file systems (`flash:`, `bootflash:`, `tftp:` …). A `show`,
 /// `ping` or `traceroute` naming one can write a file
 /// (`show tech-support … output flash:x`); only `more` and `dir` read them.
+///
+/// Besides the known names (with a stack-member or slot suffix such as
+/// `flash-1:` or `usbflash0:`), any `name:` whose name is not plain hex
+/// counts as a file system, so an unknown one is refused too; hex-only
+/// prefixes are IPv6 groups (`2001:db8::/32`) or times (`10:00`).
 fn is_cisco_file_system(word: &str) -> bool {
-    let word = word.to_ascii_lowercase();
+    let word = word.trim_matches(['"', '\'']).to_ascii_lowercase();
     let Some((fs, _)) = word.split_once(':') else {
         return false;
     };
-    let base = fs.trim_end_matches(|c: char| c.is_ascii_digit());
-    matches!(
+    if fs.is_empty() {
+        return false;
+    }
+    let base = fs.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-');
+    let known = matches!(
         base,
         "flash" | "bootflash" | "usbflash" | "usb" | "slot" | "disk" | "harddisk" | "crashinfo"
             | "nvram" | "tftp" | "ftp" | "sftp" | "scp" | "rcp" | "http" | "https" | "volatile"
             | "logflash" | "webui" | "system" | "tmpsys" | "obfl"
-    ) || fs.starts_with("stby-")
+    ) || fs.starts_with("stby-");
+    known || !fs.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 fn check_cisco(_vendor: NetVendor, command: &str) -> Result<(), String> {
@@ -192,6 +201,8 @@ fn check_routeros(command: &str) -> Result<(), String> {
     // RouterOS accepts any unambiguous prefix of an argument name
     // (`fi=` for `file=`), so dangerous arguments are matched by prefix.
     for token in &tokens {
+        // A quote does not change how RouterOS resolves the name.
+        let token = token.trim_start_matches(['"', '\'']);
         let Some((name, _)) = token.split_once('=') else {
             if token == "show-sensitive" {
                 return Err("`show-sensitive` prints passwords and keys".into());
@@ -254,6 +265,8 @@ mod tests {
                 "dir flash:",
                 "  show version  ",
                 "show ipv6 route 2001:db8::/32",
+                "show ipv6 neighbors fe80::1",
+                "show logging | include 10:00",
                 "show tech-support",
             ]);
             refused(v, &[
@@ -272,6 +285,9 @@ mod tests {
                 "show run | append flash:x",
             "show tech-support > flash:review.txt",
             "show tech-support confidential output flash:review.txt",
+            "show tech-support confidential output flash-1:review.txt",
+            "show tech-support output stby-flash:x",
+            "show tech-support output newfs:x",
             "show running-config bootflash:x",
             "ping tftp:x",
             "\nshow version",
@@ -348,6 +364,8 @@ mod tests {
             "/log print follow on-event=\"/system identity set name=x\"",
             "/log print follow on-e=myscript",
             "/export show-sensitive",
+            "/export \"file=x\"",
+            "/export 'fi=x'",
         ]);
     }
 

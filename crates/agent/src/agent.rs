@@ -514,6 +514,16 @@ fn net_vendor_rules(vendor: filar_core::NetVendor) -> &'static str {
     }
 }
 
+/// The vendor's read-only commands for storage, in place of `df`/`du`.
+fn net_storage_commands(vendor: filar_core::NetVendor) -> &'static str {
+    use filar_core::NetVendor;
+    match vendor {
+        NetVendor::Ios | NetVendor::Iosxe | NetVendor::Nxos => "`dir` and `show file systems`",
+        NetVendor::Junos => "`show system storage`",
+        NetVendor::Routeros => "`/system resource print` (free-hdd-space) and `/file print`",
+    }
+}
+
 /// Transport and shell paragraphs of the network-device prompt.
 fn net_prompt_parts(info: Option<&str>, vendor: filar_core::NetVendor) -> (String, String) {
     let target = info.map(|info| format!("({info}) ")).unwrap_or_default();
@@ -544,10 +554,10 @@ fn net_prompt_parts(info: Option<&str>, vendor: filar_core::NetVendor) -> (Strin
          (sed, tee, heredocs) and rule 10's background jobs do not apply either: there are no \
          files to edit and no background jobs, and the read_file and list_dir tools are not \
          available — use run_command with the device's read-only commands. The disk example \
-         above (df, du) does not apply either: storage is checked with the device's own commands \
-         (`dir`, `show file systems`, `/system resource print`). Ping and traceroute must be \
-         bounded (a count), since nothing can be typed into a running command.",
-        net_vendor_rules(vendor)
+         above (df, du) does not apply either: storage is checked with {}. Ping and traceroute \
+         must be bounded (a count), since nothing can be typed into a running command.",
+        net_vendor_rules(vendor),
+        net_storage_commands(vendor)
     );
     (transport_desc, shell_desc)
 }
@@ -3785,6 +3795,7 @@ mod tests {
     const EVAL_NET_INFO: &str = "netops@core-sw1:22 (Cisco IOS-XE)";
 
 
+
     #[test]
     fn net_prompt_matches_eval_snapshot() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3821,6 +3832,9 @@ mod tests {
         assert!(prompt.contains("no background jobs"));
         // The shared rules' df/du example is overridden.
         assert!(prompt.contains("The disk example above (df, du) does not apply"));
+        assert!(prompt.contains("`dir` and `show file systems`"));
+        assert!(!prompt.contains("/system resource print"), "no RouterOS command in a Cisco prompt");
+        assert!(build_net_prompt(None, NetVendor::Junos).contains("`show system storage`"));
         // Privileged mode only by the user.
         assert!(prompt.contains("do not send `enable`"));
         // Vendor paragraphs.

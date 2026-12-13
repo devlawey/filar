@@ -15802,3 +15802,8 @@ trim (перевод строки по краям больше не проход
 `file=`), `on-event` (запуск скрипта из `print follow`) и `show-sensitive`
 запрещены; `net-04` требует реальной команды чтения файла; net-промпт
 явно отменяет общий пример `df`/`du`.
+Раунд 2: подсказка по хранилищу в net-промпте зависит от вендора
+(`net_storage_commands`: Cisco `dir`/`show file systems`, Junos
+`show system storage`, RouterOS `/system resource print`/`/file print`);
+файловые системы Cisco распознаются с суффиксом стека (`flash-1:`) и любым
+не-hex именем перед `:`; RouterOS-аргументы в кавычках сверяются так же.
