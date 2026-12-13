@@ -78,6 +78,9 @@ const PROMPT_SETTLE_NEW: Duration = Duration::from_millis(300);
 /// it incomplete.
 const MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
 
+/// Bound on the graceful SSH disconnect when a session closes.
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Most data events queued while nobody reads them, however small.
 const MAX_QUEUED_EVENTS: usize = 65_536;
 
@@ -235,9 +238,11 @@ impl CompiledProfile {
 
     /// Where a pager marker starts in `line`, if `line` ends in one.
     fn pager_start(&self, line: &str) -> Option<usize> {
+        let end = line.trim_end().len();
         self.pagers
             .iter()
-            .filter_map(|r| r.find(line))
+            .flat_map(|r| r.find_iter(line))
+            .filter(|m| m.end() >= end)
             .map(|m| m.start())
             .min()
     }
@@ -260,6 +265,10 @@ struct Cleaner {
     /// Bytes held back from the previous chunk (an unfinished escape
     /// sequence or UTF-8 character).
     pending: Vec<u8>,
+    /// Backspaces still owed to a pager marker that was cut from the
+    /// output: the device erases the marker with them, and they must not
+    /// eat the output that preceded it on the line.
+    absorb_backspaces: usize,
 }
 
 impl Cleaner {
@@ -323,12 +332,20 @@ impl Cleaner {
             match c {
                 '\n' | '\t' => out.push(c),
                 '\u{8}' => {
-                    if out.chars().next_back().is_some_and(|last| last != '\n') {
+                    if self.absorb_backspaces > 0 {
+                        self.absorb_backspaces -= 1;
+                    } else if out.chars().next_back().is_some_and(|last| last != '\n') {
                         out.pop();
                     }
                 }
                 c if c.is_control() => {}
-                c => out.push(c),
+                c => {
+                    // Any other character means the erasure (if any) is
+                    // over; the usual "spaces, then backspaces" overwrite
+                    // that follows works on the spaces themselves.
+                    self.absorb_backspaces = 0;
+                    out.push(c);
+                }
             }
         }
     }
@@ -352,6 +369,13 @@ fn escape_len(bytes: &[u8]) -> Option<usize> {
                 }
             }
             None
+        }
+        // DCS, SOS, PM, APC: a string that ends only at ST (ESC \).
+        b'P' | b'X' | b'^' | b'_' => {
+            let body = &bytes[2..];
+            body.windows(2)
+                .position(|w| w == b"\x1b\\")
+                .map(|p| p + 4)
         }
         // OSC: until BEL or ESC \.
         b']' => {
@@ -507,8 +531,9 @@ struct SshNetConnector {
 async fn wait_channel_reply(
     channel: &mut russh::Channel<russh::client::Msg>,
     what: &str,
-) -> Result<Vec<Vec<u8>>> {
-    let mut early = Vec::new();
+    early: &mut Vec<Vec<u8>>,
+) -> Result<()> {
+    let early_bytes = |e: &Vec<Vec<u8>>| e.iter().map(Vec::len).sum::<usize>();
     let answer = tokio::time::timeout(CHANNEL_REQUEST_TIMEOUT, async {
         loop {
             match channel.wait().await {
@@ -517,6 +542,17 @@ async fn wait_channel_reply(
                     return Err(CoreError::Other(format!("the server refused the {what} request")))
                 }
                 Some(ChannelMsg::Data { ref data }) | Some(ChannelMsg::ExtendedData { ref data, .. }) => {
+                    if data.is_empty() {
+                        continue;
+                    }
+                    // The same limits as the event queue apply before the
+                    // session exists.
+                    if early_bytes(early) + data.len() > MAX_QUEUED_BYTES || early.len() >= MAX_QUEUED_EVENTS {
+                        return Err(CoreError::Other(format!(
+                            "the server printed more than the output limit ({}) while setting up {what}",
+                            queue_limits()
+                        )));
+                    }
                     early.push(data.to_vec())
                 }
                 Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
@@ -530,7 +566,16 @@ async fn wait_channel_reply(
     })
     .await
     .map_err(|_| CoreError::Other(format!("no answer to the {what} request")))?;
-    answer.map(|()| early)
+    answer
+}
+
+/// The output limits, for messages.
+fn queue_limits() -> String {
+    format!(
+        "{} MiB or {} chunks",
+        MAX_QUEUED_BYTES / (1024 * 1024),
+        MAX_QUEUED_EVENTS
+    )
 }
 
 #[async_trait::async_trait]
@@ -545,12 +590,13 @@ impl NetConnector for SshNetConnector {
             .request_pty(true, PTY_TERM, PTY_COLUMNS, PTY_ROWS, 0, 0, &[])
             .await
             .map_err(|e| CoreError::Other(format!("failed to request a PTY: {e}")))?;
-        let mut early = wait_channel_reply(&mut channel, "PTY").await?;
+        let mut early = Vec::new();
+        wait_channel_reply(&mut channel, "PTY", &mut early).await?;
         channel
             .request_shell(true)
             .await
             .map_err(|e| CoreError::Other(format!("failed to request shell: {e}")))?;
-        early.extend(wait_channel_reply(&mut channel, "shell").await?);
+        wait_channel_reply(&mut channel, "shell", &mut early).await?;
 
         let (writer, write_rx) = mpsc::channel::<Vec<u8>>(16);
         let (queue, events, stats) = EventQueue::new();
@@ -761,10 +807,14 @@ fn prompt_char(prompt: &str) -> Option<char> {
 }
 
 /// Whether a prompt may change from `from` to `to` within a command:
-/// unchanged, or between user and privileged mode (`>` ↔ `#`). Anything
-/// else (`50#` → `50%`) is taken for output, not a prompt.
+/// unchanged, or between user and privileged mode (`>` or `$` ↔ `#`).
+/// Anything else (`50#` → `50%`) is taken for output, not a prompt.
 fn prompt_char_compatible(from: Option<char>, to: Option<char>) -> bool {
-    from == to || matches!((from, to), (Some('>'), Some('#')) | (Some('#'), Some('>')))
+    from == to
+        || matches!(
+            (from, to),
+            (Some('>' | '$'), Some('#')) | (Some('#'), Some('>' | '$'))
+        )
 }
 
 /// Collected text of one read and where its lines stand.
@@ -830,6 +880,7 @@ impl NetSession {
         let setup = session.profile.setup_commands.clone();
         for command in setup {
             let failure = match session.run(&command, cancel.register(), None).await {
+                Ok(_) if session.is_dead() => Some("the session closed while it ran".into()),
                 Ok(r) if r.stderr.is_empty() => None,
                 Ok(r) => Some(r.stderr),
                 Err(e) => Some(e.to_string()),
@@ -986,15 +1037,21 @@ impl NetSession {
                     if let Some(start) = self.profile.pager_start(tail) {
                         // Cut only the pager marker: text before it on the
                         // same line is output.
+                        // Blank text before the marker belongs to it.
+                        let start = if tail[..start].trim().is_empty() { 0 } else { start };
                         let cut = collected.text.len() - tail.len() + start;
+                        cleaner.absorb_backspaces = collected.text[cut..].chars().count();
                         collected.text.truncate(cut);
+                        // At the pager from now on, whether or not the
+                        // reply below gets queued.
+                        collected.at_pager = true;
                         let answer = if quitting {
                             &self.profile.pager_quit
                         } else {
                             &self.profile.pager_continue
                         };
                         match self.write_or_cancel(answer.as_bytes(), deadline, ticket.as_deref_mut()).await {
-                            WriteOutcome::Written => collected.at_pager = true,
+                            WriteOutcome::Written => {}
                             WriteOutcome::Closed => return ReadEnd::Closed,
                             WriteOutcome::TimedOut => return ReadEnd::Timeout,
                             WriteOutcome::Cancelled => return ReadEnd::Cancelled,
@@ -1078,7 +1135,13 @@ impl NetSession {
     ) -> Result<CommandResult> {
         let _guard = self.run_lock.lock().await;
         let mut events = self.events.lock().await;
-        self.drain_stale(&mut events)?;
+        if let Err(e) = self.drain_stale(&mut events) {
+            if !matches!(e, CoreError::ConnectionLost(_)) {
+                drop(events);
+                self.close().await;
+            }
+            return Err(e);
+        }
         if ticket.is_cancelled() {
             return Err(CoreError::Other(
                 "command cancelled before it was sent to the device".into(),
@@ -1158,9 +1221,9 @@ impl NetSession {
                 drop(events);
                 self.close().await;
                 return Err(CoreError::Other(format!(
-                    "the command printed more than {} MiB faster than it could be read; its output is \
-                     incomplete and the session was closed",
-                    MAX_QUEUED_BYTES / (1024 * 1024)
+                    "the command printed more than the output limit ({}) faster than it could be read; \
+                     its output is incomplete and the session was closed",
+                    queue_limits()
                 )));
             }
             ReadEnd::Timeout => Some(false),
@@ -1236,12 +1299,26 @@ impl NetSession {
         self.dead.store(true, Ordering::Relaxed);
         self.shutdown.cancel();
         if let Some(handle) = self.handle.lock().await.take() {
-            let _ = handle.disconnect(Disconnect::ByApplication, "", "English").await;
+            // Graceful when the client task can take the message; bounded
+            // when it cannot (its queue full behind a peer that stopped
+            // reading), in which case dropping the handle releases it.
+            let disconnect = handle.disconnect(Disconnect::ByApplication, "", "English");
+            if tokio::time::timeout(DISCONNECT_TIMEOUT, disconnect).await.is_err() {
+                warn!("network device: disconnect did not go out in time; dropping the connection");
+            }
         }
     }
 
     fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for NetSession {
+    /// A session dropped without `close()` (abandoned startup, executor
+    /// dropped mid-run) still stops its bridge task.
+    fn drop(&mut self) {
+        self.shutdown.cancel();
     }
 }
 
@@ -1343,7 +1420,9 @@ fn finish_output(text: &str, command: &str, profile: &CompiledProfile) -> String
 ///   prompt; pager prompts are answered automatically; `exit_code` is
 ///   always `None`, error lines go to `stderr`.
 /// - `cancel` stops every command requested before it (running, queued or
-///   just returned by `run_streaming`), never a later one: the command sends
+///   just returned by `run_streaming` — such a command is not sent at all
+///   if the cancel comes before it is queued for the device, otherwise it
+///   is interrupted), never a later one: the command sends
 ///   the profile's interrupt (or the pager's quit key), waits for the
 ///   prompt and resyncs; if the device does not come back in a few seconds
 ///   the session is dropped. It takes no lock a running command holds.
@@ -1512,9 +1591,17 @@ impl crate::CommandExecutor for PromptExecutor {
         // Lines go through an unbounded hop so a slow consumer never loses
         // output and never stalls the device read; the forwarder delivers in
         // order, the final events included.
+        // The backlog is capped like the device queue: past it lines are
+        // no longer kept, and the reader is told at the end that its stream
+        // was cut, rather than memory growing behind a stalled reader.
         let (line_tx, mut line_rx) = mpsc::unbounded_channel::<StreamEvent>();
+        let backlog = Arc::new(AtomicUsize::new(0));
+        let fwd_backlog = backlog.clone();
         tokio::spawn(async move {
             while let Some(ev) = line_rx.recv().await {
+                if let StreamEvent::Stdout(ref l) = ev {
+                    fwd_backlog.fetch_sub(l.len(), Ordering::SeqCst);
+                }
                 if tx.send(ev).await.is_err() {
                     break;
                 }
@@ -1524,10 +1611,28 @@ impl crate::CommandExecutor for PromptExecutor {
         let command = command.to_string();
         tokio::spawn(async move {
             let out = line_tx.clone();
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let dropped_in = dropped.clone();
             let mut on_line = move |l: &str| {
-                let _ = out.send(StreamEvent::Stdout(format!("{l}\n")));
+                let line = format!("{l}\n");
+                if dropped_in.load(Ordering::SeqCst) > 0
+                    || backlog.load(Ordering::SeqCst) + line.len() > MAX_QUEUED_BYTES
+                {
+                    dropped_in.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                backlog.fetch_add(line.len(), Ordering::SeqCst);
+                let _ = out.send(StreamEvent::Stdout(line));
             };
-            match inner.run_with_retry(&command, ticket, Some(&mut on_line)).await {
+            let result = inner.run_with_retry(&command, ticket, Some(&mut on_line)).await;
+            let cut = dropped.load(Ordering::SeqCst);
+            if cut > 0 {
+                let _ = line_tx.send(StreamEvent::Stderr(format!(
+                    "stream cut: the reader fell more than {} MiB behind; {cut} lines were not delivered\n",
+                    MAX_QUEUED_BYTES / (1024 * 1024)
+                )));
+            }
+            match result {
                 Ok(result) => {
                     if !result.stderr.is_empty() {
                         let _ = line_tx.send(StreamEvent::Stderr(format!("{}\n", result.stderr)));
@@ -2304,6 +2409,49 @@ mod tests {
         let _ = rx.try_recv();
         stats.took(1);
         assert_eq!(stats.events.load(Ordering::SeqCst), MAX_QUEUED_EVENTS - 1);
+    }
+
+    #[test]
+    fn pager_marker_must_end_the_line() {
+        let mut profile = PromptProfile::generic();
+        profile.pager_patterns = vec!["--More--".into()];
+        let p = profile.compile().unwrap();
+        assert_eq!(p.pager_start("status: --More-- disabled"), None);
+        assert_eq!(p.pager_start("last item--More--"), Some(9));
+        assert_eq!(p.pager_start("--More-- "), Some(0));
+    }
+
+    #[test]
+    fn terminal_strings_are_dropped_with_their_body() {
+        let mut c = Cleaner::default();
+        let mut out = String::new();
+        c.feed(b"a\x1bPq#0;1\x1b", &mut out);
+        c.feed(b"\\b\x1b_app\x1b\\c", &mut out);
+        assert_eq!(out, "abc");
+    }
+
+    #[tokio::test]
+    async fn pager_erasure_does_not_eat_output_before_the_marker() {
+        for erase in [true, false] {
+            let pages = Arc::new(AtomicUsize::new(0));
+            let h = harness(move |input, _| match (input, pages.fetch_add(1, Ordering::SeqCst)) {
+                ("show x\n", _) => print(&["show x\r\nlast item--More--"]),
+                (_, _) => {
+                    let erasure = if erase {
+                        "\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}        \u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}"
+                    } else {
+                        ""
+                    };
+                    DeviceAction::Print(vec![format!("{erasure}\r\nnext\r\nR1#").into_bytes()])
+                }
+            })
+            .await;
+            assert_eq!(
+                h.exec.run("show x").await.unwrap().stdout,
+                "last item\nnext",
+                "erase = {erase}"
+            );
+        }
     }
 
     #[tokio::test]

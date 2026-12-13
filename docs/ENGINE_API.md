@@ -137,18 +137,20 @@ exec.close().await?;
   fails the connect.
 - **Cancel and timeouts.** `cancel()` takes no lock: it cancels every
   command requested before it — running, queued, or just returned by
-  `run_streaming` (such a command is not sent at all) — and never one
-  requested later. The running command sends the profile's interrupt
+  `run_streaming` (not sent at all if the cancel comes before it is queued
+  for the device, interrupted otherwise) — and never one requested later. The running command sends the profile's interrupt
   (Ctrl-C), or the pager's quit key when it sits at an answered pager,
   waits briefly for the prompt and returns its partial output; waiting for
   room to queue the command or a pager reply gives way to the cancel too
-  (an unqueued command is not sent at all). On `command_timeout` the
+  (a command not yet queued is not sent at all). On `command_timeout` the
   command is interrupted the same way and fails. After any interrupt the
   session is closed and the next command reconnects: a prompt that predates
   the interrupt cannot be told from the one it causes. An unrepresentable
   `command_timeout` is a configuration error.
 - **Buffering.** At most 8 MiB (and 65,536 chunks) of device output is
-  queued unread, empty chunks are dropped; output
+  queued unread, before and after the shell starts; empty chunks are
+  dropped; a stalled `run_streaming` reader gets the same cap, and is told
+  at the end how many lines were not delivered; output
   printed while idle beyond that is dropped, and a command whose output
   overflowed fails (and closes the session) instead of returning it
   incomplete. Stale output before a command is drained within bounds; a
