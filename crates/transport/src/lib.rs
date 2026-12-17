@@ -21,6 +21,8 @@ mod auth;
 pub mod cluster;
 pub mod copy;
 pub mod cwd;
+#[cfg(feature = "postgres")]
+pub mod db;
 pub mod error;
 pub mod file_transfer;
 pub mod interactive;
@@ -69,6 +71,12 @@ pub use cwd::{
     OSC7_PWD_PROBE, OSC7_RAW_HOST, POWERSHELL_OSC7_PROMPT, PTY_CWD_COMMAND,
 };
 pub use tunnel::{validate_tunnel_target, SshTunnel, TunnelIo, DEFAULT_TUNNEL_OPEN_TIMEOUT};
+#[cfg(feature = "postgres")]
+pub use db::{
+    postgres::{PostgresExecutor, PostgresOptions},
+    render_table, DbLimits, DbStreamOpener, DbTlsMode, RenderedTable, SshTunnelOpener,
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, DEFAULT_STATEMENT_TIMEOUT,
+};
 pub use error::{is_auth_rejected, is_connection_lost, is_device_timeout};
 pub use file_transfer::{
     DirEntry, EntryKind, FileTransfer, LocalFileTransfer, Metadata, PathStyle, TransferReader,

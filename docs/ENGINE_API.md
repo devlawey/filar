@@ -24,6 +24,7 @@ working example.
 |----------|---------|---------------------------------------------------|
 | `local`  | Yes     | `LocalExecutor`, `LocalInteractive` (requires `portable-pty`) |
 | `kube`   | Yes     | Read-only `ClusterApi` / `KubeClusterApi` and the pod shell `KubeExecutor` (requires `kube-rs`) |
+| `postgres` | Yes   | `PostgresExecutor` — PostgreSQL over an SSH tunnel (requires `tokio-postgres`, `tokio-rustls`, `webpki-roots`) |
 | `winrm`  | No      | `WinrmExecutor` for Windows hosts over WinRM/WSMan with PSRP (requires `reqwest`, `sspi`, `quick-xml`) |
 
 Bots and mobile apps that only need SSH should disable default features:
@@ -245,6 +246,55 @@ tunnel.close().await?;                // EOF, then the channel closes
   or control characters, a host over 253 bytes and port `0` before anything
   is sent.
 - Errors name the target (`host:port`) and never a credential.
+
+## PostgreSQL — `PostgresExecutor` (#720)
+
+With the `postgres` feature (default), `PostgresExecutor` is a
+`CommandExecutor` whose command is SQL. The client is tokio-postgres in this
+process, speaking the wire protocol over a `DbStreamOpener` — normally
+`SshTunnelOpener`, a `direct-tcpip` tunnel on the tab's `SshExecutor`. No
+`psql` on the SSH host or on the user's machine.
+
+```rust
+use std::sync::Arc;
+use filar_transport::{PostgresExecutor, PostgresOptions, SshTunnelOpener, CommandExecutor,
+    DEFAULT_TUNNEL_OPEN_TIMEOUT};
+
+let opener = SshTunnelOpener::new(ssh_exec.clone(), "db.internal", 5432, DEFAULT_TUNNEL_OPEN_TIMEOUT);
+let mut opts = PostgresOptions::new("db.internal", "app", "reader");
+opts.password_secret = Some("PG_APP_PASSWORD".into()); // looked up in the SecretProvider
+let pg = PostgresExecutor::connect(opts, Arc::new(opener), secrets).await?;
+let result = pg.run("SELECT id, name FROM users LIMIT 10").await?;
+```
+
+- **Result.** `stdout` is a psql-style text table with `(N rows)`; `NULL` is
+  shown as `NULL`, control characters escaped. A statement without rows
+  gives `OK (N rows affected)`. Server errors (`ERROR 42703: …`, with
+  `DETAIL`/`HINT`) and notices go to `stderr`; `exit_code` is `0` or `1`.
+  `Err` only when the connection itself fails.
+- **Read-only by default** (`PostgresOptions::read_only`). Each query is one
+  statement — enforced by preparing it first, the server refuses to prepare
+  several — inside its own `BEGIN TRANSACTION READ ONLY` … `ROLLBACK`; the
+  session also sets `default_transaction_read_only`. The server rejects
+  writes (SQLSTATE 25006); nothing depends on parsing SQL here. With
+  `read_only = false` the query runs as given (several statements allowed);
+  gating writes is the SQL gate's job (#722).
+- **Limits** (`DbLimits`): `max_rows` 1000, `max_bytes` 1 MiB of cell text,
+  `statement_timeout` 30 s (set on the session; the client cancels 5 s
+  later if the server did not). Past a row or byte limit the client stops
+  reading, cancels the rest on the server and says the output was
+  truncated.
+- **Cancel.** `cancel()` sends PostgreSQL's cancel request over a fresh
+  stream from the opener; it takes no lock held by `run()`.
+- **TLS** (`DbTlsMode`): `VerifyFull { ca_file }` by default — certificate
+  checked against `PostgresOptions::host` and the public web roots plus an
+  optional PEM bundle for a private CA. `Disable` must be chosen explicitly.
+- **Secrets.** The password only from the `SecretProvider` under
+  `password_secret` (looked up off the async runtime, zeroized after use);
+  never logged, never in an error or `Debug`.
+- **Reconnect.** A closed connection is re-opened before the next query —
+  before anything of it is sent; a connection that broke mid-query is
+  dropped and the error returned, without a retry.
 
 ## WinRM — `WinrmExecutor` (#708)
 

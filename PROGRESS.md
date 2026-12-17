@@ -16015,3 +16015,43 @@ timeout)` открывает `direct-tcpip` канал на соединении
   write-guard): живое после таймаутов маркера соединение с туннелем или SFTP
   больше не переживает замену и `close()` executor'а.
 - +3 юнит-теста (доставка, отказ, закрытие позднего канала).
+
+## 2026-12-18 — #720: Postgres-executor поверх туннеля (веха 3.6.0)
+
+**Сделано.** Модуль `crates/transport/src/db.rs` (+ `db/table.rs`,
+`db/tls.rs`, `db/postgres.rs`) за feature `postgres` (в default):
+`PostgresExecutor` (реализация `CommandExecutor`, команда — SQL),
+`PostgresOptions`, `DbLimits`, `DbTlsMode`, `DbStreamOpener` +
+`SshTunnelOpener` (туннель #719), `render_table`.
+
+**Решения.**
+- Клиент — tokio-postgres без runtime-слоя: `Config::connect_raw` поверх
+  `SshTunnel`; TLS — свой `TlsConnect` на tokio-rustls (ring), корни
+  webpki-roots + `ca_file`. Channel binding не используется (SCRAM без -PLUS).
+- Read-only: на каждый запрос `BEGIN TRANSACTION READ ONLY` → `prepare(sql)`
+  (сервер не готовит несколько операторов — так запрос не выйдет из
+  транзакции через `COMMIT; …`) → `simple_query` (текстовые значения) →
+  `ROLLBACK`; плюс `default_transaction_read_only = on` на сессию. Запись
+  отклоняет сам сервер (25006), SQL у себя не парсим.
+- Лимиты: строки/байты режутся при чтении, остаток гасится cancel-запросом;
+  `statement_timeout` на сессии, клиентский бэкстоп +5 с с cancel.
+- `cancel()` — cancel-запрос по новому потоку от opener'а, локов `run()` не
+  берёт. Переподключение — только до отправки запроса; обрыв посреди
+  запроса — `Err` и сброс соединения без повтора.
+- Ошибки: текст сервера (severity, SQLSTATE, message, DETAIL, HINT) или I/O;
+  пароль — только из `SecretProvider` (через `spawn_blocking`, `Zeroizing`).
+- Общая часть (`db.rs`, table, tls, opener) — под переиспользование в #721.
+
+**Контракты.** `CommandExecutor` и `LlmClient` не менялись. Новые публичные
+типы — см. `docs/ENGINE_API.md` (раздел PostgreSQL, строка feature-таблицы).
+
+**Тесты.** 24 юнит-теста: таблица (5), TLS-политика (6, включая приватный CA
+из rcgen), executor против скриптованного PG-сервера на wire-протоколе (13):
+read-only транзакция отклоняет запись, несколько операторов отклонены, лимит
+строк с cancel остатка, лимит байт, cancel работающего запроса, notice и
+ошибки в stderr, неверный пароль без секрета в тексте, отсутствующий секрет,
+переподключение, `Debug` без секрета. Интеграционный против реального PG
+через docker-sshd — `#[ignore]`, ручной.
+
+**Дальше.** #721 (MySQL/MariaDB поверх того же `db`-модуля).
+
