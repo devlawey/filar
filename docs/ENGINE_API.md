@@ -29,25 +29,25 @@ working example.
 Bots and mobile apps that only need SSH should disable default features:
 
 ```toml
-filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.4.0", default-features = false }
+filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.5.0", default-features = false }
 ```
 
 Consumers that need WinRM opt in explicitly:
 
 ```toml
-filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.4.0", default-features = false, features = ["winrm"] }
+filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.5.0", default-features = false, features = ["winrm"] }
 ```
 
 Bots and mobile apps that only need SSH should disable default features:
 
 ```toml
-filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.4.0", default-features = false }
+filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.5.0", default-features = false }
 ```
 
 Desktop apps (TUI/GUI) should keep `local` enabled:
 
 ```toml
-filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.4.0" }
+filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.5.0" }
 ```
 
 Consumers that need Kubernetes but not a local terminal can enable only `kube`:
@@ -408,9 +408,9 @@ application — and the arbiter/`RiskInput` target
 
 ```toml
 [dependencies]
-filar-core      = { git = "https://github.com/devlawey/filar", tag = "engine-v3.4.0" }
-filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.4.0", default-features = false }
-filar-agent     = { git = "https://github.com/devlawey/filar", tag = "engine-v3.4.0" }
+filar-core      = { git = "https://github.com/devlawey/filar", tag = "engine-v3.5.0" }
+filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.5.0", default-features = false }
+filar-agent     = { git = "https://github.com/devlawey/filar", tag = "engine-v3.5.0" }
 
 tokio       = { version = "1", features = ["full"] }
 async-trait = "0.1"
@@ -1354,6 +1354,14 @@ let _agent = builder.log_sources(sources);
   connection. Whether the store then stops the query depends on the backend
   and any proxy in front of it (VictoriaLogs documents that it does). Kinds without an adapter in the
   build are reported by `build_log_sources` and not offered.
+
+## Upgrading to `engine-v3.5.0`
+
+Network-device support adds prompt-based SSH execution, vendor profiles,
+`[[net_targets]]` configuration, network agent mode and read-only device fleets.
+See [Network devices](#network-devices--promptexecutor-712) and
+[Network target configuration](#network-target-configuration-net_targets-713)
+for the public API, configuration and integration details.
 
 ## Upgrading to `engine-v3.4.0`
 

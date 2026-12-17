@@ -11,6 +11,8 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ## [Unreleased]
 
+## [3.5.0] - 2026-12-17
+
 ### Added
 
 - Fleets of network devices: `[[host_groups]]` select `[[net_targets]]` by tag; a group of devices gets a network fleet agent (vendor prompts, each vendor's read-only catalog at the gate and on every device, safety ratings, vendor destructive patterns highlighted; writes always refused); the vendor's configuration command (`show running-config`, `show configuration | display set`, `/export`) is answered with a configuration comparison — volatile lines removed, secrets masked, a reference group and a per-device diff in the feed, Ctrl+S export and side panel, only `+N / -M` counts for the model — with distinct outcomes for no contact, refused login (`auth rejected`), timeout and device errors; in a mixed group a member whose catalog does not take a command is `n/a` ([#718](https://github.com/devlawey/filar/issues/718)).
@@ -1634,7 +1636,8 @@ TUI modernization: the mouse becomes a first-class input alongside the keyboard.
 - Layout stability: no flicker or artifacts on mode change, and graceful
   degradation when mouse capture is unavailable (#23).
 
-[Unreleased]: https://github.com/devlawey/filar/compare/v3.4.0...HEAD
+[Unreleased]: https://github.com/devlawey/filar/compare/v3.5.0...HEAD
+[3.5.0]: https://github.com/devlawey/filar/compare/v3.4.0...v3.5.0
 [3.4.0]: https://github.com/devlawey/filar/compare/v3.2.1...v3.4.0
 [3.2.1]: https://github.com/devlawey/filar/compare/v3.0.7...v3.2.1
 [3.0.7]: https://github.com/devlawey/filar/compare/v3.0.6...v3.0.7
