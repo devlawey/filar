@@ -7,11 +7,14 @@ license.workspace = true
 [features]
 # Local PTY executor and interactive terminal (portable-pty).
 # Enabled by default for TUI/desktop; disabled for bot/mobile (SSH-only).
-default = ["local", "kube"]
+default = ["local", "kube", "postgres"]
 local = ["dep:portable-pty"]
 kube = ["dep:kube", "dep:k8s-openapi", "dep:serde", "dep:serde_json", "dep:serde-saphyr", "dep:x509-cert"]
 # WinRM executor (WSMan/PSRP) for Windows targets (#708). Not default:
 # sspi/picky pull in a large dependency tree and are only needed for WinRM.
+# PostgreSQL client over an SSH tunnel (#720): native wire protocol, no psql
+# anywhere. Pure Rust; TLS through rustls (ring) like the rest of the tree.
+postgres = ["dep:tokio-postgres", "dep:tokio-rustls", "dep:webpki-roots"]
 winrm = ["dep:base64", "dep:quick-xml", "dep:picky", "dep:reqwest", "dep:sspi"]
 
 [dependencies]
@@ -55,6 +58,13 @@ sspi = { version = "0.15", optional = true, default-features = false, features =
 # pulls rsa 0.10/crypto-bigint 0.7 which require rustc > 1.85. The pin keeps
 # the whole sspi subtree within the workspace MSRV (1.85).
 picky = { version = "=7.0.0-rc.12", optional = true, default-features = false }
+
+# Database executors (#720): tokio-postgres without its runtime/TCP layer —
+# the stream is an SSH tunnel; TLS via tokio-rustls (ring only, one process
+# provider) with the webpki root store for verify-full.
+tokio-postgres = { version = "0.7", optional = true, default-features = false }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
+webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
 # Integration tests in `tests/` do not inherit the regular dependencies, and

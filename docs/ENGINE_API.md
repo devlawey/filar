@@ -24,6 +24,7 @@ working example.
 |----------|---------|---------------------------------------------------|
 | `local`  | Yes     | `LocalExecutor`, `LocalInteractive` (requires `portable-pty`) |
 | `kube`   | Yes     | Read-only `ClusterApi` / `KubeClusterApi` and the pod shell `KubeExecutor` (requires `kube-rs`) |
+| `postgres` | Yes   | `PostgresExecutor` — PostgreSQL over an SSH tunnel (requires `tokio-postgres`, `tokio-rustls`, `webpki-roots`) |
 | `winrm`  | No      | `WinrmExecutor` for Windows hosts over WinRM/WSMan with PSRP (requires `reqwest`, `sspi`, `quick-xml`) |
 
 Bots and mobile apps that only need SSH should disable default features:
@@ -245,6 +246,68 @@ tunnel.close().await?;                // EOF, then the channel closes
   or control characters, a host over 253 bytes and port `0` before anything
   is sent.
 - Errors name the target (`host:port`) and never a credential.
+
+## PostgreSQL — `PostgresExecutor` (#720)
+
+With the `postgres` feature (default), `PostgresExecutor` is a
+`CommandExecutor` whose command is SQL. The client is tokio-postgres in this
+process, speaking the wire protocol over a `DbStreamOpener` — normally
+`SshTunnelOpener`, a `direct-tcpip` tunnel on the tab's `SshExecutor`. No
+`psql` on the SSH host or on the user's machine.
+
+```rust
+use std::sync::Arc;
+use filar_transport::{PostgresExecutor, PostgresOptions, SshTunnelOpener, CommandExecutor,
+    DEFAULT_TUNNEL_OPEN_TIMEOUT};
+
+let opener = SshTunnelOpener::new(ssh_exec.clone(), "db.internal", 5432, DEFAULT_TUNNEL_OPEN_TIMEOUT);
+let mut opts = PostgresOptions::new("db.internal", "app", "reader");
+opts.password_secret = Some("PG_APP_PASSWORD".into()); // looked up in the SecretProvider
+let pg = PostgresExecutor::connect(opts, Arc::new(opener), secrets).await?;
+let result = pg.run("SELECT id, name FROM users LIMIT 10").await?;
+```
+
+- **Result.** `stdout` is a psql-style text table with `(N rows)`; `NULL` is
+  shown as `NULL`, control characters escaped; a column is padded to at
+  most 64 characters. A query that returns columns gives a table even with
+  no rows (`(0 rows)`); a statement without result columns (`INSERT`,
+  `SET`, …) gives `OK (N rows affected)`. Server errors (`ERROR 42703: …`,
+  with `DETAIL`/`HINT`) and notices go to `stderr`; `exit_code` is `0` or
+  `1`. `Err` when the connection fails, and when a query outlives its time
+  budget (below) — then the connection is closed, but the statement may
+  still have run on the server.
+- **Read-only by default** (`PostgresOptions::read_only`). Each query is one
+  statement — enforced by preparing it first, the server refuses to prepare
+  several — inside its own `BEGIN TRANSACTION READ ONLY` … `ROLLBACK`; the
+  session also sets `default_transaction_read_only`. The server rejects
+  writes (SQLSTATE 25006); nothing depends on parsing SQL here. With
+  `read_only = false` the query runs as given (several statements allowed);
+  gating writes is the SQL gate's job (#722).
+- **Limits** (`DbLimits`): `max_rows` 1000 and `max_bytes` 1 MiB of
+  (escaped) cell text across all result sets of a query; `statement_timeout`
+  30 s, set on the session. The whole query — transaction start, statement,
+  cleanup — has a client budget of `statement_timeout` + 5 s; past it the
+  client sends a cancel request, closes the connection and returns `Err`.
+  Past a row or byte limit the output is cut with a note. Read-only: the
+  client stops reading and cancels the rest. Write mode: the rest is read
+  and discarded, so success is reported only once the whole batch finished.
+- **Cancel.** `cancel()` sends PostgreSQL's cancel request over a fresh
+  stream from the opener; it takes no lock held by `run()`. A sent request
+  is not proof the query stopped. A connection that got a cancel request is
+  retired after the query, so a late request cannot hit the next query.
+- **Startup** (TLS, authentication, session setup) is bounded by 30 s after
+  the tunnel opens.
+- **TLS** (`DbTlsMode`): `VerifyFull { ca_file }` by default — certificate
+  checked against `PostgresOptions::host` and the public web roots plus an
+  optional PEM bundle for a private CA. `Disable` must be chosen explicitly.
+- **Secrets.** The password only from the `SecretProvider` under
+  `password_secret` (looked up off the async runtime, zeroized after use);
+  never logged, never in an error or `Debug`.
+- **Reconnect.** A closed connection — or one left mid-query by a dropped
+  `run` future — is re-opened before the next query, before anything of it
+  is sent; a connection that broke mid-query is dropped and the error
+  returned, without a retry. The SSH connection under the tunnel is not
+  re-dialled here: while it is down, opening fails.
 
 ## WinRM — `WinrmExecutor` (#708)
 
