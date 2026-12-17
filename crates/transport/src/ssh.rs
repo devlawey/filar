@@ -258,9 +258,11 @@ pub struct SshSession {
     /// Event receiver from the reader task, wrapped in a mutex so `run()`
     /// can call `recv()` (which needs `&mut`). `cancel()` never touches this.
     event_rx: Mutex<mpsc::UnboundedReceiver<ChannelEvent>>,
-    /// SSH session handle (for disconnect in `close()`). `Handle` contains a
-    /// `JoinHandle` which is `Send` but not `Sync`, so we wrap in `Mutex`.
-    session: Mutex<Handle<SshHandler>>,
+    /// SSH session handle: opens side channels (interrupt, SFTP, tunnels)
+    /// and disconnects in `close()`. Every `Handle` method takes `&self` and
+    /// the handle is `Sync`, so no lock: a slow channel open (a tunnel waits
+    /// for sshd's own TCP connect, #719) never holds up `cancel()`.
+    session: Handle<SshHandler>,
     /// Monotonic counter for request IDs.
     req_counter: AtomicU64,
     /// PID of the remote shell, learned at connect (`$$`); `cancel()`
@@ -435,7 +437,7 @@ impl SshSession {
             cmd_tx,
             run_lock: Mutex::new(()),
             event_rx: Mutex::new(event_rx),
-            session: Mutex::new(session),
+            session,
             req_counter: AtomicU64::new(0),
             shell_pid,
             shutdown,
@@ -554,13 +556,11 @@ impl SshSession {
         let pid = self.shell_pid.ok_or_else(|| {
             CoreError::Other("cannot interrupt: the remote shell did not report its PID".into())
         })?;
-        let mut channel = {
-            let session = self.session.lock().await;
-            session
-                .channel_open_session()
-                .await
-                .map_err(|e| CoreError::Other(format!("failed to open interrupt channel: {e}")))?
-        };
+        let mut channel = self
+            .session
+            .channel_open_session()
+            .await
+            .map_err(|e| CoreError::Other(format!("failed to open interrupt channel: {e}")))?;
         channel
             .exec(true, interrupt_command(pid))
             .await
@@ -605,20 +605,38 @@ impl SshSession {
 
     /// Open a new session channel on this connection (for a subsystem such
     /// as `sftp`, #533). The shell channel, its cwd and a running command are
-    /// not touched; the handle lock is held only while the channel opens.
+    /// not touched.
     pub(crate) async fn open_channel(&self) -> Result<Channel<Msg>> {
-        let session = self.session.lock().await;
-        session
+        self.session
             .channel_open_session()
             .await
             .map_err(|e| CoreError::Other(format!("failed to open channel: {e}")))
     }
 
+    /// Ask sshd to open a TCP connection to `host:port` and return the
+    /// `direct-tcpip` channel carrying it (#719). Unbounded: the caller
+    /// applies the timeout.
+    pub(crate) async fn open_direct_tcpip(&self, host: &str, port: u16) -> Result<Channel<Msg>> {
+        self.session
+            .channel_open_direct_tcpip(
+                host,
+                u32::from(port),
+                crate::tunnel::ORIGINATOR_ADDRESS,
+                crate::tunnel::ORIGINATOR_PORT,
+            )
+            .await
+            .map_err(|e| {
+                CoreError::Other(format!(
+                    "the SSH server did not open a tunnel to {host}:{port}: {e}"
+                ))
+            })
+    }
+
     /// Disconnect the SSH session.
     pub async fn close(&self) -> Result<()> {
         self.mark_shutdown();
-        let session = self.session.lock().await;
-        let _ = session
+        let _ = self
+            .session
             .disconnect(Disconnect::ByApplication, "", "English")
             .await;
         info!("SSH session closed");
@@ -812,6 +830,40 @@ impl SshExecutor {
         let channel = self.session.read().await.open_channel().await?;
         let channel = request_subsystem(channel, "sftp").await?;
         crate::sftp::SftpFileTransfer::from_channel(channel, &self.target.name, None).await
+    }
+
+    /// Open a `direct-tcpip` tunnel to `host:port` (as resolved by the SSH
+    /// server) on this executor's connection (#719). Same host key and
+    /// authentication as the shell; nothing runs on the remote side. The
+    /// shell, its cwd and a running command are untouched, and `cancel()`
+    /// stays available while the tunnel opens.
+    ///
+    /// Opening is bounded by `timeout` (see
+    /// [`DEFAULT_TUNNEL_OPEN_TIMEOUT`](crate::tunnel::DEFAULT_TUNNEL_OPEN_TIMEOUT));
+    /// dropping the returned future abandons the request. The tunnel does not
+    /// survive a reconnect of the executor: the old connection, and every
+    /// tunnel on it, goes away, so the consumer opens a new one.
+    pub async fn open_tunnel(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<crate::tunnel::SshTunnel> {
+        crate::tunnel::validate_tunnel_target(host, port)?;
+        // The read guard keeps the session alive while the channel opens; a
+        // reconnect waits at most `timeout` for it.
+        let channel = {
+            let session = self.session.read().await;
+            crate::tunnel::open_with_timeout(
+                session.open_direct_tcpip(host, port),
+                timeout,
+                host,
+                port,
+            )
+            .await?
+        };
+        info!(host, port, "SSH tunnel opened");
+        Ok(crate::tunnel::SshTunnel::from_io(channel.into_stream(), host, port))
     }
 
     fn store_cwd_from(&self, result: &Result<CommandResult>) {
@@ -1397,6 +1449,39 @@ fn check_host_key(
 mod tests {
     use super::*;
     use filar_core::SshAuth;
+
+    /// Integration test (#719): a `direct-tcpip` tunnel reaches a service
+    /// that listens on the SSH server's loopback. Inside the container run
+    /// `printf 'hello\n' | nc -l -p 7000` (or any line server) first.
+    #[tokio::test]
+    #[ignore = "requires Docker sshd container on port 2222 with a service on its 127.0.0.1:7000"]
+    async fn ssh_tunnel_reaches_a_service_behind_the_host() {
+        use tokio::io::AsyncReadExt;
+        let target = SshTarget {
+            name: "test".into(),
+            host: "127.0.0.1".into(),
+            port: 2222,
+            user: "testuser".into(),
+            auth: SshAuth::Password { password: None },
+            host_key_policy: HostKeyPolicy::Tofu,
+            tags: Vec::new(),
+        };
+        std::env::var("SSH_PASSWORD")
+            .expect("set SSH_PASSWORD to run ignored SSH integration tests");
+        let exec = SshExecutor::connect(&target).await.unwrap();
+        let mut tunnel = exec
+            .open_tunnel("127.0.0.1", 7000, crate::tunnel::DEFAULT_TUNNEL_OPEN_TIMEOUT)
+            .await
+            .unwrap();
+        let mut line = vec![0u8; 6];
+        tunnel.read_exact(&mut line).await.unwrap();
+        assert_eq!(line, b"hello\n");
+        tunnel.close().await.unwrap();
+        // The shell on the same connection is unaffected.
+        let echo = exec.session.read().await.run("echo still-here").await.unwrap();
+        assert_eq!(echo.stdout.trim(), "still-here");
+        exec.close().await.unwrap();
+    }
 
     /// Integration test (#437): `cancel()` really stops a running command
     /// on the host, and the shell stays usable — the next command is not

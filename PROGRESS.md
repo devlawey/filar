@@ -15965,3 +15965,40 @@ net-fleet-01 принимает `show running` и требует, чтобы в�
 Сборка и тесты workspace на Windows прошли; проверен audit CLI.
 Ручной smoke недоступен: ошибка Windows Computer Use, стенда macOS нет.
 Выпуск по согласованному исключению для недоступного стенда.
+
+## 2026-12-17 — #719: SSH-туннель direct-tcpip (веха 3.6.0)
+
+**Сделано.** Модуль `crates/transport/src/tunnel.rs`: `SshTunnel`
+(`AsyncRead + AsyncWrite`), `validate_tunnel_target`,
+`DEFAULT_TUNNEL_OPEN_TIMEOUT` (15 с). `SshExecutor::open_tunnel(host, port,
+timeout)` открывает `direct-tcpip` канал на соединении вкладки через
+`SshSession::open_direct_tcpip` и отдаёт поток канала.
+
+**Решения.**
+- Форма — поток в процессе, без локального слушателя: порт на машине
+  пользователя не открывается, закрывать нечего. Originator — `127.0.0.1:0`.
+- Жизненный цикл: drop туннеля закрывает канал, `close()` сначала шлёт EOF;
+  закрытие executor'а закрывает все туннели; reconnect туннель не переживает —
+  потребитель открывает новый. Открытие ограничено таймаутом, брошенный
+  future отменяет запрос.
+- `SshSession.session` больше не под `Mutex`: все методы russh `Handle`
+  берут `&self`, а сам `Handle` — `Sync` (проверено). Иначе медленное
+  открытие туннеля (sshd отвечает после своего TCP connect) держало бы
+  мьютекс, который нужен `cancel()`. Пока туннель открывается, держится
+  read-guard executor'а — reconnect ждёт не дольше таймаута.
+- Подключение к туннелю из runner вкладки (`ExecutorEntry.ssh_exec`) — в
+  потребителях (#720/#721/#724): здесь только API транспорта.
+
+**Контракты.** `CommandExecutor` и `LlmClient` не менялись. Новые публичные
+типы: `SshTunnel`, `TunnelIo`, `validate_tunnel_target`,
+`DEFAULT_TUNNEL_OPEN_TIMEOUT`, метод `SshExecutor::open_tunnel`
+(`docs/ENGINE_API.md`).
+
+**Тесты.** 7 юнит-тестов на мок-потоке (`tokio::io::duplex`): байты в обе
+стороны, EOF при `close()`, закрытие при drop, таймаут с целью в тексте
+ошибки, проброс результата, валидация цели, `Debug` без лишнего.
+Интеграционный `ssh_tunnel_reaches_a_service_behind_the_host` — `#[ignore]`
+(docker-sshd + сервис на 127.0.0.1:7000 внутри контейнера), ручной.
+
+**Дальше.** #720 (Postgres-executor поверх туннеля), #721 (MySQL).
+

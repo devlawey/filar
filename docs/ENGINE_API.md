@@ -210,6 +210,38 @@ exec.close().await?;
   Profiles without privileged mode (NX-OS, Junos) refuse `enable` without
   sending anything.
 
+## SSH tunnel — `SshTunnel` (#719)
+
+`SshExecutor::open_tunnel(host, port, timeout)` opens a `direct-tcpip`
+channel (RFC 4254 §7.2, what `ssh -L` uses) on the executor's existing
+connection: sshd connects to `host:port` as seen from the SSH server and the
+bytes travel inside the tab's SSH connection. Host key and authentication are
+the tab's; nothing is installed or started on the remote side.
+
+```rust
+use filar_transport::{SshExecutor, DEFAULT_TUNNEL_OPEN_TIMEOUT};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+let mut tunnel = exec.open_tunnel("db.internal", 5432, DEFAULT_TUNNEL_OPEN_TIMEOUT).await?;
+tunnel.write_all(b"...").await?;      // SshTunnel: AsyncRead + AsyncWrite
+tunnel.close().await?;                // EOF, then the channel closes
+```
+
+- **Form.** An in-process stream, not a local listener: no port is opened on
+  the user's machine, so nothing else can reach the tunnel and there is no
+  listener to leak.
+- **Lifecycle.** Dropping `SshTunnel` closes the channel; `close()` sends EOF
+  first. Closing the executor closes every tunnel on it. A tunnel does not
+  survive an executor reconnect — open a new one.
+- **Timeout and cancel.** Opening is bounded by `timeout`
+  (`DEFAULT_TUNNEL_OPEN_TIMEOUT`, 15 s; sshd answers only after its own TCP
+  connect). Dropping the future abandons the request. Opening never blocks
+  `cancel()` of a running command.
+- **Validation.** `validate_tunnel_target` refuses an empty host, whitespace
+  or control characters, a host over 253 bytes and port `0` before anything
+  is sent.
+- Errors name the target (`host:port`) and never a credential.
+
 ## WinRM — `WinrmExecutor` (#708)
 
 With the `winrm` feature, `WinrmExecutor` is another `CommandExecutor` for

@@ -11,6 +11,10 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ## [Unreleased]
 
+### Added
+
+- SSH tunnels: `SshExecutor::open_tunnel` opens a `direct-tcpip` channel to `host:port` behind the SSH server on the tab's existing connection (same host key and authentication, nothing started on the remote side) and returns `SshTunnel`, an in-process `AsyncRead`/`AsyncWrite` stream with no local listener; it closes on drop or `close()` (EOF first) and with the connection, opening is bounded by a timeout and never blocks interrupting a running command ([#719](https://github.com/devlawey/filar/issues/719)).
+
 ## [3.5.0] - 2026-12-17
 
 ### Added
