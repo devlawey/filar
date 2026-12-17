@@ -20,7 +20,11 @@
 //!   connection sshd made); [`SshTunnel::close`] does the same after sending
 //!   EOF first, for a polite shutdown;
 //! - closing the tab's connection closes every tunnel on it;
-//! - opening is bounded by a timeout; dropping the opening future cancels it.
+//! - opening is bounded by one timeout that also covers taking the session;
+//!   if sshd accepts after the caller has gone (timeout, cancelled
+//!   operation), the late channel is closed right away;
+//! - an executor reconnect disconnects the old connection, and its tunnels
+//!   with it.
 //!
 //! Nothing is installed, copied or started on the remote side (invariant 1):
 //! sshd's own forwarding does the work and keeps nothing once the channel is
@@ -35,6 +39,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::oneshot;
 
 use filar_core::{CoreError, Result};
 
@@ -159,6 +164,37 @@ pub fn validate_tunnel_target(host: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
+/// Run `open` in its own task and deliver its result on the returned
+/// receiver. If nobody is listening any more when an open succeeds (the
+/// caller timed out or was cancelled), the opened value goes to
+/// `close_orphan` instead of being dropped silently — for an SSH channel
+/// that means sending `CLOSE`, so a late `direct-tcpip` confirmation does not
+/// leave a channel open until the connection ends.
+pub(crate) fn spawn_open<T, F, C, CF>(open: F, close_orphan: C) -> oneshot::Receiver<Result<T>>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T>> + Send + 'static,
+    C: FnOnce(T) -> CF + Send + 'static,
+    CF: Future<Output = ()> + Send,
+{
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let result = open.await;
+        if let Err(Ok(orphan)) = tx.send(result) {
+            close_orphan(orphan).await;
+        }
+    });
+    rx
+}
+
+/// Wait for the result of [`spawn_open`]. A vanished opener task (runtime
+/// shutting down) is an error, not a hang.
+pub(crate) async fn await_open<T>(pending: oneshot::Receiver<Result<T>>) -> Result<T> {
+    pending
+        .await
+        .map_err(|_| CoreError::Other("the tunnel opener stopped before an answer".into()))?
+}
+
 /// Run the channel-opening future `open` with a deadline; on expiry the
 /// future is dropped (which abandons the request) and a timeout error naming
 /// the target is returned.
@@ -244,6 +280,44 @@ mod tests {
         .await
         .unwrap_err();
         assert!(refused.to_string().contains("refused"));
+    }
+
+    #[tokio::test]
+    async fn spawned_open_delivers_to_a_waiting_caller() {
+        let pending = spawn_open(async { Ok(5u8) }, |_v| async {});
+        assert_eq!(await_open(pending).await.unwrap(), 5);
+    }
+
+    #[tokio::test]
+    async fn spawned_open_passes_a_refusal_through() {
+        let pending = spawn_open(
+            async { Err::<u8, _>(CoreError::Other("refused".into())) },
+            |_v| async {},
+        );
+        assert!(await_open(pending).await.unwrap_err().to_string().contains("refused"));
+    }
+
+    #[tokio::test]
+    async fn late_open_after_the_caller_left_is_closed() {
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let pending = spawn_open(
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok(42u32)
+            },
+            move |v| async move {
+                let _ = closed_tx.send(v);
+            },
+        );
+        // The caller times out before the open finishes.
+        let timed_out =
+            open_with_timeout(await_open(pending), Duration::from_millis(5), "db", 5432).await;
+        assert!(timed_out.is_err());
+        let orphan = tokio::time::timeout(Duration::from_secs(2), closed_rx)
+            .await
+            .expect("the late channel was not handed to close_orphan")
+            .unwrap();
+        assert_eq!(orphan, 42);
     }
 
     #[test]

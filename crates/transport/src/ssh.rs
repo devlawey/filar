@@ -260,9 +260,10 @@ pub struct SshSession {
     event_rx: Mutex<mpsc::UnboundedReceiver<ChannelEvent>>,
     /// SSH session handle: opens side channels (interrupt, SFTP, tunnels)
     /// and disconnects in `close()`. Every `Handle` method takes `&self` and
-    /// the handle is `Sync`, so no lock: a slow channel open (a tunnel waits
-    /// for sshd's own TCP connect, #719) never holds up `cancel()`.
-    session: Handle<SshHandler>,
+    /// the handle is `Sync`, so no lock; it is shared (`Arc`) with the task
+    /// that supervises a tunnel open (#719), so a slow open — sshd answers
+    /// only after its own TCP connect — runs outside any of our locks.
+    session: Arc<Handle<SshHandler>>,
     /// Monotonic counter for request IDs.
     req_counter: AtomicU64,
     /// PID of the remote shell, learned at connect (`$$`); `cancel()`
@@ -437,7 +438,7 @@ impl SshSession {
             cmd_tx,
             run_lock: Mutex::new(()),
             event_rx: Mutex::new(event_rx),
-            session,
+            session: Arc::new(session),
             req_counter: AtomicU64::new(0),
             shell_pid,
             shutdown,
@@ -613,23 +614,38 @@ impl SshSession {
             .map_err(|e| CoreError::Other(format!("failed to open channel: {e}")))
     }
 
-    /// Ask sshd to open a TCP connection to `host:port` and return the
-    /// `direct-tcpip` channel carrying it (#719). Unbounded: the caller
-    /// applies the timeout.
-    pub(crate) async fn open_direct_tcpip(&self, host: &str, port: u16) -> Result<Channel<Msg>> {
-        self.session
-            .channel_open_direct_tcpip(
-                host,
-                u32::from(port),
-                crate::tunnel::ORIGINATOR_ADDRESS,
-                crate::tunnel::ORIGINATOR_PORT,
-            )
-            .await
-            .map_err(|e| {
-                CoreError::Other(format!(
-                    "the SSH server did not open a tunnel to {host}:{port}: {e}"
-                ))
-            })
+    /// Ask sshd to open a TCP connection to `host:port` over a `direct-tcpip`
+    /// channel (#719). The request runs in its own task that owns a share of
+    /// the handle, so the caller holds no lock while sshd connects; the
+    /// channel arrives on the returned receiver. If the caller has gone by
+    /// the time sshd accepts (timeout, cancelled operation), the task closes
+    /// the channel instead of leaving it open until the connection ends.
+    pub(crate) fn spawn_direct_tcpip(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> tokio::sync::oneshot::Receiver<Result<Channel<Msg>>> {
+        let handle = Arc::clone(&self.session);
+        let host = host.to_string();
+        let open = async move {
+            handle
+                .channel_open_direct_tcpip(
+                    host.as_str(),
+                    u32::from(port),
+                    crate::tunnel::ORIGINATOR_ADDRESS,
+                    crate::tunnel::ORIGINATOR_PORT,
+                )
+                .await
+                .map_err(|e| {
+                    CoreError::Other(format!(
+                        "the SSH server did not open a tunnel to {host}:{port}: {e}"
+                    ))
+                })
+        };
+        crate::tunnel::spawn_open(open, |channel: Channel<Msg>| async move {
+            debug!("closing a tunnel channel accepted after its opener left");
+            let _ = channel.close().await;
+        })
     }
 
     /// Disconnect the SSH session.
@@ -835,8 +851,9 @@ impl SshExecutor {
     /// Open a `direct-tcpip` tunnel to `host:port` (as resolved by the SSH
     /// server) on this executor's connection (#719). Same host key and
     /// authentication as the shell; nothing runs on the remote side. The
-    /// shell, its cwd and a running command are untouched, and `cancel()`
-    /// stays available while the tunnel opens.
+    /// shell, its cwd and a running command are untouched, and no lock is
+    /// held while sshd connects, so `cancel()` and a reconnect never wait on
+    /// a tunnel being opened.
     ///
     /// Opening is bounded by `timeout` (see
     /// [`DEFAULT_TUNNEL_OPEN_TIMEOUT`](crate::tunnel::DEFAULT_TUNNEL_OPEN_TIMEOUT));
@@ -850,18 +867,20 @@ impl SshExecutor {
         timeout: Duration,
     ) -> Result<crate::tunnel::SshTunnel> {
         crate::tunnel::validate_tunnel_target(host, port)?;
-        // The read guard keeps the session alive while the channel opens; a
-        // reconnect waits at most `timeout` for it.
-        let channel = {
-            let session = self.session.read().await;
-            crate::tunnel::open_with_timeout(
-                session.open_direct_tcpip(host, port),
-                timeout,
-                host,
-                port,
-            )
-            .await?
-        };
+        // One deadline covers taking the session (a queued reconnect can make
+        // that wait) and sshd's answer. The read guard is held only to start
+        // the request, never while sshd connects, so neither a reconnect nor
+        // `cancel()` waits on a tunnel being opened.
+        let channel = crate::tunnel::open_with_timeout(
+            async {
+                let pending = self.session.read().await.spawn_direct_tcpip(host, port);
+                crate::tunnel::await_open(pending).await
+            },
+            timeout,
+            host,
+            port,
+        )
+        .await?;
         info!(host, port, "SSH tunnel opened");
         Ok(crate::tunnel::SshTunnel::from_io(channel.into_stream(), host, port))
     }
@@ -1004,17 +1023,22 @@ impl SshExecutor {
                     continue;
                 }
             }
-            // Install the fresh session and drop the old one.
-            {
+            // Install the fresh session, then disconnect the old one.
+            let old = {
                 let mut guard = self.session.write().await;
                 let old = std::mem::replace(&mut *guard, fresh);
-                // The old session is already dead here; mark it so its
-                // reader task (if any lingers) treats closure as expected.
-                old.mark_shutdown();
                 // The replacement starts with a clean timeout streak
                 // (#687 review): nothing from the old session survives.
                 self.consecutive_timeouts.store(0, Ordering::Relaxed);
-            }
+                old
+            };
+            // A reconnect after marker timeouts (#684) can replace a
+            // connection that is still alive; dropping its handle would not
+            // end it while a tunnel (#719) or SFTP channel still holds it.
+            // Disconnect explicitly — outside the write guard — so nothing on
+            // the old connection outlives the swap. `close()` also marks the
+            // shutdown as expected for its reader task.
+            let _ = old.close().await;
             // The restore physically moved the fresh shell to the pending
             // target: clear exactly the selection it applied, or the next
             // command would re-apply a relative `cd` (#687 review). A

@@ -231,12 +231,16 @@ tunnel.close().await?;                // EOF, then the channel closes
   the user's machine, so nothing else can reach the tunnel and there is no
   listener to leak.
 - **Lifecycle.** Dropping `SshTunnel` closes the channel; `close()` sends EOF
-  first. Closing the executor closes every tunnel on it. A tunnel does not
-  survive an executor reconnect — open a new one.
-- **Timeout and cancel.** Opening is bounded by `timeout`
-  (`DEFAULT_TUNNEL_OPEN_TIMEOUT`, 15 s; sshd answers only after its own TCP
-  connect). Dropping the future abandons the request. Opening never blocks
-  `cancel()` of a running command.
+  first. Closing the executor closes every tunnel on it. An executor
+  reconnect disconnects the old connection, so its tunnels close too — open
+  a new one.
+- **Timeout and cancel.** One deadline, `timeout`
+  (`DEFAULT_TUNNEL_OPEN_TIMEOUT`, 15 s), covers taking the session and
+  sshd's answer (sshd answers only after its own TCP connect). The request
+  runs in its own task: no executor or session lock is held while sshd
+  connects, so neither `cancel()` nor a reconnect waits on a tunnel being
+  opened. If sshd accepts after the caller has gone (timeout, dropped
+  future), the late channel is closed at once.
 - **Validation.** `validate_tunnel_target` refuses an empty host, whitespace
   or control characters, a host over 253 bytes and port `0` before anything
   is sent.
