@@ -45,12 +45,21 @@ use zeroize::Zeroizing;
 
 use filar_core::{CoreError, Result, SecretProvider};
 
+use super::table::escape_cell;
 use super::{render_table, DbLimits, DbStreamOpener, DbTlsConnector, DbTlsMode};
 use crate::{CommandExecutor, CommandResult};
 
 /// Extra time the client waits beyond the server's `statement_timeout`
-/// before it cancels the query itself.
+/// for the whole query (transaction start, statement, cleanup) before it
+/// gives up, sends a cancel request and drops the connection.
 const CLIENT_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
+
+/// Bound on connecting: TLS and PostgreSQL startup plus session setup, after
+/// the tunnel is open.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bound on sending one cancel request (opening its stream included).
+const CANCEL_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How to reach and use one PostgreSQL database.
 #[derive(Debug, Clone)]
@@ -93,6 +102,19 @@ struct Connection {
     client: Client,
     /// Server notices (`NOTICE`, `WARNING`) since the last query started.
     notices: Arc<StdMutex<Vec<String>>>,
+    /// Task driving the connection; aborted when the connection is dropped,
+    /// so a connection retired mid-response does not linger.
+    driver: tokio::task::JoinHandle<()>,
+    /// Cleared while a query runs and set again only after it finished
+    /// cleanly: a `run` future dropped mid-query leaves the connection
+    /// marked unusable, and the next query reconnects.
+    reusable: bool,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
 }
 
 /// SQL executor for PostgreSQL over a [`DbStreamOpener`] (an SSH tunnel).
@@ -107,6 +129,11 @@ pub struct PostgresExecutor {
     cancel_token: StdMutex<Option<CancelToken>>,
     /// Whether a query is running right now.
     running: AtomicBool,
+    /// Set when a cancel request may have been sent for the current query.
+    /// PostgreSQL cancels whatever its backend runs when the request lands,
+    /// so a connection that got one is retired after the query instead of
+    /// serving the next query a late cancel.
+    cancel_sent: AtomicBool,
 }
 
 impl std::fmt::Debug for PostgresExecutor {
@@ -128,7 +155,13 @@ impl PostgresExecutor {
         opener: Arc<dyn DbStreamOpener>,
         secrets: Arc<dyn SecretProvider>,
     ) -> Result<Self> {
-        let tls = DbTlsConnector::new(&opts.tls, &opts.host)?;
+        // Building the TLS config may read `ca_file`: keep it off the runtime.
+        let tls = {
+            let (mode, host) = (opts.tls.clone(), opts.host.clone());
+            tokio::task::spawn_blocking(move || DbTlsConnector::new(&mode, &host))
+                .await
+                .map_err(|e| CoreError::Other(format!("TLS setup task failed: {e}")))??
+        };
         let exec = Self {
             opts,
             opener,
@@ -137,6 +170,7 @@ impl PostgresExecutor {
             conn: Mutex::new(None),
             cancel_token: StdMutex::new(None),
             running: AtomicBool::new(false),
+            cancel_sent: AtomicBool::new(false),
         };
         {
             let mut conn = exec.conn.lock().await;
@@ -179,6 +213,24 @@ impl PostgresExecutor {
         }
 
         let stream = self.opener.open().await?;
+        tokio::time::timeout(STARTUP_TIMEOUT, self.start_session(config, stream))
+            .await
+            .map_err(|_| {
+                CoreError::Other(format!(
+                    "PostgreSQL did not finish connecting within {}s",
+                    STARTUP_TIMEOUT.as_secs()
+                ))
+            })?
+    }
+
+    /// TLS, startup, authentication and session setup on an open stream.
+    /// Dropping this future (startup timeout) drops the partial connection
+    /// and aborts its driver.
+    async fn start_session(
+        &self,
+        config: tokio_postgres::Config,
+        stream: crate::tunnel::SshTunnel,
+    ) -> Result<Connection> {
         let (client, mut connection) = config
             .connect_raw(stream, self.tls.clone())
             .await
@@ -187,7 +239,7 @@ impl PostgresExecutor {
         // Drive the connection; collect notices for the running query.
         let notices = Arc::new(StdMutex::new(Vec::new()));
         let sink = Arc::clone(&notices);
-        tokio::spawn(async move {
+        let driver = tokio::spawn(async move {
             let mut messages = futures::stream::poll_fn(move |cx| connection.poll_message(cx));
             while let Some(message) = messages.next().await {
                 match message {
@@ -202,38 +254,53 @@ impl PostgresExecutor {
                 }
             }
         });
+        let conn = Connection {
+            client,
+            notices,
+            driver,
+            reusable: true,
+        };
 
         let timeout_ms = self.opts.limits.statement_timeout.as_millis();
         let mut setup = format!("SET statement_timeout = {timeout_ms}");
         if self.opts.read_only {
             setup.push_str("; SET default_transaction_read_only = on");
         }
-        client
+        conn.client
             .batch_execute(&setup)
             .await
             .map_err(|e| CoreError::Other(format!("PostgreSQL session setup failed: {}", describe_error(&e))))?;
 
-        *lock(&self.cancel_token) = Some(client.cancel_token());
+        *lock(&self.cancel_token) = Some(conn.client.cancel_token());
         info!(host = %self.opts.host, database = %self.opts.database, read_only = self.opts.read_only, "PostgreSQL connected");
-        Ok(Connection { client, notices })
+        Ok(conn)
     }
 
     /// Send PostgreSQL's cancel request for the running query over a new
-    /// stream. Best effort: the query may finish first.
+    /// stream, bounded in time. Best effort: the query may finish first, and
+    /// a sent request is not proof that the server stopped the query. Marks
+    /// the connection for retirement after the query.
     async fn send_cancel(&self) -> Result<()> {
         let Some(token) = lock(&self.cancel_token).clone() else {
             return Ok(());
         };
-        let stream = self.opener.open().await?;
-        token
-            .cancel_query_raw(stream, self.tls.clone())
+        self.cancel_sent.store(true, Ordering::SeqCst);
+        let send = async {
+            let stream = self.opener.open().await?;
+            token
+                .cancel_query_raw(stream, self.tls.clone())
+                .await
+                .map_err(|e| CoreError::Other(format!("PostgreSQL cancel failed: {}", describe_error(&e))))
+        };
+        tokio::time::timeout(CANCEL_SEND_TIMEOUT, send)
             .await
-            .map_err(|e| CoreError::Other(format!("PostgreSQL cancel failed: {}", describe_error(&e))))
+            .map_err(|_| CoreError::Other("PostgreSQL cancel request could not be sent in time".into()))?
     }
 
-    /// Run `sql` on `client`, applying the limits. Returns the rendered
-    /// output and the server's error, if any; `Err` only for a broken
-    /// connection.
+    /// Run `sql` on `client`, applying the limits: transaction start,
+    /// statement and cleanup. Returns the rendered output and the server's
+    /// error, if any; `Err` for a broken connection. The caller bounds the
+    /// whole call in time.
     async fn execute(&self, client: &Client, sql: &str) -> Result<QueryOutcome> {
         if self.opts.read_only {
             client
@@ -262,76 +329,85 @@ impl PostgresExecutor {
         client.batch_execute("ROLLBACK").await.map_err(connection_error)
     }
 
-    /// Read result sets from `stream` until it ends, a limit is hit or the
-    /// client-side deadline passes.
+    /// Read result sets from `stream` until it ends or a limit is hit.
+    ///
+    /// Read-only: at a limit the client stops reading and cancels the rest —
+    /// the transaction is rolled back anyway. Write mode: rows past a limit
+    /// are discarded but the stream is read to its end, so success is
+    /// reported only once the server has finished the whole batch.
     async fn collect(
         &self,
         stream: impl Stream<Item = std::result::Result<SimpleQueryMessage, tokio_postgres::Error>>,
     ) -> Result<QueryOutcome> {
         let limits = self.opts.limits;
-        let deadline = Instant::now() + limits.statement_timeout + CLIENT_TIMEOUT_GRACE;
         let mut stream = std::pin::pin!(stream);
         let mut out = String::new();
         let mut set = ResultSet::default();
         let mut total_rows = 0usize;
         let mut total_bytes = 0usize;
         let mut cut = false;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let next = match tokio::time::timeout(remaining, stream.next()).await {
-                Ok(next) => next,
-                Err(_) => {
-                    warn!("PostgreSQL query outlived its timeout, cancelling");
-                    let _ = self.send_cancel().await;
-                    return Err(CoreError::Other(format!(
-                        "PostgreSQL query did not finish within {}s and was cancelled",
-                        (limits.statement_timeout + CLIENT_TIMEOUT_GRACE).as_secs()
-                    )));
-                }
-            };
+        let mut stopped_early = false;
+        while let Some(next) = stream.next().await {
             match next {
-                None => break,
-                Some(Ok(SimpleQueryMessage::RowDescription(columns))) => {
+                Ok(SimpleQueryMessage::RowDescription(columns)) => {
                     set.flush_into(&mut out, limits, false);
                     set.columns = columns.iter().map(|c| c.name().to_string()).collect();
                     set.has_columns = true;
                 }
-                Some(Ok(SimpleQueryMessage::Row(row))) => {
-                    let cells: Vec<Option<String>> =
-                        (0..row.len()).map(|i| row.get(i).map(str::to_string)).collect();
+                Ok(SimpleQueryMessage::Row(row)) => {
+                    if cut {
+                        continue; // write mode past a limit: keep reading, keep nothing
+                    }
+                    let mut cells = Vec::with_capacity(row.len());
+                    for i in 0..row.len() {
+                        let value = row.try_get(i).map_err(|e| {
+                            CoreError::Other(format!(
+                                "PostgreSQL returned column {i} that is not valid text: {e}"
+                            ))
+                        })?;
+                        cells.push(value.map(escape_cell));
+                    }
                     let bytes: usize = cells.iter().map(|c| c.as_ref().map_or(4, String::len)).sum();
                     if total_rows >= limits.max_rows || total_bytes + bytes > limits.max_bytes {
                         cut = true;
-                        break;
+                        set.truncated = true;
+                        if self.opts.read_only {
+                            stopped_early = true;
+                            break;
+                        }
+                        continue;
                     }
                     total_rows += 1;
                     total_bytes += bytes;
                     set.rows.push(cells);
                 }
-                Some(Ok(SimpleQueryMessage::CommandComplete(n))) => {
+                Ok(SimpleQueryMessage::CommandComplete(n)) => {
                     if set.has_columns {
-                        set.flush_into(&mut out, limits, false);
+                        let truncated = set.truncated;
+                        set.flush_into(&mut out, limits, truncated);
                     } else {
                         out.push_str(&format!("OK ({n} rows affected)\n"));
                     }
                 }
-                Some(Ok(_)) => {}
-                Some(Err(e)) => {
+                Ok(_) => {}
+                Err(e) => {
                     let mut failure = server_failure(e)?;
-                    set.flush_into(&mut out, limits, false);
+                    let truncated = set.truncated;
+                    set.flush_into(&mut out, limits, truncated);
                     out.push_str(&failure.stdout);
                     failure.stdout = out;
                     return Ok(failure);
                 }
             }
         }
-        if cut {
+        if stopped_early {
             // Stop the server from producing the rest of the result.
             if let Err(e) = self.send_cancel().await {
                 debug!(error = %e, "could not cancel the rest of a truncated result");
             }
         }
-        set.flush_into(&mut out, limits, cut);
+        let truncated = set.truncated;
+        set.flush_into(&mut out, limits, truncated);
         Ok(QueryOutcome {
             stdout: out,
             error: None,
@@ -343,8 +419,12 @@ impl PostgresExecutor {
 #[derive(Default)]
 struct ResultSet {
     columns: Vec<String>,
+    /// Cells already escaped for display (see [`escape_cell`]); counted
+    /// against one query-wide byte budget in that form.
     rows: Vec<Vec<Option<String>>>,
     has_columns: bool,
+    /// Rows of this set were dropped by a limit.
+    truncated: bool,
 }
 
 impl ResultSet {
@@ -429,30 +509,60 @@ impl CommandExecutor for PostgresExecutor {
         let start = Instant::now();
         let mut guard = self.conn.lock().await;
         // Reconnect only here — before anything of this query is sent.
-        let stale = guard.as_ref().is_none_or(|c| c.client.is_closed());
+        let stale = guard
+            .as_ref()
+            .is_none_or(|c| !c.reusable || c.client.is_closed());
         if stale {
+            *guard = None;
             *guard = Some(self.open_connection().await?);
         }
-        let Some(conn) = guard.as_ref() else {
+        let Some(conn) = guard.as_mut() else {
             return Err(CoreError::Other("PostgreSQL connection unavailable".into()));
         };
         lock(&conn.notices).clear();
+        // Until the query has finished cleanly the connection must not be
+        // reused — not even if this future is dropped half-way.
+        conn.reusable = false;
+        self.cancel_sent.store(false, Ordering::SeqCst);
 
+        let budget = self.opts.limits.statement_timeout + CLIENT_TIMEOUT_GRACE;
         self.running.store(true, Ordering::SeqCst);
         let outcome = {
             let _running = RunningGuard(&self.running);
-            self.execute(&conn.client, command).await
+            tokio::time::timeout(budget, self.execute(&conn.client, command)).await
         };
         let notices = std::mem::take(&mut *lock(&conn.notices));
         let outcome = match outcome {
-            Ok(o) => o,
-            Err(e) => {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => {
                 // The connection is in an unknown state: start clean next time.
                 *guard = None;
                 *lock(&self.cancel_token) = None;
                 return Err(e);
             }
+            Err(_) => {
+                warn!("PostgreSQL query outlived its time budget, cancelling");
+                let sent = self.send_cancel().await;
+                *guard = None;
+                *lock(&self.cancel_token) = None;
+                let note = match sent {
+                    Ok(()) => "a cancel request was sent",
+                    Err(_) => "the cancel request could not be sent",
+                };
+                return Err(CoreError::Other(format!(
+                    "PostgreSQL query did not finish within {}s; {note} and the connection was closed — the statement may still have run",
+                    budget.as_secs()
+                )));
+            }
         };
+        if self.cancel_sent.swap(false, Ordering::SeqCst) {
+            // A cancel request may still be on its way to this backend: do
+            // not let it hit the next query.
+            *guard = None;
+            *lock(&self.cancel_token) = None;
+        } else {
+            conn.reusable = true;
+        }
 
         let mut stderr = notices.join("\n");
         if let Some(err) = &outcome.error {
@@ -473,6 +583,9 @@ impl CommandExecutor for PostgresExecutor {
     /// Cancel the running query with PostgreSQL's cancel request. With no
     /// query running there is nothing to cancel.
     async fn cancel(&self) -> Result<()> {
+        // Flag first, then look: if the query is still running at the look,
+        // `run` sees the flag when it finishes and retires the connection.
+        self.cancel_sent.store(true, Ordering::SeqCst);
         if !self.running.load(Ordering::SeqCst) {
             return Ok(());
         }

@@ -1,5 +1,10 @@
 //! Text rendering of a query result set, psql-style, with row and byte caps.
 
+/// Widest a column is padded to. A longer value is printed whole but does
+/// not widen the column, so one huge cell cannot multiply into padding on
+/// every other row.
+const MAX_ALIGN_WIDTH: usize = 64;
+
 /// A result set rendered as text, with what had to be cut off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedTable {
@@ -46,11 +51,14 @@ pub fn render_table(
     }
 
     let headers: Vec<String> = columns.iter().map(|c| escape_cell(c)).collect();
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    let mut widths: Vec<usize> = headers
+        .iter()
+        .map(|h| h.chars().count().min(MAX_ALIGN_WIDTH))
+        .collect();
     for row in &kept {
         for (i, cell) in row.iter().enumerate() {
             if let Some(w) = widths.get_mut(i) {
-                *w = (*w).max(cell.chars().count());
+                *w = (*w).max(cell.chars().count().min(MAX_ALIGN_WIDTH));
             }
         }
     }
@@ -96,7 +104,9 @@ fn format_line(cells: &[String], widths: &[usize]) -> String {
     line
 }
 
-fn escape_cell(value: &str) -> String {
+/// Escape control characters so a value cannot break the table layout.
+/// Idempotent on its own output (a backslash is left as is).
+pub(crate) fn escape_cell(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
         match c {
@@ -154,6 +164,14 @@ mod tests {
         let rows = vec![vec![Some("a\nb\u{1b}".into())]];
         let t = render_table(&cols(&["v"]), &rows, 10, 100, false);
         assert!(t.text.contains("a\\nb\\u{1b}"), "{}", t.text);
+    }
+
+    #[test]
+    fn one_huge_cell_does_not_pad_every_row() {
+        let mut rows = vec![vec![Some("x".repeat(10_000)), Some("a".into())]];
+        rows.extend((0..100).map(|_| vec![Some(String::new()), Some("b".into())]));
+        let t = render_table(&cols(&["big", "v"]), &rows, 1000, usize::MAX, false);
+        assert!(t.text.len() < 10_000 + 101 * (MAX_ALIGN_WIDTH + 10), "{}", t.text.len());
     }
 
     #[test]

@@ -268,10 +268,14 @@ let result = pg.run("SELECT id, name FROM users LIMIT 10").await?;
 ```
 
 - **Result.** `stdout` is a psql-style text table with `(N rows)`; `NULL` is
-  shown as `NULL`, control characters escaped. A statement without rows
-  gives `OK (N rows affected)`. Server errors (`ERROR 42703: …`, with
-  `DETAIL`/`HINT`) and notices go to `stderr`; `exit_code` is `0` or `1`.
-  `Err` only when the connection itself fails.
+  shown as `NULL`, control characters escaped; a column is padded to at
+  most 64 characters. A query that returns columns gives a table even with
+  no rows (`(0 rows)`); a statement without result columns (`INSERT`,
+  `SET`, …) gives `OK (N rows affected)`. Server errors (`ERROR 42703: …`,
+  with `DETAIL`/`HINT`) and notices go to `stderr`; `exit_code` is `0` or
+  `1`. `Err` when the connection fails, and when a query outlives its time
+  budget (below) — then the connection is closed, but the statement may
+  still have run on the server.
 - **Read-only by default** (`PostgresOptions::read_only`). Each query is one
   statement — enforced by preparing it first, the server refuses to prepare
   several — inside its own `BEGIN TRANSACTION READ ONLY` … `ROLLBACK`; the
@@ -279,22 +283,31 @@ let result = pg.run("SELECT id, name FROM users LIMIT 10").await?;
   writes (SQLSTATE 25006); nothing depends on parsing SQL here. With
   `read_only = false` the query runs as given (several statements allowed);
   gating writes is the SQL gate's job (#722).
-- **Limits** (`DbLimits`): `max_rows` 1000, `max_bytes` 1 MiB of cell text,
-  `statement_timeout` 30 s (set on the session; the client cancels 5 s
-  later if the server did not). Past a row or byte limit the client stops
-  reading, cancels the rest on the server and says the output was
-  truncated.
+- **Limits** (`DbLimits`): `max_rows` 1000 and `max_bytes` 1 MiB of
+  (escaped) cell text across all result sets of a query; `statement_timeout`
+  30 s, set on the session. The whole query — transaction start, statement,
+  cleanup — has a client budget of `statement_timeout` + 5 s; past it the
+  client sends a cancel request, closes the connection and returns `Err`.
+  Past a row or byte limit the output is cut with a note. Read-only: the
+  client stops reading and cancels the rest. Write mode: the rest is read
+  and discarded, so success is reported only once the whole batch finished.
 - **Cancel.** `cancel()` sends PostgreSQL's cancel request over a fresh
-  stream from the opener; it takes no lock held by `run()`.
+  stream from the opener; it takes no lock held by `run()`. A sent request
+  is not proof the query stopped. A connection that got a cancel request is
+  retired after the query, so a late request cannot hit the next query.
+- **Startup** (TLS, authentication, session setup) is bounded by 30 s after
+  the tunnel opens.
 - **TLS** (`DbTlsMode`): `VerifyFull { ca_file }` by default — certificate
   checked against `PostgresOptions::host` and the public web roots plus an
   optional PEM bundle for a private CA. `Disable` must be chosen explicitly.
 - **Secrets.** The password only from the `SecretProvider` under
   `password_secret` (looked up off the async runtime, zeroized after use);
   never logged, never in an error or `Debug`.
-- **Reconnect.** A closed connection is re-opened before the next query —
-  before anything of it is sent; a connection that broke mid-query is
-  dropped and the error returned, without a retry.
+- **Reconnect.** A closed connection — or one left mid-query by a dropped
+  `run` future — is re-opened before the next query, before anything of it
+  is sent; a connection that broke mid-query is dropped and the error
+  returned, without a retry. The SSH connection under the tunnel is not
+  re-dialled here: while it is down, opening fails.
 
 ## WinRM — `WinrmExecutor` (#708)
 

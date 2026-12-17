@@ -407,7 +407,7 @@ async fn row_limit_truncates_and_cancels_the_rest() {
     assert_eq!(r.exit_code, Some(0));
     assert!(r.stdout.contains("(100 rows)"), "{}", &r.stdout[r.stdout.len() - 200..]);
     assert!(r.stdout.contains("output truncated"));
-    assert_eq!(*lock(&state.cancels), 1, "the rest of the result is cancelled");
+    wait_for_cancels(&state, 1).await; // the rest of the result is cancelled
     // The connection is still in step.
     let next = exec.run("SELECT * FROM t LIMIT 1").await.unwrap();
     assert!(next.stdout.contains("(1 row)"), "{}", next.stdout);
@@ -446,7 +446,103 @@ async fn cancel_stops_a_running_query() {
         .unwrap();
     assert_eq!(r.exit_code, Some(1));
     assert!(r.stderr.contains("57014"), "{}", r.stderr);
-    assert_eq!(*lock(&state.cancels), 1);
+    wait_for_cancels(&state, 1).await;
+}
+
+#[tokio::test]
+async fn write_mode_batch_past_the_limit_is_read_to_its_end() {
+    let mut opts = options();
+    opts.read_only = false;
+    opts.limits.max_rows = 10;
+    let (exec, state) = connect_with(opts).await;
+    let r = exec
+        .run("INSERT INTO t VALUES (1); SELECT * FROM t LIMIT 50")
+        .await
+        .unwrap();
+    assert_eq!(r.exit_code, Some(0), "{r:?}");
+    assert!(r.stdout.contains("OK (1 rows affected)"), "{}", r.stdout);
+    assert!(r.stdout.contains("(10 rows)"), "{}", r.stdout);
+    assert!(r.stdout.contains("output truncated"), "{}", r.stdout);
+    assert_eq!(*lock(&state.cancels), 0, "a write batch is never cut short");
+}
+
+#[tokio::test]
+async fn a_cancelled_connection_is_not_reused() {
+    let (exec, state) = connect_with(options()).await;
+    let exec = Arc::new(exec);
+    let running = tokio::spawn({
+        let exec = Arc::clone(&exec);
+        async move { exec.run("SELECT pg_sleep(60)").await }
+    });
+    wait_for_query(&state, "SELECT pg_sleep(60)").await;
+    exec.cancel().await.unwrap();
+    running.await.unwrap().unwrap();
+    let opened_before = *lock(&state.opened);
+    let next = exec.run("SELECT * FROM t LIMIT 1").await.unwrap();
+    assert_eq!(next.exit_code, Some(0));
+    assert_eq!(
+        *lock(&state.opened),
+        opened_before + 1,
+        "a late cancel must not reach the next query: new connection"
+    );
+}
+
+#[tokio::test]
+async fn idle_cancel_keeps_the_connection() {
+    let (exec, state) = connect_with(options()).await;
+    exec.cancel().await.unwrap();
+    exec.run("SELECT * FROM t LIMIT 1").await.unwrap();
+    assert_eq!(*lock(&state.opened), 1);
+}
+
+#[tokio::test]
+async fn a_dropped_run_leaves_the_connection_unusable() {
+    let (exec, state) = connect_with(options()).await;
+    let exec = Arc::new(exec);
+    let running = tokio::spawn({
+        let exec = Arc::clone(&exec);
+        async move { exec.run("SELECT pg_sleep(60)").await }
+    });
+    wait_for_query(&state, "SELECT pg_sleep(60)").await;
+    running.abort();
+    let _ = running.await;
+    let next = exec.run("SELECT * FROM t LIMIT 1").await.unwrap();
+    assert_eq!(next.exit_code, Some(0), "{next:?}");
+    assert_eq!(*lock(&state.opened), 2, "reconnected instead of reusing");
+}
+
+#[tokio::test]
+async fn query_past_its_time_budget_is_cancelled_and_reported() {
+    let mut opts = options();
+    opts.limits.statement_timeout = Duration::from_millis(100);
+    let (exec, state) = connect_with(opts).await;
+    let err = exec.run("SELECT pg_sleep(60)").await.unwrap_err().to_string();
+    assert!(err.contains("did not finish"), "{err}");
+    assert!(err.contains("cancel request was sent"), "{err}");
+    wait_for_cancels(&state, 1).await;
+    let next = exec.run("SELECT * FROM t LIMIT 1").await.unwrap();
+    assert_eq!(next.exit_code, Some(0));
+}
+
+/// The fake server counts a cancel request on its own task: wait for it.
+async fn wait_for_cancels(state: &FakeState, n: u32) {
+    for _ in 0..200 {
+        if *lock(&state.cancels) >= n {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(*lock(&state.cancels), n);
+}
+
+async fn wait_for_query(state: &FakeState, query: &str) {
+    for _ in 0..200 {
+        if lock(&state.log).iter().any(|q| q == query) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{query} never reached the server");
 }
 
 #[tokio::test]
