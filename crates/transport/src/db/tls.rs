@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -15,30 +15,7 @@ use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
 
 use filar_core::{CoreError, Result};
 
-/// TLS policy for the connection to a database server.
-///
-/// The connection already runs inside the SSH tunnel; TLS additionally
-/// protects the hop from the SSH host to the database and proves the
-/// server's identity.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DbTlsMode {
-    /// No TLS: for servers without it, where the SSH tunnel is the only
-    /// protection. Must be chosen explicitly.
-    Disable,
-    /// TLS with the certificate checked against the server's host name and
-    /// a trusted root (the public web roots, plus `ca_file` — a PEM bundle —
-    /// for a private CA). The default.
-    VerifyFull {
-        /// Extra trusted CA certificates (PEM), for a private CA.
-        ca_file: Option<PathBuf>,
-    },
-}
-
-impl Default for DbTlsMode {
-    fn default() -> Self {
-        Self::VerifyFull { ca_file: None }
-    }
-}
+use super::DbTlsMode;
 
 /// TLS connector for tokio-postgres built from a [`DbTlsMode`]. With
 /// [`DbTlsMode::Disable`] the connection never asks for TLS and this
@@ -171,6 +148,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for DbTlsStream<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn verify_full_is_the_default() {

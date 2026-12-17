@@ -8,11 +8,23 @@
 //! This module holds what every database executor shares: the stream opener
 //! (a fresh tunnel per connection and per cancel request), result limits,
 //! the TLS policy and the text-table rendering of a result set.
+//!
+//! - [`postgres`] (feature `postgres`) talks to the server over the tunnel
+//!   stream directly;
+//! - [`mysql`] (feature `mysql`) needs a TCP address, so it goes through a
+//!   one-shot `127.0.0.1` bridge to the tunnel (see the module docs).
 
+#[cfg(feature = "mysql")]
+mod bridge;
+#[cfg(feature = "mysql")]
+pub mod mysql;
+#[cfg(feature = "postgres")]
 pub mod postgres;
 mod table;
+#[cfg(feature = "postgres")]
 mod tls;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,8 +34,33 @@ use crate::ssh::SshExecutor;
 use crate::tunnel::SshTunnel;
 
 pub use table::{render_table, RenderedTable};
-pub use tls::DbTlsMode;
+#[cfg(feature = "postgres")]
 pub(crate) use tls::DbTlsConnector;
+
+/// TLS policy for the connection to a database server.
+///
+/// The connection already runs inside the SSH tunnel; TLS additionally
+/// protects the hop from the SSH host to the database and proves the
+/// server's identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbTlsMode {
+    /// No TLS: for servers without it, where the SSH tunnel is the only
+    /// protection. Must be chosen explicitly.
+    Disable,
+    /// TLS with the certificate checked against the server's host name and
+    /// a trusted root (the public web roots, plus `ca_file` — a PEM bundle —
+    /// for a private CA). The default.
+    VerifyFull {
+        /// Extra trusted CA certificates (PEM), for a private CA.
+        ca_file: Option<PathBuf>,
+    },
+}
+
+impl Default for DbTlsMode {
+    fn default() -> Self {
+        Self::VerifyFull { ca_file: None }
+    }
+}
 
 /// Default cap on rows shown from one query.
 pub const DEFAULT_MAX_ROWS: usize = 1000;
