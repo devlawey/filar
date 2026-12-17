@@ -353,6 +353,8 @@ impl PostgresExecutor {
                     set.flush_into(&mut out, limits, false);
                     set.columns = columns.iter().map(|c| c.name().to_string()).collect();
                     set.has_columns = true;
+                    // Past a query-wide limit every later set is cut too.
+                    set.truncated = cut;
                 }
                 Ok(SimpleQueryMessage::Row(row)) => {
                     if cut {

@@ -467,6 +467,20 @@ async fn write_mode_batch_past_the_limit_is_read_to_its_end() {
 }
 
 #[tokio::test]
+async fn result_sets_after_the_limit_are_marked_truncated() {
+    let mut opts = options();
+    opts.read_only = false;
+    opts.limits.max_rows = 3;
+    let (exec, _state) = connect_with(opts).await;
+    let r = exec
+        .run("SELECT * FROM t LIMIT 5; SELECT * FROM t LIMIT 2")
+        .await
+        .unwrap();
+    assert_eq!(r.exit_code, Some(0), "{r:?}");
+    assert_eq!(r.stdout.matches("output truncated").count(), 2, "{}", r.stdout);
+}
+
+#[tokio::test]
 async fn a_cancelled_connection_is_not_reused() {
     let (exec, state) = connect_with(options()).await;
     let exec = Arc::new(exec);
