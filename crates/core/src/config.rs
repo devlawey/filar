@@ -2500,6 +2500,11 @@ impl DbTarget {
         let field_error = |field: &str, message: &str| {
             CoreError::Config(format!("db_targets: \"{}\": {field}: {message}", self.name))
         };
+        // The name becomes the secret name `db_target:<name>` and the
+        // `--target db/<name>` argument: no whitespace in either.
+        if self.name.chars().any(char::is_whitespace) {
+            return Err(field_error("name", "must not contain whitespace"));
+        }
         if self.host.trim().is_empty() {
             return Err(field_error("host", "must not be empty"));
         }
@@ -2525,7 +2530,7 @@ impl DbTarget {
             return Err(field_error("ssh_target", "required: the [[ssh_targets]] entry to tunnel through"));
         }
         if let Some(path) = &self.ca_file {
-            if path.as_os_str().is_empty() {
+            if path.to_string_lossy().trim().is_empty() {
                 return Err(field_error("ca_file", "must not be empty"));
             }
             if self.ssl_mode == DbSslMode::Disable {
@@ -2719,11 +2724,15 @@ fn reject_db_secret_values(value: &toml::Value) -> std::result::Result<(), Strin
             if !table.contains_key(key) {
                 continue;
             }
-            let name = table
-                .get("name")
-                .and_then(toml::Value::as_str)
-                .filter(|name| !name.trim().is_empty())
-                .ok_or_else(|| format!("db_targets: name must not be empty (while rejecting {key})"))?;
+            let name = match table.get("name") {
+                Some(toml::Value::String(name)) if !name.trim().is_empty() => name,
+                Some(toml::Value::String(_)) | None => {
+                    return Err(format!("db_targets: name must not be empty (while rejecting {key})"));
+                }
+                Some(_) => {
+                    return Err(format!("db_targets: name must be a string (while rejecting {key})"));
+                }
+            };
             return Err(format!(
                 "db_targets: \"{name}\": {key}: values are forbidden; \
                  use password_source = \"keyring\", \"env\", \"secret_provider\" or \"none\""
@@ -3564,6 +3573,10 @@ confirm_mode = "explain"
         }
         let err = winrm_err_raw(&db_toml("").replace("name = \"shop-db\"", "name = \"\""));
         assert!(err.contains("db_targets: name must not be empty"), "{err}");
+        let err = winrm_err_raw(&db_toml("").replace("name = \"shop-db\"", "name = \"shop db\""));
+        assert!(err.contains("db_targets: \"shop db\": name: must not contain whitespace"), "{err}");
+        let err = db_err("ca_file = \"   \"\n");
+        assert!(err.contains("ca_file: must not be empty"), "{err}");
     }
 
     #[test]
@@ -3595,6 +3608,9 @@ confirm_mode = "explain"
             assert!(err.contains(&format!("db_targets: \"shop-db\": {key}: values are forbidden")), "{err}");
             assert!(!err.contains("hunter2-db"), "{err}");
         }
+        let err = winrm_err_raw(&db_toml("password = \"inline-db-3\"\n").replace("name = \"shop-db\"", "name = 7"));
+        assert!(err.contains("db_targets: name must be a string (while rejecting password)"), "{err}");
+        assert!(!err.contains("inline-db"), "{err}");
         for toml in [
             "db_targets = { name = \"x\", password = \"inline-db-1\" }\n",
             "db_targets = [\"inline-db-2\"]\n",
