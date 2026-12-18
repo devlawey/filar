@@ -564,12 +564,15 @@ async fn debug_does_not_show_secrets() {
 ///
 /// Needs docker-sshd on `127.0.0.1:2222` (`SSH_PASSWORD`) and a MySQL or
 /// MariaDB reachable from inside it at `FILAR_TEST_MYSQL_HOST` (port 3306,
-/// user `root`, password in `FILAR_TEST_MYSQL_PASSWORD`, TLS off).
+/// user `root`, password in `FILAR_TEST_MYSQL_PASSWORD`, TLS off) and a
+/// disposable, existing schema named by `FILAR_TEST_MYSQL_SCHEMA` (the write
+/// attempt targets it, never a system schema).
 #[tokio::test]
 #[ignore = "requires Docker sshd on port 2222 and a MySQL/MariaDB reachable from it"]
 async fn real_mysql_over_an_ssh_tunnel_is_read_only() {
     use filar_core::{EnvSecretProvider, HostKeyPolicy, SshAuth, SshTarget};
     let host = std::env::var("FILAR_TEST_MYSQL_HOST").expect("set FILAR_TEST_MYSQL_HOST");
+    let schema = std::env::var("FILAR_TEST_MYSQL_SCHEMA").expect("set FILAR_TEST_MYSQL_SCHEMA");
     let target = SshTarget {
         name: "test".into(),
         host: "127.0.0.1".into(),
@@ -586,7 +589,7 @@ async fn real_mysql_over_an_ssh_tunnel_is_read_only() {
         3306,
         crate::tunnel::DEFAULT_TUNNEL_OPEN_TIMEOUT,
     );
-    let mut opts = MysqlOptions::new(&host, Some("mysql"), "root");
+    let mut opts = MysqlOptions::new(&host, Some(&schema), "root");
     opts.password_secret = Some("FILAR_TEST_MYSQL_PASSWORD".into());
     opts.tls = DbTlsMode::Disable;
     let db = MysqlExecutor::connect(opts, Arc::new(opener), Arc::new(EnvSecretProvider::new()))
