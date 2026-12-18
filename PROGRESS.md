@@ -16219,3 +16219,39 @@ MAX_SQL_CHARS}`, `AgentBuilder::sql_target`,
 общем лимите `MAX_AUDIT_FIELD_CHARS` — трасса режется до 512 символов,
 пояснению достаётся остаток бюджета. CodeRabbit новых замечаний не дал.
 
+
+## 2026-12-18 — #723: цели [[db_targets]] в конфиге и валидация
+
+**Сделано.** `filar_core::DbTarget` (+ `DbPasswordSource`, `DbSslMode`,
+константы `DEFAULT_*` для портов, таймаута и лимитов), `Config::db_targets`,
+`Config::db_target(name)`. `DbEngine` — из #722.
+
+**Решения.**
+- Поля по issue: `name`, `engine` (обязателен), `host`, `port` (по умолчанию
+  движка), `database` (обязателен для PG, для MySQL опционален), `user`,
+  `password_source` (`keyring` по умолчанию / `env` → `DB_PASSWORD` /
+  `secret_provider` → `db_target:<имя>` / `none`), `ssh_target`, `ssl_mode`,
+  `ca_file`, `tags`, `timeout_secs`, `max_rows`, `max_bytes`.
+- `ssh_target` обязан ссылаться на `[[ssh_targets]]` (туннель — direct-tcpip
+  на SSH-соединении, #719); проверка в `Config::load` (`validate_db_tunnels`).
+- Имена — в общем пространстве целей (`validate_target_names`).
+- Секреты: пароля в конфиге нет; ключи `password`/`passwd`/`pass` режутся до
+  типизированного разбора без эха значения, как у net/winrm.
+- TLS: `verify_full` по умолчанию; `disable` только явно; `ca_file` с
+  `disable` — ошибка. Хвост ревью #721 закрыт так: MySQL + `disable` + пароль
+  — ошибка конфига, разрешается только явным
+  `allow_password_without_tls = true` (риск локального моста 127.0.0.1).
+  Для PG такой оговорки нет — клиент идёт в поток туннеля напрямую.
+- Лимиты/таймаут — числа в core (транспортный `DbLimits` собирается из них в
+  #724; core от transport не зависит).
+
+**Контракты.** `CommandExecutor`/`LlmClient` не менялись. `Config` получил
+поле `db_targets` (литералы без `..Default::default()` его требуют).
+
+**Тесты.** 11: отсутствие по умолчанию, дефолты (PG/MySQL), round-trip,
+валидация каждого поля с именем цели, несуществующий `ssh_target`,
+конфликт имён (с SSH и между БД), отказ от `password` без эха, отсутствие
+секрета в сериализации и `Debug`, MySQL без TLS с паролем, теги → политики.
+
+**Дальше.** #724 — вкладка БД, DBA-промпт, подключение `sql_target`.
+
