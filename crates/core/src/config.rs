@@ -112,6 +112,13 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub net_targets: Vec<NetTarget>,
 
+    /// Named databases from `[[db_targets]]` (#723), reached through an SSH
+    /// tunnel. They share the target namespace and tag-policy model with
+    /// the other target kinds. Only the password *source* lives here, never
+    /// the password.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub db_targets: Vec<DbTarget>,
+
     /// Centralised log stores from `[[log_sources]]` (#579), queried by the
     /// agent's `query_logs` tool from any tab. Keys are referenced by name
     /// (`key_env`) only.
@@ -158,6 +165,7 @@ impl Default for Config {
             kube_clusters: Vec::new(),
             winrm_targets: Vec::new(),
             net_targets: Vec::new(),
+            db_targets: Vec::new(),
             log_sources: Vec::new(),
             secret_provider: None,
             audit: AuditConfig::default(),
@@ -2320,6 +2328,374 @@ impl KubeCluster {
 }
 
 // ---------------------------------------------------------------------------
+// Database targets (#723)
+// ---------------------------------------------------------------------------
+
+/// Default PostgreSQL port.
+pub const DEFAULT_POSTGRES_PORT: u16 = 5432;
+/// Default MySQL/MariaDB port.
+pub const DEFAULT_MYSQL_PORT: u16 = 3306;
+/// Default statement timeout of a database target, in seconds.
+pub const DEFAULT_DB_TIMEOUT_SECS: u64 = 30;
+/// Default cap on rows kept from one query.
+pub const DEFAULT_DB_MAX_ROWS: usize = 1000;
+/// Default cap on the bytes of cell text kept from one query.
+pub const DEFAULT_DB_MAX_BYTES: usize = 1024 * 1024;
+
+impl DbEngine {
+    /// The engine's usual port.
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Postgres => DEFAULT_POSTGRES_PORT,
+            Self::Mysql => DEFAULT_MYSQL_PORT,
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|e| e.as_str() == value)
+    }
+}
+
+/// Where the password of a database target comes from. The configuration
+/// stores only this selector, never the password.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbPasswordSource {
+    /// OS credential store entry `db_target:<name>` (default).
+    #[default]
+    Keyring,
+    /// Process environment variable `DB_PASSWORD`.
+    Env,
+    /// The configured `[secret_provider]` chain, logical name
+    /// `db_target:<name>`.
+    SecretProvider,
+    /// No password: the server authenticates otherwise (trust, peer).
+    None,
+}
+
+impl DbPasswordSource {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "keyring" => Some(Self::Keyring),
+            "env" => Some(Self::Env),
+            "secret_provider" => Some(Self::SecretProvider),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// TLS mode of the connection from the SSH host to the database server.
+/// The connection already runs inside the SSH tunnel; TLS additionally
+/// protects the last hop and proves the server's identity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbSslMode {
+    /// Certificate checked against the database host name and a trusted
+    /// root (default).
+    #[default]
+    VerifyFull,
+    /// No TLS: the SSH tunnel is the only protection. Must be chosen
+    /// explicitly.
+    Disable,
+}
+
+impl DbSslMode {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "verify_full" => Some(Self::VerifyFull),
+            "disable" => Some(Self::Disable),
+            _ => None,
+        }
+    }
+}
+
+/// A named database from `[[db_targets]]` (#723), reached through an SSH
+/// tunnel opened on one of the [`ssh_targets`](Config::ssh_targets).
+///
+/// No secret value is deserialised, stored, serialised or exposed through
+/// `Debug`: the password is selected by
+/// [`password_source`](Self::password_source) and resolved through the
+/// `SecretProvider` at connect time. A `password` key in the file is
+/// rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "DbTargetFields")]
+pub struct DbTarget {
+    /// Target name, unique across every target kind.
+    pub name: String,
+    /// Database engine; required.
+    pub engine: DbEngine,
+    /// Database server host as seen from the SSH host.
+    pub host: String,
+    /// Database server port (default: the engine's).
+    pub port: u16,
+    /// Database to work in; required for PostgreSQL, optional for MySQL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    /// Login user name.
+    pub user: String,
+    /// Password source (default OS keyring).
+    pub password_source: DbPasswordSource,
+    /// The `[[ssh_targets]]` entry the tunnel is opened through.
+    pub ssh_target: String,
+    /// TLS mode (default `verify_full`).
+    pub ssl_mode: DbSslMode,
+    /// Extra trusted CA certificates (PEM) for `verify_full`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
+    /// MySQL only: allow a password with `ssl_mode = "disable"` (#721). The
+    /// MySQL client reaches the tunnel through a one-shot `127.0.0.1`
+    /// listener, and without TLS a local process that wins the race for it
+    /// can pose as the server and obtain the password. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_password_without_tls: bool,
+    /// Free-form tags; they feed [`tag_policy_floor`] like the tags of every
+    /// other target kind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Statement timeout in seconds (default 30).
+    pub timeout_secs: u64,
+    /// Rows kept from one query (default 1000).
+    pub max_rows: usize,
+    /// Bytes of cell text kept from one query (default 1 MiB).
+    pub max_bytes: usize,
+}
+
+impl DbTarget {
+    /// A target with the given name, engine, host, user and SSH target,
+    /// everything else at its default.
+    pub fn new(
+        name: impl Into<String>,
+        engine: DbEngine,
+        host: impl Into<String>,
+        user: impl Into<String>,
+        ssh_target: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            engine,
+            host: host.into(),
+            port: engine.default_port(),
+            database: None,
+            user: user.into(),
+            password_source: DbPasswordSource::Keyring,
+            ssh_target: ssh_target.into(),
+            ssl_mode: DbSslMode::VerifyFull,
+            ca_file: None,
+            allow_password_without_tls: false,
+            tags: Vec::new(),
+            timeout_secs: DEFAULT_DB_TIMEOUT_SECS,
+            max_rows: DEFAULT_DB_MAX_ROWS,
+            max_bytes: DEFAULT_DB_MAX_BYTES,
+        }
+    }
+
+    /// Reject definitions that cannot work. Every error names the target
+    /// and the offending field. Whether [`ssh_target`](Self::ssh_target)
+    /// exists is checked by [`Config::load`], which knows the SSH targets.
+    pub fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            return Err(CoreError::Config("db_targets: name must not be empty".into()));
+        }
+        let field_error = |field: &str, message: &str| {
+            CoreError::Config(format!("db_targets: \"{}\": {field}: {message}", self.name))
+        };
+        // The name becomes the secret name `db_target:<name>` and the
+        // `--target db/<name>` argument: no whitespace in either.
+        if self.name.chars().any(char::is_whitespace) {
+            return Err(field_error("name", "must not contain whitespace"));
+        }
+        if self.host.trim().is_empty() {
+            return Err(field_error("host", "must not be empty"));
+        }
+        if self.host.chars().any(char::is_whitespace) {
+            return Err(field_error("host", "must be a host name or IP address without whitespace"));
+        }
+        if self.port == 0 {
+            return Err(field_error("port", "must be between 1 and 65535"));
+        }
+        match &self.database {
+            Some(db) if db.trim().is_empty() => {
+                return Err(field_error("database", "must not be empty (omit it for MySQL without a default database)"));
+            }
+            None if self.engine == DbEngine::Postgres => {
+                return Err(field_error("database", "required for engine = \"postgres\""));
+            }
+            _ => {}
+        }
+        if self.user.trim().is_empty() {
+            return Err(field_error("user", "must not be empty"));
+        }
+        if self.ssh_target.trim().is_empty() {
+            return Err(field_error("ssh_target", "required: the [[ssh_targets]] entry to tunnel through"));
+        }
+        if let Some(path) = &self.ca_file {
+            if path.to_string_lossy().trim().is_empty() {
+                return Err(field_error("ca_file", "must not be empty"));
+            }
+            if self.ssl_mode == DbSslMode::Disable {
+                return Err(field_error("ca_file", "is used only with ssl_mode = \"verify_full\""));
+            }
+        }
+        if self.allow_password_without_tls
+            && !(self.engine == DbEngine::Mysql && self.ssl_mode == DbSslMode::Disable)
+        {
+            return Err(field_error(
+                "allow_password_without_tls",
+                "applies only to engine = \"mysql\" with ssl_mode = \"disable\"",
+            ));
+        }
+        if self.engine == DbEngine::Mysql
+            && self.ssl_mode == DbSslMode::Disable
+            && self.password_source != DbPasswordSource::None
+            && !self.allow_password_without_tls
+        {
+            return Err(field_error(
+                "ssl_mode",
+                "\"disable\" with a password is refused for MySQL: without TLS a local process \
+                 can pose as the server on the client's 127.0.0.1 bridge and obtain the password; \
+                 enable TLS on the server, or set allow_password_without_tls = true where no \
+                 untrusted local process runs",
+            ));
+        }
+        if self.timeout_secs == 0 {
+            return Err(field_error("timeout_secs", "must be at least 1"));
+        }
+        if self.max_rows == 0 {
+            return Err(field_error("max_rows", "must be at least 1"));
+        }
+        if self.max_bytes == 0 {
+            return Err(field_error("max_bytes", "must be at least 1"));
+        }
+        Ok(())
+    }
+
+    /// The logical secret name of the password for the keyring and
+    /// `secret_provider` sources: `db_target:<name>`.
+    pub fn password_secret_name(&self) -> String {
+        format!("db_target:{}", self.name)
+    }
+
+    /// The name the password is looked up under in its source: `DB_PASSWORD`
+    /// for `env`, [`password_secret_name`](Self::password_secret_name) for the
+    /// keyring and the secret-provider chain, `None` without a password.
+    pub fn password_lookup_name(&self) -> Option<String> {
+        match self.password_source {
+            DbPasswordSource::Env => Some("DB_PASSWORD".into()),
+            DbPasswordSource::Keyring | DbPasswordSource::SecretProvider => {
+                Some(self.password_secret_name())
+            }
+            DbPasswordSource::None => None,
+        }
+    }
+}
+
+/// Raw form, to report an unknown or missing enum value together with its
+/// target and field.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DbTargetFields {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    engine: Option<String>,
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    port: Option<i64>,
+    #[serde(default)]
+    database: Option<String>,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    password_source: Option<String>,
+    #[serde(default)]
+    ssh_target: String,
+    #[serde(default)]
+    ssl_mode: Option<String>,
+    #[serde(default)]
+    ca_file: Option<PathBuf>,
+    #[serde(default)]
+    allow_password_without_tls: bool,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    timeout_secs: Option<i64>,
+    #[serde(default)]
+    max_rows: Option<i64>,
+    #[serde(default)]
+    max_bytes: Option<i64>,
+}
+
+impl TryFrom<DbTargetFields> for DbTarget {
+    type Error = String;
+
+    fn try_from(raw: DbTargetFields) -> std::result::Result<Self, Self::Error> {
+        let label = if raw.name.trim().is_empty() { "<unnamed>" } else { raw.name.as_str() };
+        let engines = DbEngine::ALL.map(DbEngine::as_str).join(", ");
+        let engine_value = raw
+            .engine
+            .as_deref()
+            .ok_or_else(|| format!("db_targets: \"{label}\": engine: required (one of {engines})"))?;
+        let engine = DbEngine::parse(engine_value).ok_or_else(|| {
+            format!("db_targets: \"{label}\": engine: unknown value \"{engine_value}\" (expected one of {engines})")
+        })?;
+        let source_value = raw.password_source.as_deref().unwrap_or("keyring");
+        let password_source = DbPasswordSource::parse(source_value).ok_or_else(|| {
+            format!(
+                "db_targets: \"{label}\": password_source: unknown value \"{source_value}\" \
+                 (expected keyring, env, secret_provider or none)"
+            )
+        })?;
+        let ssl_value = raw.ssl_mode.as_deref().unwrap_or("verify_full");
+        let ssl_mode = DbSslMode::parse(ssl_value).ok_or_else(|| {
+            format!(
+                "db_targets: \"{label}\": ssl_mode: unknown value \"{ssl_value}\" \
+                 (expected verify_full or disable)"
+            )
+        })?;
+        let port = raw.port.unwrap_or(i64::from(engine.default_port()));
+        let port = u16::try_from(port)
+            .map_err(|_| format!("db_targets: \"{label}\": port: must be between 1 and 65535"))?;
+        // Signed in the raw form so a negative value is reported with the
+        // target's name instead of a bare TOML type error.
+        let positive = |field: &str, value: Option<i64>, default: u64| -> std::result::Result<u64, String> {
+            match value {
+                None => Ok(default),
+                Some(v) => u64::try_from(v)
+                    .ok()
+                    .filter(|v| *v > 0)
+                    .ok_or_else(|| format!("db_targets: \"{label}\": {field}: must be at least 1")),
+            }
+        };
+        let timeout_secs = positive("timeout_secs", raw.timeout_secs, DEFAULT_DB_TIMEOUT_SECS)?;
+        let to_usize = |field: &str, v: u64| {
+            usize::try_from(v).map_err(|_| format!("db_targets: \"{label}\": {field}: too large"))
+        };
+        let max_rows = to_usize("max_rows", positive("max_rows", raw.max_rows, DEFAULT_DB_MAX_ROWS as u64)?)?;
+        let max_bytes =
+            to_usize("max_bytes", positive("max_bytes", raw.max_bytes, DEFAULT_DB_MAX_BYTES as u64)?)?;
+        Ok(Self {
+            name: raw.name,
+            engine,
+            host: raw.host,
+            port,
+            database: raw.database,
+            user: raw.user,
+            password_source,
+            ssh_target: raw.ssh_target,
+            ssl_mode,
+            ca_file: raw.ca_file,
+            allow_password_without_tls: raw.allow_password_without_tls,
+            tags: raw.tags,
+            timeout_secs,
+            max_rows,
+            max_bytes,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Loading
 // ---------------------------------------------------------------------------
 
@@ -2328,7 +2704,42 @@ impl KubeCluster {
 /// the wording of a serde or `toml` error and never includes the value.
 fn reject_secret_values(value: &toml::Value) -> std::result::Result<(), String> {
     reject_winrm_password_values(value)?;
-    reject_net_secret_values(value)
+    reject_net_secret_values(value)?;
+    reject_db_secret_values(value)
+}
+
+/// The same structural check for `[[db_targets]]` (#723): no password may
+/// be written into the file.
+fn reject_db_secret_values(value: &toml::Value) -> std::result::Result<(), String> {
+    let Some(section) = value.get("db_targets") else {
+        return Ok(());
+    };
+    // Any other shape fails typed parsing with an error that quotes the
+    // source line — which may hold a secret. Report it without the source.
+    const SHAPE: &str = "db_targets: must be an array of tables ([[db_targets]] entries)";
+    let targets = section.as_array().ok_or_else(|| SHAPE.to_string())?;
+    for target in targets {
+        let table = target.as_table().ok_or_else(|| SHAPE.to_string())?;
+        for key in ["password", "passwd", "pass"] {
+            if !table.contains_key(key) {
+                continue;
+            }
+            let name = match table.get("name") {
+                Some(toml::Value::String(name)) if !name.trim().is_empty() => name,
+                Some(toml::Value::String(_)) | None => {
+                    return Err(format!("db_targets: name must not be empty (while rejecting {key})"));
+                }
+                Some(_) => {
+                    return Err(format!("db_targets: name must be a string (while rejecting {key})"));
+                }
+            };
+            return Err(format!(
+                "db_targets: \"{name}\": {key}: values are forbidden; \
+                 use password_source = \"keyring\", \"env\", \"secret_provider\" or \"none\""
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The same structural check for `[[net_targets]]` (#713): neither a login
@@ -2393,6 +2804,24 @@ fn reject_winrm_password_values(value: &toml::Value) -> std::result::Result<(), 
     Ok(())
 }
 
+/// A TOML error as its message with line and column, never with the quoted
+/// source line (invariant 3): the line could hold a secret the structural
+/// checks did not catch — a misspelled key (`passwrod = "…"`) or a syntax
+/// error on a password line (#723 review).
+fn toml_error_without_source(e: &toml::de::Error, contents: &str) -> String {
+    let message = e.message().trim_end();
+    match e.span() {
+        Some(span) => {
+            let start = span.start.min(contents.len());
+            let before = &contents[..start];
+            let line = before.matches('\n').count() + 1;
+            let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+            format!("{message} at line {line}, column {column}")
+        }
+        None => message.to_string(),
+    }
+}
+
 impl Config {
     /// Load configuration from a TOML file at `path`.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
@@ -2405,11 +2834,13 @@ impl Config {
         })?;
         // Parse generically first so a forbidden password can be rejected
         // without TOML quoting its value. The typed pass below intentionally
-        // remains separate: ordinary type/serde errors keep line and column.
+        // remains separate: ordinary type/serde errors keep line and column,
+        // without the quoted source line (`toml_error_without_source`).
         let value: toml::Value = toml::from_str(&contents).map_err(|e| {
             CoreError::Config(format!(
-                "failed to parse config file {}: {e}",
-                path.display()
+                "failed to parse config file {}: {}",
+                path.display(),
+                toml_error_without_source(&e, &contents)
             ))
         })?;
         reject_secret_values(&value).map_err(|message| {
@@ -2420,8 +2851,9 @@ impl Config {
         })?;
         let mut cfg: Self = toml::from_str(&contents).map_err(|e| {
             CoreError::Config(format!(
-                "failed to parse config file {}: {e}",
-                path.display()
+                "failed to parse config file {}: {}",
+                path.display(),
+                toml_error_without_source(&e, &contents)
             ))
         })?;
         // Validate LLM parameter ranges.
@@ -2442,7 +2874,11 @@ impl Config {
         for target in &cfg.net_targets {
             target.validate()?;
         }
+        for target in &cfg.db_targets {
+            target.validate()?;
+        }
         cfg.validate_target_names()?;
+        cfg.validate_db_tunnels()?;
         cfg.validate_log_sources()?;
         if let Some(sp) = &cfg.secret_provider {
             sp.validate()?;
@@ -2639,6 +3075,25 @@ impl Config {
         self.net_targets.iter().find(|t| t.name == name)
     }
 
+    /// Look up a database target by name (#723).
+    pub fn db_target(&self, name: &str) -> Option<&DbTarget> {
+        self.db_targets.iter().find(|t| t.name == name)
+    }
+
+    /// Every database target must tunnel through an existing
+    /// `[[ssh_targets]]` entry (#723).
+    fn validate_db_tunnels(&self) -> Result<()> {
+        for target in &self.db_targets {
+            if !self.ssh_targets.iter().any(|t| t.name == target.ssh_target) {
+                return Err(CoreError::Config(format!(
+                    "db_targets: \"{}\": ssh_target: \"{}\" is not an [[ssh_targets]] entry",
+                    target.name, target.ssh_target
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Enforce one target-name space (#562, #707, #713): `--target` and
     /// Ctrl+O resolve a name without knowing whether it is an SSH host, a
     /// cluster, a WinRM endpoint or a network device, so a name repeated
@@ -2663,13 +3118,18 @@ impl Config {
                 self.net_targets
                     .iter()
                     .map(|t| (t.name.as_str(), "[[net_targets]]")),
+            )
+            .chain(
+                self.db_targets
+                    .iter()
+                    .map(|t| (t.name.as_str(), "[[db_targets]]")),
             );
         for (name, section) in all {
             if let Some(previous) = seen.insert(name, section) {
                 return Err(CoreError::Config(format!(
                     "duplicate target name \"{name}\": used in {previous} and {section}; \
-                     names are shared between SSH targets, Kubernetes clusters, WinRM targets \
-                     and network targets"
+                     names are shared between SSH targets, Kubernetes clusters, WinRM targets, \
+                     network targets and database targets"
                 )));
             }
         }
@@ -2969,8 +3429,7 @@ confirm_mode = "explain"
         let err = winrm_err("accept_invalid_certs = true");
         assert!(err.contains("unknown field"), "{err}");
 
-        // Only the sensitive password rejection bypasses the source snippet.
-        // Ordinary type errors keep TOML's line and column context.
+        // Ordinary type errors keep line and column (never the source line).
         let err = winrm_err("port = \"not-a-port\"");
         assert!(err.contains("at line"), "{err}");
         assert!(err.contains("column"), "{err}");
@@ -3031,6 +3490,210 @@ confirm_mode = "explain"
 
     fn net_err(extra: &str) -> String {
         winrm_err_raw(&net_toml(extra))
+    }
+
+    // ── [[db_targets]] (#723) ─────────────────────────────────────────
+
+    const DB_SSH: &str = "[[ssh_targets]]\nname = \"bastion\"\nhost = \"10.0.0.1\"\nuser = \"ops\"\n";
+
+    fn db_toml(extra: &str) -> String {
+        format!(
+            "{DB_SSH}[[db_targets]]\nname = \"shop-db\"\nengine = \"postgres\"\n\
+             host = \"db.internal\"\ndatabase = \"shop\"\nuser = \"app\"\n\
+             ssh_target = \"bastion\"\n{extra}"
+        )
+    }
+
+    fn db_err(extra: &str) -> String {
+        winrm_err_raw(&db_toml(extra))
+    }
+
+    #[test]
+    fn db_targets_absent_by_default() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.db_targets.is_empty());
+        assert!(cfg.db_target("shop-db").is_none());
+        let text = toml::to_string(&cfg).unwrap();
+        assert!(!text.contains("db_targets"), "{text}");
+    }
+
+    #[test]
+    fn db_target_defaults() {
+        let cfg = load_str(&db_toml(""));
+        let t = cfg.db_target("shop-db").unwrap();
+        assert_eq!(t.engine, DbEngine::Postgres);
+        assert_eq!(t.port, DEFAULT_POSTGRES_PORT);
+        assert_eq!(t.database.as_deref(), Some("shop"));
+        assert_eq!(t.password_source, DbPasswordSource::Keyring);
+        assert_eq!(t.ssl_mode, DbSslMode::VerifyFull, "no insecure TLS mode by default");
+        assert_eq!(t.ca_file, None);
+        assert!(!t.allow_password_without_tls);
+        assert_eq!(t.timeout_secs, DEFAULT_DB_TIMEOUT_SECS);
+        assert_eq!(t.max_rows, DEFAULT_DB_MAX_ROWS);
+        assert_eq!(t.max_bytes, DEFAULT_DB_MAX_BYTES);
+        assert_eq!(t.password_lookup_name().as_deref(), Some("db_target:shop-db"));
+        let my = load_str(&format!(
+            "{DB_SSH}[[db_targets]]\nname = \"m\"\nengine = \"mysql\"\nhost = \"db\"\n\
+             user = \"app\"\nssh_target = \"bastion\"\n"
+        ));
+        let m = my.db_target("m").unwrap();
+        assert_eq!(m.port, DEFAULT_MYSQL_PORT);
+        assert_eq!(m.database, None, "database is optional for MySQL");
+        assert_eq!(DbTarget::new("x", DbEngine::Mysql, "h", "u", "bastion").port, 3306);
+    }
+
+    #[test]
+    fn db_target_fields_round_trip() {
+        let cfg = load_str(&db_toml(
+            "port = 6432\npassword_source = \"env\"\nca_file = \"/etc/filar/db-ca.pem\"\n\
+             tags = [\"prod\", \"db\"]\ntimeout_secs = 5\nmax_rows = 50\nmax_bytes = 4096\n",
+        ));
+        let t = cfg.db_target("shop-db").unwrap();
+        assert_eq!(t.port, 6432);
+        assert_eq!(t.password_lookup_name().as_deref(), Some("DB_PASSWORD"));
+        assert_eq!(t.ca_file.as_deref(), Some(std::path::Path::new("/etc/filar/db-ca.pem")));
+        assert_eq!(t.tags, vec!["prod", "db"]);
+        assert_eq!((t.timeout_secs, t.max_rows, t.max_bytes), (5, 50, 4096));
+        let text = toml::to_string(&cfg).unwrap();
+        let roundtrip: Config = toml::from_str(&text).unwrap();
+        assert_eq!(roundtrip.db_targets, cfg.db_targets);
+        let none = load_str(&db_toml("password_source = \"none\"\n"));
+        assert_eq!(none.db_target("shop-db").unwrap().password_lookup_name(), None);
+    }
+
+    #[test]
+    fn db_target_validation_names_target_and_field() {
+        for (extra_or_toml, field) in [
+            (db_toml("").replace("engine = \"postgres\"\n", ""), "engine: required"),
+            (db_toml("").replace("\"postgres\"", "\"oracle\""), "engine: unknown value \"oracle\""),
+            (db_toml("").replace("host = \"db.internal\"", "host = \"\""), "host: must not be empty"),
+            (db_toml("").replace("host = \"db.internal\"", "host = \"db internal\""), "host:"),
+            (db_toml("port = 0\n"), "port:"),
+            (db_toml("port = 70000\n"), "port:"),
+            (db_toml("").replace("database = \"shop\"\n", ""), "database: required"),
+            (db_toml("").replace("database = \"shop\"", "database = \" \""), "database: must not be empty"),
+            (db_toml("").replace("user = \"app\"", "user = \"\""), "user: must not be empty"),
+            (db_toml("").replace("ssh_target = \"bastion\"\n", ""), "ssh_target: required"),
+            (db_toml("password_source = \"vault\"\n"), "password_source: unknown value"),
+            (db_toml("ssl_mode = \"prefer\"\n"), "ssl_mode: unknown value \"prefer\""),
+            (db_toml("ssl_mode = \"disable\"\nca_file = \"/ca.pem\"\n"), "ca_file: is used only with"),
+            (db_toml("ca_file = \"\"\n"), "ca_file: must not be empty"),
+            (db_toml("timeout_secs = 0\n"), "timeout_secs: must be at least 1"),
+            (db_toml("timeout_secs = -5\n"), "timeout_secs: must be at least 1"),
+            (db_toml("max_rows = 0\n"), "max_rows: must be at least 1"),
+            (db_toml("max_bytes = 0\n"), "max_bytes: must be at least 1"),
+            (db_toml("allow_password_without_tls = true\n"), "allow_password_without_tls: applies only"),
+            (db_toml("sslmode = \"disable\"\n"), "unknown field"),
+        ] {
+            let err = winrm_err_raw(&extra_or_toml);
+            assert!(err.contains(field), "expected {field:?} in: {err}");
+            if !field.starts_with("unknown field") {
+                assert!(err.contains("shop-db") || err.contains("<unnamed>"), "{err}");
+            }
+        }
+        let err = winrm_err_raw(&db_toml("").replace("name = \"shop-db\"", "name = \"\""));
+        assert!(err.contains("db_targets: name must not be empty"), "{err}");
+        let err = winrm_err_raw(&db_toml("").replace("name = \"shop-db\"", "name = \"shop db\""));
+        assert!(err.contains("db_targets: \"shop db\": name: must not contain whitespace"), "{err}");
+        let err = db_err("ca_file = \"   \"\n");
+        assert!(err.contains("ca_file: must not be empty"), "{err}");
+    }
+
+    #[test]
+    fn db_target_must_tunnel_through_a_known_ssh_target() {
+        let err = db_err("");
+        assert!(err.is_empty(), "the base config loads: {err}");
+        let err = winrm_err_raw(&db_toml("").replace("ssh_target = \"bastion\"", "ssh_target = \"jump\""));
+        assert!(err.contains("db_targets: \"shop-db\": ssh_target: \"jump\" is not an [[ssh_targets]] entry"), "{err}");
+    }
+
+    #[test]
+    fn db_target_names_share_the_target_namespace() {
+        let dup_ssh = db_toml("").replace("name = \"shop-db\"", "name = \"bastion\"");
+        let err = winrm_err_raw(&dup_ssh);
+        assert!(err.contains("duplicate target name \"bastion\""), "{err}");
+        assert!(err.contains("[[db_targets]]"), "{err}");
+        let twice = format!(
+            "{}[[db_targets]]\nname = \"shop-db\"\nengine = \"mysql\"\nhost = \"h\"\nuser = \"u\"\nssh_target = \"bastion\"\n",
+            db_toml("")
+        );
+        let err = winrm_err_raw(&twice);
+        assert!(err.contains("duplicate target name \"shop-db\""), "{err}");
+    }
+
+    #[test]
+    fn db_password_values_are_rejected_without_echo() {
+        for key in ["password", "passwd", "pass"] {
+            let err = db_err(&format!("{key} = \"hunter2-db\"\n"));
+            assert!(err.contains(&format!("db_targets: \"shop-db\": {key}: values are forbidden")), "{err}");
+            assert!(!err.contains("hunter2-db"), "{err}");
+        }
+        let err = winrm_err_raw(&db_toml("password = \"inline-db-3\"\n").replace("name = \"shop-db\"", "name = 7"));
+        assert!(err.contains("db_targets: name must be a string (while rejecting password)"), "{err}");
+        assert!(!err.contains("inline-db"), "{err}");
+        for toml in [
+            "db_targets = { name = \"x\", password = \"inline-db-1\" }\n",
+            "db_targets = [\"inline-db-2\"]\n",
+        ] {
+            let err = winrm_err_raw(toml);
+            assert!(err.contains("array of tables"), "{toml}: {err}");
+            assert!(!err.contains("inline-db"), "{toml}: {err}");
+        }
+    }
+
+    #[test]
+    fn toml_errors_do_not_quote_the_source_line() {
+        // A misspelled key passes the structural check and fails typed parsing.
+        let err = db_err("passwrod = \"hunter2-typo\"\n");
+        assert!(err.contains("unknown field `passwrod`"), "{err}");
+        assert!(err.contains("at line 12, column 1"), "{err}");
+        assert!(!err.contains("hunter2-typo"), "{err}");
+        // A syntax error on a secret line fails the generic pass.
+        let err = winrm_err_raw("[[db_targets]]\nname = \"x\"\npassword = \"hunter2-syntax\n");
+        assert!(!err.contains("hunter2-syntax"), "{err}");
+        assert!(err.contains("at line 3"), "{err}");
+        // The same holds for every section.
+        let err = net_err("enable_secre = \"hunter2-net\"\n");
+        assert!(!err.contains("hunter2-net"), "{err}");
+    }
+
+    #[test]
+    fn db_target_serialization_and_debug_have_no_secret() {
+        let cfg = load_str(&db_toml("password_source = \"secret_provider\"\n"));
+        let t = cfg.db_target("shop-db").unwrap();
+        let serialized = toml::to_string(t).unwrap();
+        let debug = format!("{t:?}");
+        assert!(serialized.contains("password_source = \"secret_provider\""), "{serialized}");
+        assert!(!serialized.contains("password ="), "{serialized}");
+        assert!(!debug.contains("password:"), "{debug}");
+    }
+
+    #[test]
+    fn mysql_without_tls_and_with_a_password_needs_an_explicit_opt_in() {
+        let base = format!(
+            "{DB_SSH}[[db_targets]]\nname = \"m\"\nengine = \"mysql\"\nhost = \"db\"\n\
+             user = \"app\"\nssh_target = \"bastion\"\nssl_mode = \"disable\"\n"
+        );
+        let err = winrm_err_raw(&base);
+        assert!(err.contains("db_targets: \"m\": ssl_mode: \"disable\" with a password is refused for MySQL"), "{err}");
+        let cfg = load_str(&format!("{base}allow_password_without_tls = true\n"));
+        assert!(cfg.db_target("m").unwrap().allow_password_without_tls);
+        let cfg = load_str(&format!("{base}password_source = \"none\"\n"));
+        assert_eq!(cfg.db_target("m").unwrap().ssl_mode, DbSslMode::Disable);
+        // PostgreSQL connects to the tunnel stream directly: no bridge, no opt-in.
+        let cfg = load_str(&db_toml("ssl_mode = \"disable\"\n"));
+        assert_eq!(cfg.db_target("shop-db").unwrap().ssl_mode, DbSslMode::Disable);
+    }
+
+    #[test]
+    fn db_target_tags_feed_tag_policies() {
+        let cfg = load_str(&db_toml("tags = [\"prod\"]\n"));
+        let t = cfg.db_target("shop-db").unwrap();
+        let policies = [policy("prod", CommandConfirmMode::Explain)];
+        assert_eq!(
+            tag_policy_floor(CommandConfirmMode::Allowlist, &policies, &t.tags),
+            Some(CommandConfirmMode::Explain)
+        );
     }
 
     #[test]

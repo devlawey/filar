@@ -910,6 +910,53 @@ error lines and masks secret values in its output.
 `AgentBuilder::net_fleet_mode(info, vendors)` and `fleet_catalogs(..)`;
 `fleet_gate::fleet_gate_over(command, ctx, catalogs)`.
 
+## Database target configuration (`[[db_targets]]`, #723)
+
+`filar_core::{DbTarget, DbEngine, DbPasswordSource, DbSslMode}` describe a
+named PostgreSQL or MySQL/MariaDB database reached through an SSH tunnel
+(#719) on one of the `[[ssh_targets]]`. `Config::db_targets` holds the
+entries and `Config::db_target(name)` looks one up. Names share one space
+with every other target kind; `DbTarget::tags` feed `tag_policy_floor` /
+`[[tag_policies]]` like the other kinds.
+
+```toml
+[[db_targets]]
+name = "shop-db"
+engine = "postgres"             # required: postgres or mysql
+host = "db.internal"            # as seen from the SSH host
+# port = 5432                   # default: 5432 (postgres) / 3306 (mysql)
+database = "shop"               # required for postgres, optional for mysql
+user = "reader"
+password_source = "keyring"     # keyring (default), env, secret_provider or none
+ssh_target = "bastion"          # required: an [[ssh_targets]] name
+ssl_mode = "verify_full"        # verify_full (default) or disable
+# ca_file = "/etc/filar/db-ca.pem" # verify_full only: extra trusted roots
+tags = ["prod", "db"]
+timeout_secs = 30               # statement timeout, default 30
+max_rows = 1000                 # default 1000
+max_bytes = 1048576             # default 1 MiB
+```
+
+- **No password field.** `password_source` selects the resolver: `keyring`
+  and `secret_provider` use logical name `db_target:<name>`, `env` uses
+  `DB_PASSWORD`, `none` sends no password
+  (`DbTarget::password_lookup_name()`). A `password`/`passwd`/`pass` key is
+  rejected before typed parsing, without echoing the value; serialization and
+  `Debug` hold no secret.
+- **TLS is verified by default.** `ssl_mode = "disable"` must be written
+  explicitly; `ca_file` only adds roots and is rejected with `disable`. For
+  MySQL, `disable` together with a password is refused unless
+  `allow_password_without_tls = true`: the MySQL client reaches the tunnel
+  through a one-shot `127.0.0.1` bridge, and without TLS a local process
+  winning that race can obtain the password (see the `MysqlExecutor`
+  section).
+- **Validation** at `Config::load` names the target and field: missing or
+  unknown engine, empty name/host/user, zero port/timeout/limits, a missing
+  database for PostgreSQL, a missing `ssh_target` or one that is not an
+  `[[ssh_targets]]` entry, duplicate names across sections.
+- Configuration only: the DB tab that connects these targets is #724.
+  `CommandExecutor` and `LlmClient` are unchanged.
+
 ## SSH credentials (password auth)
 
 For `SshAuth::Password`, the SSH password is resolved in this order:
