@@ -471,6 +471,29 @@ fn net_segment_with(
     }
 }
 
+/// Status-bar target of a database tab (#724): name, engine, database,
+/// user and the read-only mode (a read-only host group), then the tags.
+/// Only the `user@database` part is shortened (to a quarter of the bar).
+fn db_segment(
+    db: &crate::app::DbTabState,
+    tags: Option<&str>,
+    glyphs: &Glyphs,
+    bar_width: usize,
+) -> String {
+    let dot = glyphs.middle_dot;
+    let target = &db.target;
+    let database = target.database.as_deref().unwrap_or("-");
+    let who = kube_component(&format!("{}@{database}", target.user), (bar_width / 4).max(12), glyphs);
+    let engine = crate::app::db_tab::engine_label(target.engine);
+    let mode = if db.read_only { "read-only" } else { "reads read-only" };
+    let mut out = format!("{} {dot} {engine} {dot} {who} {dot} {mode}", target.name);
+    if let Some(tags) = tags {
+        out.push(' ');
+        out.push_str(tags);
+    }
+    out
+}
+
 /// Cells the rest of the status bar needs next to a network tab's target
 /// segment: `filar `, the mode, the confirmation mode, separators and the
 /// context indicator (#717 review).
@@ -591,6 +614,7 @@ pub(crate) fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
                 .map(|kube| kube_segment(kube, None, glyphs))
                 .or_else(|| app.winrm.as_ref().map(|w| winrm_segment(w, None, glyphs, available)))
                 .or_else(|| app.net.as_ref().map(|n| net_segment(n, None, glyphs, available)))
+                .or_else(|| app.db.as_ref().map(|d| db_segment(d, None, glyphs, available)))
                 .unwrap_or_else(|| app.status_target()),
             None,
         ),
@@ -777,6 +801,7 @@ pub(crate) fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
             .map(|kube| kube_segment(kube, Some(t), glyphs))
             .or_else(|| app.winrm.as_ref().map(|w| winrm_segment(w, Some(t), glyphs, available)))
             .or_else(|| app.net.as_ref().map(|n| net_segment(n, Some(t), glyphs, available)))
+            .or_else(|| app.db.as_ref().map(|d| db_segment(d, Some(t), glyphs, available)))
             .unwrap_or_else(|| app.status_target_with_tags(Some(t))),
         _ => target,
     };
@@ -1260,6 +1285,32 @@ mod tests {
             !row.contains('$'),
             "absent cost must omit $ amount, got: {row}"
         );
+    }
+
+    #[test]
+    fn status_bar_db_shows_engine_database_user_and_mode() {
+        let mut app = App::new("shop-db".into(), CommandConfirmMode::Always);
+        let mut target = filar_core::DbTarget::new(
+            "shop-db",
+            filar_core::DbEngine::Postgres,
+            "db.internal",
+            "reader",
+            "bastion",
+        );
+        target.database = Some("shop".into());
+        target.tags = vec!["prod".into()];
+        app.db = Some(crate::app::DbTabState::new(target.clone(), true));
+        let row = render_status_row(&mut app, 160);
+        assert!(row.contains("shop-db"), "{row}");
+        assert!(row.contains("PostgreSQL"), "{row}");
+        assert!(row.contains("reader@shop"), "{row}");
+        assert!(row.contains("read-only"), "{row}");
+        assert!(!row.contains("reads read-only"), "{row}");
+        assert!(row.contains("[prod]"), "{row}");
+        app.db = Some(crate::app::DbTabState::new(target, false));
+        let row = render_status_row(&mut app, 160);
+        assert!(row.contains("reads read-only"), "{row}");
+        assert!(row.trim_end().ends_with(" Always"), "confirm mode stays: {row}");
     }
 
     #[test]

@@ -496,6 +496,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         });
         assert!(app.ctrl_o_needs_connect, "a local connect is queued");
         assert_eq!(app.target_name, "~local");

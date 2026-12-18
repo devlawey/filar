@@ -79,6 +79,8 @@ pub enum TuiEvent {
         winrm: Option<crate::app::WinrmTabState>,
         /// `Some` when the tab now runs on a network device (#717).
         net: Option<crate::app::NetTabState>,
+        /// `Some` when the tab now runs on a database (#724).
+        db: Option<crate::app::DbTabState>,
     },
 
     /// `!enable` succeeded in a network tab (#717): the device is in
@@ -207,6 +209,7 @@ mod tests {
             alias: None,
             winrm: None,
             net: None,
+            db: None,
         };
         if let TuiEvent::TransportChanged { session_id, is_local, ref ssh_info, .. } = event {
             assert_eq!(session_id, SessionId(42));

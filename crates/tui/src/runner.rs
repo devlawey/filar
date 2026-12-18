@@ -451,6 +451,9 @@ struct ExecutorEntry {
     /// The tab's network-device executor (#717), unwrapped: `!enable` goes
     /// to it, and its SSH session is closed when the tab leaves the device.
     net_exec: Arc<tokio::sync::RwLock<Option<Arc<filar_transport::PromptExecutor>>>>,
+    /// The tab's database executor (#724), unwrapped: its connections are
+    /// closed when the tab leaves the database.
+    db_exec: Arc<tokio::sync::RwLock<Option<Arc<crate::db_exec::DbRoutingExecutor>>>>,
 }
 
 /// Stand-in executor of a tab that left a network device for a cluster
@@ -480,7 +483,107 @@ async fn detach_released_net(entry: &ExecutorEntry, sid: SessionId) {
         .swap_executor(sid, Arc::new(DetachedExecutor) as Arc<dyn CommandExecutor>)
         .await;
     let net = entry.net_exec.clone();
-    tokio::spawn(async move { release_net(&net).await });
+    let db = entry.db_exec.clone();
+    tokio::spawn(async move {
+        release_net(&net).await;
+        release_db(&db).await;
+    });
+}
+
+/// Close the connections of a database a tab is leaving (#724), off the
+/// event loop. A running query is cancelled first.
+async fn release_db(
+    slot: &tokio::sync::RwLock<Option<Arc<crate::db_exec::DbRoutingExecutor>>>,
+) {
+    if let Some(previous) = slot.write().await.take() {
+        tokio::spawn(async move { previous.close().await });
+    }
+}
+
+/// The password of a database target (#724) from its configured source:
+/// `DB_PASSWORD` (env), the OS keyring or the `[secret_provider]` chain
+/// under `db_target:<name>`; `None` for `password_source = "none"`. Looked
+/// up off the event loop; the value only ever goes into the database login.
+async fn resolve_db_password(
+    target: &filar_core::DbTarget,
+    chain: Option<&Arc<dyn SecretProvider>>,
+) -> std::result::Result<Option<(String, String)>, String> {
+    let Some(name) = target.password_lookup_name() else {
+        return Ok(None);
+    };
+    let provider: Arc<dyn SecretProvider> = match target.password_source {
+        filar_core::DbPasswordSource::Env => Arc::new(filar_core::EnvSecretProvider::new()),
+        filar_core::DbPasswordSource::Keyring => Arc::new(filar_core::KeyringSecretProvider::new()),
+        filar_core::DbPasswordSource::SecretProvider => chain.cloned().ok_or_else(|| {
+            format!(
+                "database target \"{}\": password_source = \"secret_provider\" needs a \
+                 [secret_provider] chain in config.toml",
+                target.name
+            )
+        })?,
+        filar_core::DbPasswordSource::None => return Ok(None),
+    };
+    let lookup = name.clone();
+    let value = tokio::task::spawn_blocking(move || provider.get(&lookup))
+        .await
+        .map_err(|e| format!("password lookup task failed: {e}"))?;
+    match value {
+        Ok(v) if !v.is_empty() => Ok(Some((name, v))),
+        _ => Err(format!(
+            "database target \"{}\": no password found under `{name}` in its source",
+            target.name
+        )),
+    }
+}
+
+/// The TLS policy of a database target (#723, #724).
+fn db_tls(target: &filar_core::DbTarget) -> filar_transport::DbTlsMode {
+    match target.ssl_mode {
+        filar_core::DbSslMode::Disable => filar_transport::DbTlsMode::Disable,
+        filar_core::DbSslMode::VerifyFull => filar_transport::DbTlsMode::VerifyFull {
+            ca_file: target.ca_file.clone(),
+        },
+    }
+}
+
+/// Open one connection to `target` over `opener`: read-only or writable.
+async fn connect_db(
+    target: &filar_core::DbTarget,
+    opener: Arc<dyn filar_transport::DbStreamOpener>,
+    secrets: Arc<dyn SecretProvider>,
+    password_secret: Option<String>,
+    read_only: bool,
+) -> Result<Arc<dyn crate::db_exec::DbConnection>> {
+    let limits = filar_transport::DbLimits {
+        max_rows: target.max_rows,
+        max_bytes: target.max_bytes,
+        statement_timeout: Duration::from_secs(target.timeout_secs),
+    };
+    match target.engine {
+        filar_core::DbEngine::Postgres => {
+            let database = target.database.clone().unwrap_or_default();
+            let mut opts = filar_transport::PostgresOptions::new(&target.host, &database, &target.user);
+            opts.password_secret = password_secret;
+            opts.tls = db_tls(target);
+            opts.read_only = read_only;
+            opts.limits = limits;
+            let exec = filar_transport::PostgresExecutor::connect(opts, opener, secrets).await?;
+            Ok(Arc::new(exec))
+        }
+        filar_core::DbEngine::Mysql => {
+            let mut opts = filar_transport::MysqlOptions::new(
+                &target.host,
+                target.database.as_deref(),
+                &target.user,
+            );
+            opts.password_secret = password_secret;
+            opts.tls = db_tls(target);
+            opts.read_only = read_only;
+            opts.limits = limits;
+            let exec = filar_transport::MysqlExecutor::connect(opts, opener, secrets).await?;
+            Ok(Arc::new(exec))
+        }
+    }
 }
 
 /// Close the WinRM shell a tab is leaving (#711), off the event loop: the
@@ -771,6 +874,10 @@ pub struct TuiConfig {
     pub net_targets: Vec<filar_core::NetTarget>,
     /// Network device to connect the first tab to at start-up, by name (#717).
     pub initial_net: Option<String>,
+    /// Named databases available in Ctrl+O (#724).
+    pub db_targets: Vec<filar_core::DbTarget>,
+    /// Database to connect the first tab to at start-up, by name (#724).
+    pub initial_db: Option<String>,
     /// Receiver for WARN/ERROR log lines forwarded from the tracing subscriber
     /// (see [`crate::log_layer`]). The runner polls it and shows each line as a
     /// `System` block, so important logs surface in the chat instead of being
@@ -965,6 +1072,7 @@ async fn create_pending_local_executors(
                         ssh_exec: Arc::new(tokio::sync::RwLock::new(None)),
                         winrm_exec: Arc::new(tokio::sync::RwLock::new(None)),
                         net_exec: Arc::new(tokio::sync::RwLock::new(None)),
+            db_exec: Arc::new(tokio::sync::RwLock::new(None)),
                     },
                 );
             }
@@ -2178,6 +2286,7 @@ async fn run_app(
         a.kube_clusters = config.kube_clusters.clone();
         a.winrm_targets = config.winrm_targets.clone();
         a.net_targets = config.net_targets.clone();
+        a.db_targets = config.db_targets.clone();
         a.save_dir = config.save_dir.clone();
         a
     } else {
@@ -2188,6 +2297,7 @@ async fn run_app(
         a.kube_clusters = config.kube_clusters.clone();
         a.winrm_targets = config.winrm_targets.clone();
         a.net_targets = config.net_targets.clone();
+        a.db_targets = config.db_targets.clone();
         a.save_dir = config.save_dir.clone();
         if let Some(s) = a.sessions.first_mut() {
             s.llm_profile = Some(config.llm_profile.clone());
@@ -2394,6 +2504,7 @@ async fn run_app(
             )),
             winrm_exec: Arc::new(tokio::sync::RwLock::new(None)),
             net_exec: Arc::new(tokio::sync::RwLock::new(None)),
+            db_exec: Arc::new(tokio::sync::RwLock::new(None)),
         },
     );
     // Set initial ssh_info on the first session.
@@ -2420,6 +2531,10 @@ async fn run_app(
     // A network device at start-up takes the same Ctrl+O path (#717).
     if let Some(name) = config.initial_net.take() {
         app.connect_net_by_name(&name);
+    }
+    // A database at start-up takes the same Ctrl+O path (#724).
+    if let Some(name) = config.initial_db.take() {
+        app.connect_db_by_name(&name);
     }
     start_pending_kube_connects(&mut app, &mut kube_apis, &kube_tx);
     start_pending_kube_fleets(&mut app, &mut kube_fleets, &kube_fleet_tx);
@@ -3053,7 +3168,7 @@ async fn run_app(
                             // A network device has no shell variables:
                             // `$FILAR_SECRET_N` substitution would send the
                             // assignment, secret included, as a command (#716).
-                            let net_tab = !fleet_tab && app.in_net_tab();
+                            let net_tab = !fleet_tab && (app.in_net_tab() || app.in_db_tab());
                             let local_tab = !fleet_tab
                                 && !winrm_tab
                                 && !net_tab
@@ -3133,6 +3248,13 @@ async fn run_app(
                             .as_ref()
                             .filter(|_| session.fleet.is_none())
                             .map(|n| n.target.vendor);
+                        // A database tab (#724): the agent runs in its database
+                        // mode (DBA prompt, SQL gate) over the routing executor.
+                        let db_target = session
+                            .db
+                            .as_ref()
+                            .filter(|_| session.fleet.is_none())
+                            .map(|d| d.sql_target());
                         let (agent_exec, is_local, ssh_info) = if let (Some(fleet), Some(creds)) =
                             (session.fleet.as_ref(), session.fleet_credentials.as_ref())
                         {
@@ -3214,6 +3336,10 @@ async fn run_app(
                                     let info = app.sessions[app.active].net.as_ref().map(|n| n.info());
                                     (e.executor.clone() as Arc<dyn CommandExecutor>, false, info)
                                 }
+                                Some(e) if db_target.is_some() => {
+                                    let info = app.sessions[app.active].db.as_ref().map(|d| d.info());
+                                    (e.executor.clone() as Arc<dyn CommandExecutor>, false, info)
+                                }
                                 Some(e) => {
                                     let info = app.sessions[app.active].ssh_info.clone();
                                     (e.executor.clone() as Arc<dyn CommandExecutor>, info.is_none(), info)
@@ -3287,6 +3413,7 @@ async fn run_app(
                             app.pod_agent_target(),
                             winrm_tab,
                             net_vendor,
+                            db_target,
                             fleet_kind,
                             config.log_sources.clone(),
                             app.replay_runs.get(&sid).is_some_and(|r| {
@@ -3373,6 +3500,7 @@ async fn run_app(
                                         alias: None,
                                         winrm: None,
                                         net: None,
+                                        db: None,
                                     });
                                     let _ = tx.send(TuiEvent::Agent {
                                         session_id: sid,
@@ -3527,6 +3655,7 @@ async fn run_app(
                                 session_id: sid, is_local: false, ssh_info: Some(new_info), alias: Some(alias.clone()),
                                 winrm: None,
                                 net: None,
+                                db: None,
                             });
                             let how = if is_key { "key" } else { "password" };
                             let _ = tx.send(TuiEvent::Agent {
@@ -3560,11 +3689,13 @@ async fn run_app(
             let winrm_base = app.winrm_selection_base();
             let net_targets = app.net_targets.clone();
             let net_base = app.net_selection_base();
+            let db_targets = app.db_targets.clone();
+            let db_base = app.db_selection_base();
             // Read-only wrap targets for this session (#419).
             let host_groups = host_groups.clone();
             let sid = app.sessions[app.active].id;
             let exec_entry = executors.get(&sid)
-                .map(|e| (e.executor.clone(), e.ssh_target.clone(), e.ssh_exec.clone(), e.winrm_exec.clone(), e.net_exec.clone()));
+                .map(|e| (e.executor.clone(), e.ssh_target.clone(), e.ssh_exec.clone(), e.winrm_exec.clone(), e.net_exec.clone(), e.db_exec.clone()));
             if exec_entry.is_none() {
                 app.push_error("Tab executor not ready yet — host not switched".into());
                 app.settle_pending_swap();
@@ -3579,6 +3710,137 @@ async fn run_app(
                     _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
                 }
                 if let Some(idx) = selection {
+                    // A database (#724): a client in this process over a
+                    // direct-tcpip tunnel on an SSH connection to the
+                    // target's ssh_target — nothing installed or started on
+                    // the SSH host or the database server.
+                    if let Some(target) = idx
+                        .checked_sub(db_base)
+                        .and_then(|i| db_targets.get(i))
+                        .cloned()
+                    {
+                        let fail = |message: String| {
+                            let _ = tx.send(TuiEvent::Agent {
+                                session_id: sid,
+                                event: filar_agent::AgentEvent::Error(format!(
+                                    "Database connection failed: {message}"
+                                )),
+                            });
+                            let _ = tx.send(TuiEvent::TransportSwapFailed { session_id: sid });
+                        };
+                        let Some(ssh_target) = targets.iter().find(|t| t.name == target.ssh_target).cloned() else {
+                            return fail(format!(
+                                "ssh_target \"{}\" is not an [[ssh_targets]] entry",
+                                target.ssh_target
+                            ));
+                        };
+                        // The tunnel host's saved secret, as for an SSH tab;
+                        // there is no prompt here — the tab is not the SSH host.
+                        let ssh_target = match fill_saved_secret(ssh_target, chain_for_swap.as_ref()).await {
+                            Ok(SavedSecret::Ready(t)) => t,
+                            Ok(SavedSecret::Missing(t)) => {
+                                return fail(format!(
+                                    "no saved SSH password for the tunnel host \"{}\": store it (keyring or \
+                                     [secret_provider]) or use key/agent authentication",
+                                    t.name
+                                ))
+                            }
+                            Err(e) => return fail(e.to_string()),
+                        };
+                        let password = match resolve_db_password(&target, chain_for_swap.as_ref()).await {
+                            Ok(p) => p,
+                            Err(message) => return fail(message),
+                        };
+                        let ssh_exec = match SshExecutor::connect_with_config(
+                            &ssh_target,
+                            ssh_transport_config(Duration::from_secs(target.timeout_secs)),
+                        )
+                        .await
+                        {
+                            Ok(exec) => Arc::new(exec),
+                            Err(e) => return fail(format!("SSH to {}: {e}", ssh_target.name)),
+                        };
+                        let opener: Arc<dyn filar_transport::DbStreamOpener> =
+                            Arc::new(filar_transport::SshTunnelOpener::new(
+                                ssh_exec,
+                                &target.host,
+                                target.port,
+                                filar_transport::DEFAULT_TUNNEL_OPEN_TIMEOUT,
+                            ));
+                        // The password lives only in this provider, under its
+                        // lookup name, for the database login.
+                        let secrets = Arc::new(filar_core::StaticSecretProvider::new());
+                        let password_secret = password.map(|(name, value)| {
+                            secrets.insert(name.clone(), value);
+                            name
+                        });
+                        let secrets: Arc<dyn SecretProvider> = secrets;
+                        let reader = match connect_db(
+                            &target,
+                            opener.clone(),
+                            secrets.clone(),
+                            password_secret.clone(),
+                            true,
+                        )
+                        .await
+                        {
+                            Ok(conn) => conn,
+                            Err(e) => return fail(e.to_string()),
+                        };
+                        // A member of a read-only group has no writable
+                        // connection; elsewhere one opens on the first
+                        // confirmed write.
+                        let read_only = filar_core::is_read_only_db_target(&host_groups, &target);
+                        let writer: Option<crate::db_exec::WriterFactory> = (!read_only).then(|| {
+                            let target = target.clone();
+                            Box::new(move || {
+                                let (target, opener, secrets, password_secret) =
+                                    (target.clone(), opener.clone(), secrets.clone(), password_secret.clone());
+                                Box::pin(async move {
+                                    connect_db(&target, opener, secrets, password_secret, false).await
+                                })
+                                    as std::pin::Pin<Box<dyn std::future::Future<Output = Result<Arc<dyn crate::db_exec::DbConnection>>> + Send>>
+                            }) as crate::db_exec::WriterFactory
+                        });
+                        let db_exec = Arc::new(crate::db_exec::DbRoutingExecutor::new(
+                            target.engine,
+                            reader,
+                            writer,
+                        ));
+                        if let Some((ref exec, ref st, ref se, ref we, ref ne, ref de)) = exec_entry {
+                            exec.swap_executor(sid, db_exec.clone() as Arc<dyn CommandExecutor>).await;
+                            *st.write().await = None;
+                            *se.write().await = None;
+                            release_winrm(we).await;
+                            release_net(ne).await;
+                            release_db(de).await;
+                            *de.write().await = Some(db_exec);
+                        }
+                        let state = crate::app::DbTabState::new(target.clone(), read_only);
+                        let info = state.info();
+                        let _ = tx.send(TuiEvent::TransportChanged {
+                            session_id: sid,
+                            is_local: false,
+                            ssh_info: None,
+                            alias: Some(target.name.clone()),
+                            winrm: None,
+                            net: None,
+                            db: Some(state),
+                        });
+                        let mode_note = if read_only {
+                            " Read-only: the target is in a read-only host group."
+                        } else {
+                            " Reads run read-only; a write is always put to you first."
+                        };
+                        let _ = tx.send(TuiEvent::Agent {
+                            session_id: sid,
+                            event: filar_agent::AgentEvent::Finished(format!(
+                                "Database {} connected: {info}.{mode_note}",
+                                target.name
+                            )),
+                        });
+                        return;
+                    }
                     // A network device (#717): SSH with a PTY driven by the
                     // vendor profile. Connecting runs only the profile's
                     // session setup (pager off); nothing else is sent.
@@ -3668,7 +3930,7 @@ async fn run_app(
                         } else {
                             exec_arc
                         };
-                        if let Some((ref exec, ref st, ref se, ref we, ref ne)) = exec_entry {
+                        if let Some((ref exec, ref st, ref se, ref we, ref ne, _)) = exec_entry {
                             exec.swap_executor(sid, exec_arc).await;
                             *st.write().await = None;
                             *se.write().await = None;
@@ -3685,6 +3947,7 @@ async fn run_app(
                             alias: Some(target.name.clone()),
                             winrm: None,
                             net: Some(state),
+                            db: None,
                         });
                         let read_only_note = if read_only { ", read-only" } else { "" };
                         let identify_note = identify
@@ -3737,7 +4000,7 @@ async fn run_app(
                         } else {
                             exec_arc
                         };
-                        if let Some((ref exec, ref st, ref se, ref we, ref ne)) = exec_entry {
+                        if let Some((ref exec, ref st, ref se, ref we, ref ne, _)) = exec_entry {
                             exec.swap_executor(sid, exec_arc).await;
                             *st.write().await = None;
                             *se.write().await = None;
@@ -3754,6 +4017,7 @@ async fn run_app(
                             alias: Some(target.name.clone()),
                             winrm: Some(state),
                             net: None,
+                            db: None,
                         });
                         let read_only_note = if read_only { ", read-only" } else { "" };
                         let _ = tx.send(TuiEvent::Agent {
@@ -3782,7 +4046,7 @@ async fn run_app(
                                 return;
                             }
                         };
-                        if let Some((ref exec, ref st, ref se, _, _)) = exec_entry {
+                        if let Some((ref exec, ref st, ref se, _, _, _)) = exec_entry {
                             exec.swap_executor(sid, Arc::new(local_exec) as Arc<dyn CommandExecutor>).await;
                             *st.write().await = None;
                             *se.write().await = None;
@@ -3791,6 +4055,7 @@ async fn run_app(
                             session_id: sid, is_local: true, ssh_info: None, alias: Some("local".into()),
                             winrm: None,
                             net: None,
+                            db: None,
                         });
                         return;
                     }
@@ -3820,7 +4085,7 @@ async fn run_app(
                         )
                         .await {
                             Ok(ssh_exec) => {
-                                if let Some((ref exec, ref st, ref se, _, _)) = exec_entry {
+                                if let Some((ref exec, ref st, ref se, _, _, _)) = exec_entry {
                                     let ssh_exec = Arc::new(ssh_exec);
                                     let exec_arc: Arc<dyn CommandExecutor> = ssh_exec.clone();
                                     let exec_arc =
@@ -3834,6 +4099,7 @@ async fn run_app(
                                     session_id: sid, is_local: false, ssh_info: Some(new_info), alias: Some(alias.clone()),
                                     winrm: None,
                                     net: None,
+                                    db: None,
                                 });
                                 let _ = tx.send(TuiEvent::Agent {
                                     session_id: sid,
@@ -3866,6 +4132,7 @@ async fn run_app(
             if let Some(entry) = executors.remove(&sid) {
                 release_winrm(&entry.winrm_exec).await;
                 release_net(&entry.net_exec).await;
+                release_db(&entry.db_exec).await;
             }
             // A closed fleet drops its group-level executor and with it
             // every host connection it held (#435).
@@ -4086,7 +4353,7 @@ async fn run_app(
             } => {
                 if let Some(event) = maybe_agent_event {
                     // Intercept TransportChanged to update per-session info.
-                    if let TuiEvent::TransportChanged { session_id, is_local, ref ssh_info, ref alias, ref winrm, ref net } = &event {
+                    if let TuiEvent::TransportChanged { session_id, is_local, ref ssh_info, ref alias, ref winrm, ref net, ref db } = &event {
                         // Leaving WinRM: delete the remote shell the tab held (#711).
                         if winrm.is_none() {
                             if let Some(entry) = executors.get(session_id) {
@@ -4097,6 +4364,12 @@ async fn run_app(
                         if net.is_none() {
                             if let Some(entry) = executors.get(session_id) {
                                 release_net(&entry.net_exec).await;
+                            }
+                        }
+                        // Leaving a database: close its connections (#724).
+                        if db.is_none() {
+                            if let Some(entry) = executors.get(session_id) {
+                                release_db(&entry.db_exec).await;
                             }
                         }
                         kube_apis.remove(session_id);
@@ -4110,6 +4383,7 @@ async fn run_app(
                             app.sessions[idx].kube = None;
                             app.sessions[idx].winrm = winrm.clone();
                             app.sessions[idx].net = net.clone();
+                            app.sessions[idx].db = db.clone();
                             // A new executor is in: not detached any more.
                             app.sessions[idx].executor_detached = false;
                             app.sessions[idx].ssh_info = ssh_info.clone();
@@ -4664,6 +4938,7 @@ fn session_snapshot_of(
             }),
         winrm: tab.winrm.as_ref().map(|winrm| winrm.target.name.clone()),
         net: tab.net.as_ref().map(|net| net.target.name.clone()),
+        db: tab.db.as_ref().map(|db| db.target.name.clone()),
     };
     session.truncate_history();
     session
@@ -5255,6 +5530,9 @@ fn spawn_agent(
     // A network tab (#717): the device's vendor; the agent gets the network
     // prompt, arbiter context and no secret substitution.
     net: Option<filar_core::NetVendor>,
+    // A database tab (#724): what the SQL gate, arbiter and rating are told;
+    // the agent gets the DBA prompt and the gate.
+    db: Option<filar_agent::SqlTarget>,
     // A fleet's members (#718): their vendors when every member is a
     // network device (empty otherwise), and their read-only catalogs.
     fleet_kind: (Vec<filar_core::NetVendor>, Vec<filar_transport::ReadOnlyCatalog>),
@@ -5343,6 +5621,8 @@ fn spawn_agent(
                 builder = builder.winrm_mode(ssh_info.as_deref());
             } else if let Some(vendor) = net {
                 builder = builder.net_mode(ssh_info.as_deref().unwrap_or("network device"), vendor);
+            } else if let Some(target) = db.clone() {
+                builder = builder.db_mode(target);
             } else if fleet && !fleet_kind.0.is_empty() {
                 builder = builder.net_fleet_mode(ssh_info.as_deref().unwrap_or("fleet"), &fleet_kind.0);
             } else if is_local {
@@ -6868,6 +7148,7 @@ mod tests {
             ssh_exec: Arc::new(tokio::sync::RwLock::new(None)),
             winrm_exec: Arc::new(tokio::sync::RwLock::new(None)),
             net_exec: Arc::new(tokio::sync::RwLock::new(None)),
+            db_exec: Arc::new(tokio::sync::RwLock::new(None)),
         };
         let sid = SessionId(3);
         detach_released_net(&entry, sid).await;
@@ -7610,6 +7891,8 @@ mod tests {
             initial_winrm: None,
             net_targets: Vec::new(),
             initial_net: None,
+            db_targets: Vec::new(),
+            initial_db: None,
             log_rx: None,
             save_dir: None,
             save_runbook: true,

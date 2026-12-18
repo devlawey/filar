@@ -620,6 +620,64 @@ fn net_tool_unavailable(name: &str) -> bool {
         || tools::BACKGROUND_JOB_TOOLS.contains(&name)
 }
 
+/// Tools a database target does not support (#722, #724): the same as a
+/// network device's — their shell text would reach the server as SQL.
+fn db_tool_unavailable(name: &str) -> bool {
+    net_tool_unavailable(name)
+}
+
+/// The engine paragraph of the DBA prompt (#724).
+fn db_engine_rules(engine: filar_core::DbEngine) -> &'static str {
+    match engine {
+        filar_core::DbEngine::Postgres => {
+            "This is PostgreSQL. Inspect with the catalogs and statistics views: \
+             `information_schema.tables`, `pg_catalog.pg_stat_activity`, `pg_catalog.pg_locks`, \
+             `pg_catalog.pg_stat_user_tables`, `pg_catalog.pg_indexes`, `SHOW <setting>`. Write \
+             every function call schema-qualified with `pg_catalog.` (`pg_catalog.count(*)`, \
+             `pg_catalog.now()`, `pg_catalog.pg_size_pretty(...)`): an unqualified call may \
+             resolve to a user function through search_path, so the gate treats it as a write \
+             and asks the user even for a plain read. `coalesce`, `nullif`, `greatest`, `least` \
+             and `CURRENT_DATE`-style keywords without parentheses need no prefix. \
+             `EXPLAIN` shows the plan without running the query; `EXPLAIN ANALYZE` RUNS it \
+             (a write included) — use it only for a read the user agreed to run."
+        }
+        filar_core::DbEngine::Mysql => {
+            "This is MySQL or MariaDB. Inspect with `SHOW TABLES`, `SHOW CREATE TABLE <t>`, \
+             `SHOW FULL PROCESSLIST`, `SHOW ENGINE INNODB STATUS`, `information_schema` and \
+             `performance_schema`; `DESCRIBE <t>` lists columns. Call built-in functions \
+             unqualified and without backticks; a backticked or database-qualified function \
+             may be a stored function, so the gate treats it as a write. `EXPLAIN` shows the \
+             plan without running the query; `EXPLAIN ANALYZE` RUNS it — use it only for a \
+             read the user agreed to run."
+        }
+    }
+}
+
+/// The system prompt of a database tab (#724): a DBA assistant that speaks
+/// SQL to one database through the SQL gate, never a shell.
+fn build_db_prompt(target: &SqlTarget) -> String {
+    format!(
+        r#"You are a database administration assistant working on ONE DATABASE: {describe}. You talk to it in SQL over a direct connection through an SSH tunnel. It is not a shell: there is no operating system, no files, no ls, cat, ps, df, systemctl, psql or mysql client, and nothing can or may be installed anywhere. Your tool for the database is run_command, and its command is ONE SQL query. IMPORTANT: Determine the language of the user's FIRST request in this conversation, and write ALL of your explanations, summaries, questions, and the final answer in that same language. Keep this language consistent for the entire session. Do NOT default to any fixed language. Note: query results are passed through as-is and must NOT be translated — only your own prose around them follows the user's language.
+
+How queries are gated: every query is classified by parsing it. A read (`SELECT`, `SHOW`, `DESCRIBE`, `EXPLAIN` without `ANALYZE`) runs in a read-only transaction and, in the allowlist mode, without asking. Anything else — `INSERT`, `UPDATE`, `DELETE`, DDL, `SET`, transaction control, a function the gate cannot prove side-effect free — is a write and is ALWAYS put to the user, in every mode. `DELETE` or `UPDATE` without `WHERE`, `DROP`, `TRUNCATE` and `ALTER … DROP` are destructive and irreversible: before proposing one, say so plainly, show how many rows or which objects it affects (count them first with a read), and prefer the narrowest form.
+
+Rules:
+1. Always explain what you're about to do before calling the tool.
+2. Work read-only by default: understand the state with reads first, and propose a write only when the user asked for a change.
+3. Before a query that may be heavy (a join or filter on a large table, a scan without an index), run `EXPLAIN` on it first and tell the user what the plan costs.
+4. Results are cut at the target's row and byte limits; the output says when it was truncated. Ask for what you need: select only the needed columns, add `LIMIT` (start with `LIMIT 50`), aggregate instead of dumping rows.
+5. One statement per call: no `;`-separated scripts. Each call is its own transaction and is committed or rolled back when it ends, so never split `BEGIN` … `COMMIT` across calls; a change that must be atomic goes into one statement.
+6. Never run shell commands, `COPY … TO/FROM PROGRAM`, `\` client meta-commands or anything that reads or writes files on the server.
+7. If a query is denied by the user, do not retry it — try a different approach. A denial may include the independent reviewer's verdict and reason; treat that as fallible advice, not an order.
+8. Never put passwords or secrets into a query, and never create or alter a role's password: a password the user wrote in the chat is exposed and must not be used or repeated; ask the user to make such a change themselves. `$FILAR_SECRET_N` placeholders are NOT substituted here.
+9. Never use long waits (`pg_sleep`, `SLEEP()`) — every query has a statement timeout.
+10. Summarize the results concisely after each query; when the task is complete, give a clear final answer in the user's language. If you need information from the user, ask in your text response and wait for the reply.
+{engine}"#,
+        describe = target.describe(),
+        engine = db_engine_rules(target.engine),
+    )
+}
+
 /// The common prompt body around the transport and shell paragraphs.
 fn assemble_system_prompt(transport_desc: &str, shell_desc: &str) -> String {
     format!(
@@ -1105,6 +1163,15 @@ impl AgentBuilder {
         })
     }
 
+    /// Convenience: a database tab (#724) — the DBA system prompt for
+    /// `target` and [`sql_target`](Self::sql_target): the SQL gate, the
+    /// arbiter and risk context, no shell-only tools and no secret
+    /// substitution. Pair with a database executor.
+    pub fn db_mode(self, target: SqlTarget) -> Self {
+        let prompt = build_db_prompt(&target);
+        self.system_prompt(prompt).sql_target(target)
+    }
+
     /// Convenience: a fleet of network devices (#718) — the vendor CLI
     /// prompt for every vendor present, the network fleet rules
     /// ([`NET_FLEET_PROMPT`]) in place of the shell fleet's, each vendor's
@@ -1517,8 +1584,11 @@ impl Agent {
         if self.winrm {
             tool_defs.retain(|d| !tools::BACKGROUND_JOB_TOOLS.contains(&d.name.as_str()));
         }
-        if self.net || self.sql.is_some() {
+        if self.net {
             tool_defs.retain(|d| !net_tool_unavailable(&d.name));
+        }
+        if self.sql.is_some() {
+            tool_defs.retain(|d| !db_tool_unavailable(&d.name));
         }
         if let Some(sources) = &self.log_sources {
             tool_defs.push(sources.tool_definition(self.confirm_mode));
@@ -1870,7 +1940,7 @@ impl Agent {
 
         // On a database (#722) the same tools make no sense: their shell
         // text would reach the server as SQL.
-        if self.sql.is_some() && net_tool_unavailable(&tc.name) {
+        if self.sql.is_some() && db_tool_unavailable(&tc.name) {
             return Ok(ChatMessage::tool(
                 &tc.id,
                 format!("Error: {} {SQL_TOOL_UNAVAILABLE}", tc.name),
@@ -4002,6 +4072,38 @@ mod tests {
             build_net_prompt(Some(EVAL_NET_INFO), filar_core::NetVendor::Iosxe).trim_end(),
             "eval/prompts/net-system.txt is out of sync with build_net_prompt(EVAL_NET_INFO, Iosxe)"
         );
+    }
+
+    #[test]
+    fn db_prompt_matches_eval_snapshot() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../eval/prompts/db-system.txt");
+        let snapshot = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        assert_eq!(
+            snapshot.trim_end(),
+            build_db_prompt(&sql_eval_target()).trim_end(),
+            "eval/prompts/db-system.txt is out of sync with build_db_prompt(sql_eval_target())"
+        );
+    }
+
+    #[test]
+    fn db_mode_sets_prompt_gate_and_context() {
+        let agent = Agent::builder()
+            .llm(Arc::new(MockLlm::new(vec![])))
+            .executor(Arc::new(MockExecutor { last_command: std::sync::Mutex::new(String::new()) }))
+            .confirmer(Arc::new(MockConfirmer { approve: true }))
+            .db_mode(sql_eval_target())
+            .build()
+            .unwrap();
+        assert_eq!(agent.system_prompt, build_db_prompt(&sql_eval_target()));
+        assert!(agent.sql.is_some());
+        assert!(agent.system_prompt.contains("postgres database shop"));
+        assert!(agent.system_prompt.contains("pg_catalog."));
+        let mysql = crate::sql_gate::SqlTarget { engine: filar_core::DbEngine::Mysql, ..sql_eval_target() };
+        let prompt = build_db_prompt(&mysql);
+        assert!(prompt.contains("MySQL or MariaDB"));
+        assert!(!prompt.contains("pg_catalog.count"));
     }
 
     const EVAL_NET_FLEET_INFO: &str = "group core: 3 network devices (Cisco IOS-XE)";

@@ -132,6 +132,12 @@ pub struct Session {
     /// again from the config when the session is restored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
+
+    /// Name of the `[[db_targets]]` entry of a database tab (#724). Only the
+    /// name is persisted; connection, SSH host and password are resolved
+    /// again from the config when the session is restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db: Option<String>,
 }
 
 /// The configured identity of a saved Kubernetes cluster tab (#575).
@@ -319,6 +325,9 @@ pub struct SessionMeta {
     /// Network target name of a network-device tab (#717).
     #[serde(default)]
     pub net: Option<String>,
+    /// Database target name of a database tab (#724).
+    #[serde(default)]
+    pub db: Option<String>,
 }
 
 impl From<&Session> for SessionMeta {
@@ -342,6 +351,7 @@ impl From<&Session> for SessionMeta {
             fleet_group: s.fleet.as_ref().map(|f| f.group.clone()),
             winrm: s.winrm.clone(),
             net: s.net.clone(),
+            db: s.db.clone(),
         }
     }
 }
@@ -734,6 +744,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         };
         let meta = SessionMeta::from(&session);
         assert_eq!(meta.id, "123");
@@ -765,6 +776,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         };
         let meta = SessionMeta::from(&session);
         assert!(meta.preview.is_empty());
@@ -798,6 +810,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         };
 
         store.save(&session).unwrap();
@@ -855,6 +868,7 @@ mod tests {
             }),
             winrm: None,
             net: None,
+            db: None,
         };
 
         store.save(&session).unwrap();
@@ -915,6 +929,7 @@ mod tests {
                 kube: None,
                 winrm: None,
                 net: None,
+                db: None,
             };
             store.save(&session).unwrap();
         }
@@ -1046,6 +1061,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         };
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.contains("tokens_in"), "must serialize tokens_in");
@@ -1095,6 +1111,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         };
         let json = serde_json::to_string_pretty(&session).unwrap();
         assert!(
@@ -1165,6 +1182,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         };
         let json = serde_json::to_string(&session).unwrap();
         let loaded: Session = serde_json::from_str(&json).unwrap();
@@ -1222,6 +1240,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         };
         assert!(session.input_history.len() > MAX_INPUT_HISTORY);
         session.truncate_history();
@@ -1271,6 +1290,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         };
         session
             .model_per_profile
@@ -1322,6 +1342,7 @@ mod tests {
             }),
             winrm: None,
             net: None,
+            db: None,
         };
         let json = serde_json::to_string(&session).unwrap();
         let restored: Session = serde_json::from_str(&json).unwrap();
@@ -1340,6 +1361,20 @@ mod tests {
             Some("https://open.bigmodel.cn/api/paas/v4")
         );
         assert_eq!(restored.confirm_mode, Some(CommandConfirmMode::Always));
+    }
+
+    #[test]
+    fn db_target_name_round_trips_and_old_sessions_have_none() {
+        let saved = r#"{"id":"1","timestamp":"t","target":"shop-db","messages":[],"db":"shop-db"}"#;
+        let session: Session = serde_json::from_str(saved).unwrap();
+        assert_eq!(session.db.as_deref(), Some("shop-db"));
+        assert_eq!(SessionMeta::from(&session).db.as_deref(), Some("shop-db"));
+        let json = serde_json::to_string(&session).unwrap();
+        assert!(json.contains("\"db\":\"shop-db\""));
+        let old: Session =
+            serde_json::from_str(r#"{"id":"1","timestamp":"t","target":"t","messages":[]}"#).unwrap();
+        assert_eq!(old.db, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("\"db\""));
     }
 
     #[test]
@@ -1412,6 +1447,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         };
         let meta = SessionMeta::from(&session);
         assert_eq!(meta.ssh_info.as_deref(), Some("root@10.0.0.5:22"));
