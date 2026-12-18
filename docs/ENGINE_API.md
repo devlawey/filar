@@ -25,6 +25,7 @@ working example.
 | `local`  | Yes     | `LocalExecutor`, `LocalInteractive` (requires `portable-pty`) |
 | `kube`   | Yes     | Read-only `ClusterApi` / `KubeClusterApi` and the pod shell `KubeExecutor` (requires `kube-rs`) |
 | `postgres` | Yes   | `PostgresExecutor` — PostgreSQL over an SSH tunnel (requires `tokio-postgres`, `tokio-rustls`, `webpki-roots`) |
+| `mysql`  | Yes     | `MysqlExecutor` — MySQL/MariaDB over an SSH tunnel (requires `mysql_async` with rustls on ring) |
 | `winrm`  | No      | `WinrmExecutor` for Windows hosts over WinRM/WSMan with PSRP (requires `reqwest`, `sspi`, `quick-xml`) |
 
 Bots and mobile apps that only need SSH should disable default features:
@@ -308,6 +309,56 @@ let result = pg.run("SELECT id, name FROM users LIMIT 10").await?;
   is sent; a connection that broke mid-query is dropped and the error
   returned, without a retry. The SSH connection under the tunnel is not
   re-dialled here: while it is down, opening fails.
+
+## MySQL / MariaDB — `MysqlExecutor` (#721)
+
+With the `mysql` feature (default), `MysqlExecutor` is the MySQL/MariaDB
+counterpart of `PostgresExecutor`: same `DbStreamOpener`, `DbLimits`,
+`DbTlsMode`, result format and security rules. The client is `mysql_async`
+in this process; no `mysql` CLI anywhere.
+
+```rust
+let opener = SshTunnelOpener::new(ssh_exec.clone(), "mysql.internal", 3306, DEFAULT_TUNNEL_OPEN_TIMEOUT);
+let mut opts = MysqlOptions::new("mysql.internal", Some("app"), "reader");
+opts.password_secret = Some("MYSQL_APP_PASSWORD".into());
+let db = MysqlExecutor::connect(opts, Arc::new(opener), secrets).await?;
+let result = db.run("SELECT id, name FROM users LIMIT 10").await?;
+```
+
+- **Transport: one-shot local bridge.** `mysql_async` dials a TCP address
+  itself, so each connection opens a tunnel first and exposes it on a
+  `127.0.0.1` listener with an ephemeral port that accepts exactly one
+  connection and closes right after it (or after 30 s with none). TLS is
+  verified against `MysqlOptions::host`, not `127.0.0.1`
+  (`tls_hostname_override`); `prefer_socket` is off, so the client never
+  switches to the server's unix socket. Residual risk: in the instant
+  between bind and connect, another local process could take (or take and
+  re-bind) the port and pose as the server. With verify-full TLS (the
+  default) it cannot present the database's certificate and no credential
+  is sent. With `DbTlsMode::Disable` it can: under `caching_sha2_password`
+  the client encrypts the password with the impostor's key (password
+  exposed), under `mysql_native_password` it sends a crackable scramble. Use
+  TLS off with a password only where no untrusted local process runs.
+- **Read-only by default**: `SET SESSION TRANSACTION READ ONLY`, and each
+  query is one statement (checked by preparing it; the server refuses to
+  prepare several) inside `START TRANSACTION READ ONLY` … `ROLLBACK`. Writes
+  are rejected by the server (1792 / 25006). A statement the server cannot
+  prepare (1295, e.g. `LOCK TABLES`) is refused in read-only mode.
+- **Timeouts.** MySQL: `max_execution_time` (ms, applies to SELECT);
+  MariaDB: `max_statement_time` (s) — told apart by `SELECT VERSION()`. The
+  client budget (statement timeout + 5 s, validated at connect) covers the
+  whole query; past it the client tries `KILL QUERY` (best effort — the
+  second connection may fail), closes the connection and returns `Err`; the
+  statement may still have run.
+- **Limits and cancel** as for PostgreSQL; the cancel is `KILL QUERY <id>`
+  on a second connection (same credentials, own bridge and tunnel), aimed at
+  the connection of the query that was running when `cancel()` was called;
+  that connection is retired after the query. A read-only result cut at a
+  limit is returned as is and its connection retired (the killed rest is
+  not drained).
+- **Secrets.** Password only from the `SecretProvider` under
+  `password_secret`; passed to `mysql_async` for the handshake, never
+  logged, never in an error or `Debug`.
 
 ## WinRM — `WinrmExecutor` (#708)
 
