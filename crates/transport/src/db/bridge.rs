@@ -11,10 +11,20 @@
 //!
 //! Residual risk, stated plainly: while the listener is up (between binding
 //! and the client's connect — normally well under a millisecond), another
-//! process of the same machine could connect first and get the raw TCP
-//! stream to the database server. It would still have to authenticate to the
-//! database; our client would then fail to connect and report it. The
-//! listener never accepts a second connection.
+//! local process could connect first, or connect and then re-bind the port,
+//! and so stand between our client and the tunnel. Relaying to the real
+//! server it gains nothing it could not get with the database credentials.
+//! Impersonating the server is what matters:
+//! - with TLS verify-full (the default) it cannot present a certificate for
+//!   the database host name, so the handshake fails before any credential
+//!   is sent;
+//! - with `DbTlsMode::Disable` it can complete the handshake itself: under
+//!   `caching_sha2_password` the client then encrypts the password with a
+//!   key the impersonator chose, so the password is exposed; under
+//!   `mysql_native_password` only a scramble (an offline-crackable hash).
+//!
+//! So TLS off is safe for passwords only where no untrusted local process
+//! runs. The listener never accepts a second connection.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -128,19 +138,28 @@ mod tests {
 
     #[tokio::test]
     async fn second_connection_is_refused() {
-        let (opener, _far) = opener();
+        let (opener, mut far) = opener();
         let bridge = open_bridge(&opener, Duration::from_secs(5)).await.unwrap();
-        let _first = TcpStream::connect(bridge.addr()).await.unwrap();
-        // Give the task a moment to accept and drop the listener.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut first = TcpStream::connect(bridge.addr()).await.unwrap();
+        // A byte through the tunnel proves the task accepted — and so already
+        // dropped the listener.
+        first.write_all(b"x").await.unwrap();
+        let mut byte = [0u8; 1];
+        far.read_exact(&mut byte).await.unwrap();
         assert!(TcpStream::connect(bridge.addr()).await.is_err());
     }
 
     #[tokio::test]
     async fn listener_closes_when_nobody_connects_in_time() {
-        let (opener, _far) = opener();
+        let (opener, mut far) = opener();
         let bridge = open_bridge(&opener, Duration::from_millis(20)).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The task drops the listener, then ends and drops the tunnel: EOF
+        // on the far side means the listener is gone.
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), far.read_to_end(&mut rest))
+            .await
+            .expect("the bridge task did not give up")
+            .unwrap();
         assert!(TcpStream::connect(bridge.addr()).await.is_err());
     }
 

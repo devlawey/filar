@@ -9,9 +9,9 @@
 //! (a fresh tunnel per connection and per cancel request), result limits,
 //! the TLS policy and the text-table rendering of a result set.
 //!
-//! - [`postgres`] (feature `postgres`) talks to the server over the tunnel
+//! - `postgres` (feature `postgres`) talks to the server over the tunnel
 //!   stream directly;
-//! - [`mysql`] (feature `mysql`) needs a TCP address, so it goes through a
+//! - `mysql` (feature `mysql`) needs a TCP address, so it goes through a
 //!   one-shot `127.0.0.1` bridge to the tunnel (see the module docs).
 
 #[cfg(feature = "mysql")]

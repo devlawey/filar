@@ -2,13 +2,13 @@
 //!
 //! [`MysqlExecutor`] is a [`CommandExecutor`] whose "command" is SQL. The
 //! client is `mysql_async` in this process — no `mysql` CLI anywhere — and
-//! the same security rules as [`PostgresExecutor`](super::postgres) apply.
+//! the same security rules as the PostgreSQL executor (`db::postgres`) apply.
 //!
 //! # Transport: a one-shot local bridge
 //!
 //! `mysql_async` dials a TCP address itself and cannot be handed a stream,
-//! so each connection goes through a [one-shot `127.0.0.1` bridge](super::bridge)
-//! to a fresh tunnel. TLS still verifies the certificate against the real
+//! so each connection goes through a one-shot `127.0.0.1` bridge
+//! (`db::bridge`) to a fresh tunnel. TLS still verifies the certificate against the real
 //! database host name ([`MysqlOptions::host`]), not `127.0.0.1`, and the
 //! client never switches to the server's unix socket (`prefer_socket` off).
 //!
@@ -27,10 +27,12 @@
 //! - MySQL: `max_execution_time` (ms; SELECT only), MariaDB:
 //!   `max_statement_time` (s) — chosen by `SELECT VERSION()`;
 //! - the whole query has a client budget of the statement timeout + 5 s;
-//!   past it the client sends `KILL QUERY`, drops the connection and
-//!   returns `Err`;
-//! - row and byte limits as for PostgreSQL: read-only stops reading and
-//!   kills the rest, write mode reads to the end and discards;
+//!   past it the client tries `KILL QUERY` (best effort: the second
+//!   connection may fail), drops the connection and returns `Err` — the
+//!   statement may still have run;
+//! - row and byte limits as for PostgreSQL: read-only stops reading, kills
+//!   the rest and retires the connection (no `ROLLBACK` drain of a killed
+//!   stream), write mode reads to the end and discards;
 //! - [`CommandExecutor::cancel`] runs `KILL QUERY <id>` on a second
 //!   connection; a connection that got one is retired after the query.
 //!
@@ -105,6 +107,8 @@ impl MysqlOptions {
 /// An open connection with its bridge.
 struct Connection {
     conn: Conn,
+    /// Server-side id of this connection, the target of `KILL QUERY`.
+    id: u32,
     /// Keeps the local bridge (and its tunnel) alive; dropping it cuts both.
     _bridge: Bridge,
     /// Cleared while a query runs; a `run` future dropped mid-query leaves
@@ -119,12 +123,16 @@ pub struct MysqlExecutor {
     secrets: Arc<dyn SecretProvider>,
     /// Serialises queries; holds the connection. `cancel()` never takes it.
     conn: Mutex<Option<Connection>>,
-    /// Server-side id of the current connection, for `KILL QUERY`.
-    connection_id: StdMutex<Option<u32>>,
-    running: AtomicBool,
-    /// A `KILL QUERY` may have been sent for the current query: retire the
-    /// connection afterwards so a late one cannot hit the next query.
+    /// Connection id of the query running right now, if any. `cancel()`
+    /// reads it and marks [`cancel_sent`](Self::cancel_sent) under this one
+    /// lock, so a cancel admitted for query A targets A's connection only.
+    active: StdMutex<Option<u32>>,
+    /// A `KILL QUERY` may have been sent for the current query (or its
+    /// result was abandoned): retire the connection afterwards so a late
+    /// kill cannot hit the next query.
     cancel_sent: AtomicBool,
+    /// Client time budget of one query: statement timeout + grace.
+    budget: Duration,
 }
 
 impl std::fmt::Debug for MysqlExecutor {
@@ -146,14 +154,19 @@ impl MysqlExecutor {
         opener: Arc<dyn DbStreamOpener>,
         secrets: Arc<dyn SecretProvider>,
     ) -> Result<Self> {
+        let budget = opts
+            .limits
+            .statement_timeout
+            .checked_add(CLIENT_TIMEOUT_GRACE)
+            .ok_or_else(|| CoreError::Config("database statement timeout is too large".into()))?;
         let exec = Self {
             opts,
             opener,
             secrets,
             conn: Mutex::new(None),
-            connection_id: StdMutex::new(None),
-            running: AtomicBool::new(false),
+            active: StdMutex::new(None),
             cancel_sent: AtomicBool::new(false),
+            budget,
         };
         {
             let first = exec.open_connection().await?;
@@ -170,7 +183,6 @@ impl MysqlExecutor {
     /// Close the connection. The next query reconnects.
     pub async fn close(&self) {
         let taken = self.conn.lock().await.take();
-        *lock(&self.connection_id) = None;
         if let Some(c) = taken {
             let _ = tokio::time::timeout(Duration::from_secs(2), c.conn.disconnect()).await;
         }
@@ -254,21 +266,20 @@ impl MysqlExecutor {
                 .await
                 .map_err(|e| CoreError::Other(format!("MySQL session setup failed: {}", describe_error(&e))))?;
         }
-        *lock(&self.connection_id) = Some(conn.id());
+        let id = conn.id();
         info!(host = %self.opts.host, mariadb, read_only = self.opts.read_only, "MySQL connected");
         Ok(Connection {
             conn,
+            id,
             _bridge: bridge,
             reusable: true,
         })
     }
 
-    /// `KILL QUERY` the running statement from a second connection, bounded
-    /// in time. A sent request is not proof that the server stopped it.
-    async fn send_cancel(&self) -> Result<()> {
-        let Some(id) = *lock(&self.connection_id) else {
-            return Ok(());
-        };
+    /// Try to `KILL QUERY` on connection `id` from a second connection,
+    /// bounded in time. Best effort: the second connection may fail to
+    /// open, and a sent kill is not proof that the server stopped the query.
+    async fn send_cancel(&self, id: u32) -> Result<()> {
         self.cancel_sent.store(true, Ordering::SeqCst);
         let kill = async {
             let (mut killer, _bridge) = self.dial().await?;
@@ -286,7 +297,7 @@ impl MysqlExecutor {
 
     /// Transaction start, statement and cleanup. `Err` for a broken
     /// connection; the caller bounds the whole call in time.
-    async fn execute(&self, conn: &mut Conn, sql: &str) -> Result<QueryOutcome> {
+    async fn execute(&self, conn: &mut Conn, id: u32, sql: &str) -> Result<QueryOutcome> {
         if self.opts.read_only {
             conn.query_drop("START TRANSACTION READ ONLY")
                 .await
@@ -304,11 +315,16 @@ impl MysqlExecutor {
                 }
             }
         }
-        let outcome = self.collect(conn, sql).await;
-        if self.opts.read_only {
+        let outcome = self.collect(conn, id, sql).await?;
+        if outcome.abandoned {
+            // The rest of the result was killed; draining it for ROLLBACK
+            // could surface the kill as a connection error. The connection
+            // is retired instead, which ends the transaction.
+            self.cancel_sent.store(true, Ordering::SeqCst);
+        } else if self.opts.read_only {
             self.rollback(conn).await?;
         }
-        outcome
+        Ok(outcome)
     }
 
     async fn rollback(&self, conn: &mut Conn) -> Result<()> {
@@ -316,7 +332,7 @@ impl MysqlExecutor {
     }
 
     /// Run `sql` and read its result sets with the limits applied.
-    async fn collect(&self, conn: &mut Conn, sql: &str) -> Result<QueryOutcome> {
+    async fn collect(&self, conn: &mut Conn, id: u32, sql: &str) -> Result<QueryOutcome> {
         let limits = self.opts.limits;
         let read_only = self.opts.read_only;
         let mut out = String::new();
@@ -383,7 +399,7 @@ impl MysqlExecutor {
         }
         if stopped_early {
             drop(result);
-            if let Err(e) = self.send_cancel().await {
+            if let Err(e) = self.send_cancel(id).await {
                 debug!(error = %e, "could not kill the rest of a truncated result");
             }
         }
@@ -391,6 +407,7 @@ impl MysqlExecutor {
             stdout: out,
             error: None,
             code: None,
+            abandoned: stopped_early,
         })
     }
 }
@@ -418,6 +435,8 @@ struct QueryOutcome {
     stdout: String,
     error: Option<String>,
     code: Option<u16>,
+    /// The client stopped reading and killed the rest of the result.
+    abandoned: bool,
 }
 
 /// A server error becomes a failed query; anything else (I/O, protocol,
@@ -428,6 +447,7 @@ fn server_failure(e: mysql_async::Error) -> Result<QueryOutcome> {
             stdout: String::new(),
             error: Some(describe_error(&e)),
             code: Some(s.code),
+            abandoned: false,
         }),
         _ => Err(connection_error(e)),
     }
@@ -450,12 +470,12 @@ fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Clears the "running" flag however the query ends.
-struct RunningGuard<'a>(&'a AtomicBool);
+/// Clears the active-query slot however the query ends.
+struct ActiveGuard<'a>(&'a StdMutex<Option<u32>>);
 
-impl Drop for RunningGuard<'_> {
+impl Drop for ActiveGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        *lock(self.0) = None;
     }
 }
 
@@ -465,7 +485,6 @@ impl CommandExecutor for MysqlExecutor {
     /// error in `stderr` (`exit_code` 1). `Err` for a broken connection or a
     /// query past its time budget.
     async fn run(&self, command: &str) -> Result<CommandResult> {
-        let start = Instant::now();
         let mut guard = self.conn.lock().await;
         // Reconnect only here — before anything of this query is sent.
         if guard.as_ref().is_none_or(|c| !c.reusable) {
@@ -476,39 +495,37 @@ impl CommandExecutor for MysqlExecutor {
             return Err(CoreError::Other("MySQL connection unavailable".into()));
         };
         conn.reusable = false;
+        let id = conn.id;
         self.cancel_sent.store(false, Ordering::SeqCst);
 
-        let budget = self.opts.limits.statement_timeout + CLIENT_TIMEOUT_GRACE;
-        self.running.store(true, Ordering::SeqCst);
+        let start = Instant::now();
         let outcome = {
-            let _running = RunningGuard(&self.running);
-            tokio::time::timeout(budget, self.execute(&mut conn.conn, command)).await
+            *lock(&self.active) = Some(id);
+            let _active = ActiveGuard(&self.active);
+            tokio::time::timeout(self.budget, self.execute(&mut conn.conn, id, command)).await
         };
         let outcome = match outcome {
             Ok(Ok(o)) => o,
             Ok(Err(e)) => {
                 *guard = None;
-                *lock(&self.connection_id) = None;
                 return Err(e);
             }
             Err(_) => {
-                warn!("MySQL query outlived its time budget, killing it");
-                let sent = self.send_cancel().await;
+                warn!("MySQL query outlived its time budget, trying KILL QUERY");
+                let sent = self.send_cancel(id).await;
                 *guard = None;
-                *lock(&self.connection_id) = None;
                 let note = match sent {
                     Ok(()) => "KILL QUERY was sent",
                     Err(_) => "KILL QUERY could not be sent",
                 };
                 return Err(CoreError::Other(format!(
                     "MySQL query did not finish within {}s; {note} and the connection was closed — the statement may still have run",
-                    budget.as_secs()
+                    self.budget.as_secs()
                 )));
             }
         };
         if self.cancel_sent.swap(false, Ordering::SeqCst) {
             *guard = None;
-            *lock(&self.connection_id) = None;
         } else {
             conn.reusable = true;
         }
@@ -524,11 +541,16 @@ impl CommandExecutor for MysqlExecutor {
     /// `KILL QUERY` the running statement. With no query running there is
     /// nothing to cancel.
     async fn cancel(&self) -> Result<()> {
-        self.cancel_sent.store(true, Ordering::SeqCst);
-        if !self.running.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        self.send_cancel().await
+        // Check, capture the target and mark retirement in one step.
+        let id = {
+            let active = lock(&self.active);
+            let Some(id) = *active else {
+                return Ok(());
+            };
+            self.cancel_sent.store(true, Ordering::SeqCst);
+            id
+        };
+        self.send_cancel(id).await
     }
 }
 

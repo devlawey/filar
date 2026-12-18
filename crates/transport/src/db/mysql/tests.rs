@@ -479,6 +479,33 @@ async fn cancel_kills_a_running_query_and_retires_the_connection() {
 }
 
 #[tokio::test]
+async fn query_past_its_time_budget_is_killed_and_reported() {
+    let mut opts = options();
+    opts.limits.statement_timeout = Duration::from_millis(100);
+    let (exec, state) = connect(opts).await;
+    let err = exec.run("SELECT SLEEP(60)").await.unwrap_err().to_string();
+    assert!(err.contains("did not finish"), "{err}");
+    assert!(err.contains("KILL QUERY was sent"), "{err}");
+    assert!(err.contains("may still have run"), "{err}");
+    wait_for_kills(&state, 1).await;
+    let opened = *lock(&state.opened);
+    let next = exec.run("SELECT * FROM t LIMIT 1").await.unwrap();
+    assert_eq!(next.exit_code, Some(0));
+    assert_eq!(*lock(&state.opened), opened + 1, "reconnected after the timeout");
+}
+
+#[tokio::test]
+async fn too_large_timeout_is_a_config_error() {
+    let mut opts = options();
+    opts.limits.statement_timeout = Duration::MAX;
+    let state = Arc::new(FakeState::default());
+    let err = MysqlExecutor::connect(opts, Arc::new(FakeOpener(state)), secrets(PASSWORD))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Config(_)), "{err:?}");
+}
+
+#[tokio::test]
 async fn idle_cancel_is_a_no_op() {
     let (exec, state) = connect(options()).await;
     exec.cancel().await.unwrap();
@@ -567,7 +594,13 @@ async fn real_mysql_over_an_ssh_tunnel_is_read_only() {
         .unwrap();
     let r = db.run("SELECT 1 AS one").await.unwrap();
     assert!(r.stdout.contains("(1 row)"), "{r:?}");
+    // `root` can write, so only the read-only transaction can refuse this.
     let w = db.run("CREATE TABLE filar_should_not_exist (id int)").await.unwrap();
     assert_eq!(w.exit_code, Some(1), "{w:?}");
+    assert!(
+        w.stderr.contains("1792") || w.stderr.contains("25006"),
+        "refused for another reason: {}",
+        w.stderr
+    );
     ssh.close().await.unwrap();
 }
