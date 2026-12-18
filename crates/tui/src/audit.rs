@@ -649,6 +649,9 @@ fn cut_to(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
+    if max == 0 {
+        return String::new();
+    }
     let kept: String = text.chars().take(max.saturating_sub(1)).collect();
     format!("{kept}…")
 }
@@ -2277,6 +2280,8 @@ mod tests {
         assert!(bounded.chars().count() <= MAX_AUDIT_FIELD_CHARS);
         assert!(bounded.starts_with("why\nSQL-гейт: "));
         assert_eq!(bound_explanation("short"), "short");
+        assert_eq!(cut_to("abc", 0), "");
+        assert_eq!(cut_to("abc", 2), "a…");
     }
 
     /// The journal on disk must not contain a secret value: the writer
