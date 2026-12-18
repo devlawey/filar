@@ -61,7 +61,7 @@ pub const OPEN_TRANSACTION_REFUSAL: &str = "refused: this query leaves a transac
 
 /// Error for a query too long for the gate to check.
 pub const TOO_LONG_REFUSAL: &str = "refused: the query is longer than the SQL gate checks \
-     (64 KiB); split it into smaller queries.";
+     (65536 characters); split it into smaller queries.";
 
 /// Error for a query after the tab left the database.
 pub const CLOSED_REFUSAL: &str = "the database connection of this tab is closed";
