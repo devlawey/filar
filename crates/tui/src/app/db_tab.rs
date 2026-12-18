@@ -251,6 +251,13 @@ mod tests {
     }
 
     #[test]
+    fn tab_cycles_through_database_tags() {
+        let mut app = app_with_db();
+        app.db_targets[1].tags = vec!["db-only".into()];
+        assert!(app.host_select_tags().iter().any(|t| t == "db-only"));
+    }
+
+    #[test]
     fn unknown_db_name_changes_nothing() {
         let mut app = app_with_db();
         app.connect_db_by_name("nope");
@@ -322,34 +329,62 @@ mod tests {
         assert_eq!(app.take_pending_net_releases(), [sid]);
     }
 
-    #[test]
-    fn a_gate_trace_is_kept_for_the_confirmation_window() {
-        let mut app = app_with_db();
-        connected(&mut app, 0);
+    fn propose(app: &mut App, pid: u64, command: &str) {
+        let sid = app.sessions[app.active].id;
+        app.handle_agent_event(crate::event::TuiEvent::Agent {
+            session_id: sid,
+            event: filar_agent::AgentEvent::CommandProposed {
+                proposal_id: pid,
+                command: command.into(),
+                explanation: "remove stale users".into(),
+                destructive: true,
+                tool: filar_core::ToolInvocation {
+                    name: "run_command".into(),
+                    arguments: serde_json::json!({ "command": command }),
+                },
+                confirm_mode: filar_core::CommandConfirmMode::Always,
+            },
+        });
+    }
+
+    fn classified(app: &mut App, pid: u64) {
         let sid = app.sessions[app.active].id;
         app.handle_agent_event(crate::event::TuiEvent::Agent {
             session_id: sid,
             event: filar_agent::AgentEvent::SqlClassified {
-                proposal_id: 7,
+                proposal_id: pid,
                 class: filar_agent::SqlClass::Destructive,
                 trace: "SQL-гейт: деструктив (DELETE без WHERE)".into(),
             },
         });
-        assert_eq!(
-            app.sessions[app.active].sql_gate_trace.as_deref(),
-            Some("SQL-гейт: деструктив (DELETE без WHERE)")
-        );
-        assert!(last_system(&app).starts_with("SQL-гейт"));
+    }
 
-        // The confirmation window repeats it next to the SQL, once.
+    fn confirm(app: &mut App, command: &str) {
+        let sid = app.sessions[app.active].id;
         let (respond_to, _rx) = tokio::sync::oneshot::channel();
         app.handle_agent_event(crate::event::TuiEvent::ConfirmationRequest {
             session_id: sid,
-            command: "DELETE FROM users".into(),
+            command: command.into(),
             explanation: "remove stale users".into(),
             destructive: true,
             respond_to,
         });
+    }
+
+    #[test]
+    fn a_gate_trace_is_kept_for_the_confirmation_window() {
+        let mut app = app_with_db();
+        connected(&mut app, 0);
+        propose(&mut app, 7, "DELETE FROM users");
+        classified(&mut app, 7);
+        assert_eq!(
+            app.sessions[app.active].sql_gate_trace,
+            Some((7, "SQL-гейт: деструктив (DELETE без WHERE)".to_string()))
+        );
+        assert!(last_system(&app).starts_with("SQL-гейт"));
+
+        // The confirmation window repeats it next to the SQL, once.
+        confirm(&mut app, "DELETE FROM users");
         let pending = app.pending_confirm.as_ref().expect("a confirmation window");
         assert_eq!(pending.command, "DELETE FROM users");
         assert!(pending.destructive);
@@ -362,5 +397,17 @@ mod tests {
         // The Ctrl+S export carries the trace from the feed.
         let md = crate::app::messages_to_markdown(&app.messages, &app.target_name, &None);
         assert!(md.contains("SQL-гейт: деструктив (DELETE без WHERE)"), "{md}");
+    }
+
+    #[test]
+    fn a_trace_never_reaches_the_window_of_another_proposal() {
+        let mut app = app_with_db();
+        connected(&mut app, 0);
+        // An auto-approved read left its trace; a later proposal has none.
+        classified(&mut app, 7);
+        propose(&mut app, 8, "DELETE FROM users");
+        confirm(&mut app, "DELETE FROM users");
+        let pending = app.pending_confirm.as_ref().expect("a confirmation window");
+        assert_eq!(pending.explanation, "remove stale users");
     }
 }

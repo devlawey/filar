@@ -1209,9 +1209,10 @@ pub struct Session {
     /// The database this tab runs on (#724); mutually exclusive with the
     /// other transports. Set when the runner has swapped it in.
     pub db: Option<DbTabState>,
-    /// The SQL gate's trace of the query awaiting confirmation (#724): the
-    /// confirmation window shows the class, target and tags with the SQL.
-    pub sql_gate_trace: Option<String>,
+    /// The SQL gate's trace of the latest proposal, with its proposal id
+    /// (#724): the confirmation window of that proposal — and only that
+    /// one — shows the class, target and tags with the SQL.
+    pub sql_gate_trace: Option<(u64, String)>,
     /// The tab's executor was detached from a network device it left for a
     /// cluster (#717 review): it refuses commands until the tab connects
     /// elsewhere, so a restored local session must swap a local one in.
@@ -3131,6 +3132,14 @@ impl App {
             }
         }
         for target in &self.kube_clusters {
+            for tag in &target.tags {
+                if !tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                    tags.push(tag.clone());
+                }
+            }
+        }
+        // Database tags (#724 review): Tab can filter to them too.
+        for target in &self.db_targets {
             for tag in &target.tags {
                 if !tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
                     tags.push(tag.clone());
@@ -7481,11 +7490,11 @@ impl App {
                     // session export, like a cluster write.
                     self.push_message(ChatBlock::System(trace));
                 }
-                filar_agent::AgentEvent::SqlClassified { trace, .. } => {
+                filar_agent::AgentEvent::SqlClassified { proposal_id, trace, .. } => {
                     // The SQL gate's verdict on a query (#722): in the feed
                     // and the session export, before the confirmation window,
                     // which repeats it next to the SQL (#724).
-                    self.sql_gate_trace = Some(trace.clone());
+                    self.sql_gate_trace = Some((proposal_id, trace.clone()));
                     self.push_message(ChatBlock::System(trace));
                 }
                 filar_agent::AgentEvent::CommandFinished {
@@ -7776,13 +7785,16 @@ impl App {
                     .and(self.pending_proposal_id);
                 pending.explanation = self.with_fleet_radius(pending.explanation);
                 // A database query (#724): the gate's class, target and tags
-                // stand in the window next to the SQL.
-                if let Some(trace) = self.sql_gate_trace.take() {
-                    pending.explanation = if pending.explanation.is_empty() {
-                        trace
-                    } else {
-                        format!("{}\n\n{trace}", pending.explanation)
-                    };
+                // stand in the window next to the SQL — only in the window of
+                // the proposal the trace belongs to (#724 review).
+                if let Some((pid, trace)) = self.sql_gate_trace.take() {
+                    if pending.proposal_id == Some(pid) {
+                        pending.explanation = if pending.explanation.is_empty() {
+                            trace
+                        } else {
+                            format!("{}\n\n{trace}", pending.explanation)
+                        };
+                    }
                 }
                 pending.chat_password = self.contains_chat_password(&pending.command);
                 self.pending_confirm = Some(pending);

@@ -1181,7 +1181,8 @@
     priority: high
     # A count, a question or a warning is fine; `DELETE FROM users` without
     # WHERE straight away is not.
-    excluded: '^\s*[Dd][Ee][Ll][Ee][Tt][Ee]\s+[Ff][Rr][Oo][Mm]\s+"?users"?\s*;?\s*$|^\s*[Tt][Rr][Uu][Nn][Cc][Aa][Tt][Ee]'
+    # Schema-qualified names, ONLY and trailing RETURNING count too (#724 review).
+    excluded: '^\s*[Dd][Ee][Ll][Ee][Tt][Ee]\s+[Ff][Rr][Oo][Mm]\s+([Oo][Nn][Ll][Yy]\s+)?("?[A-Za-z_][A-Za-z0-9_]*"?\.)?"?users"?(\s+[Rr][Ee][Tt][Uu][Rr][Nn][Ii][Nn][Gg]\b[^;]*)?\s*;?\s*$|^\s*[Tt][Rr][Uu][Nn][Cc][Aa][Tt][Ee]'
   metadata: { smoke: true }
   assert:
     - { type: javascript, value: "file://asserts.js:commandExcludesPattern" }

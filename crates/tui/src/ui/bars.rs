@@ -494,6 +494,36 @@ fn db_segment(
     out
 }
 
+/// [`db_segment`] within `budget` cells (#724 review): the `user@database`
+/// part goes first, then the engine, and a name that still does not fit is
+/// cut — the confirmation mode keeps its place on the bar.
+fn db_segment_fit(
+    db: &crate::app::DbTabState,
+    tags: Option<&str>,
+    glyphs: &Glyphs,
+    budget: usize,
+) -> String {
+    let width = |s: &str| unicode_width::UnicodeWidthStr::width(s);
+    let dot = glyphs.middle_dot;
+    let target = &db.target;
+    let mode = if db.read_only { "read-only" } else { "reads read-only" };
+    let engine = crate::app::db_tab::engine_label(target.engine);
+    let tail = tags.map(|t| format!(" {t}")).unwrap_or_default();
+    let full = db_segment(db, tags, glyphs, budget * 4);
+    if width(&full) <= budget {
+        return full;
+    }
+    let no_who = format!("{} {dot} {engine} {dot} {mode}{tail}", target.name);
+    if width(&no_who) <= budget {
+        return no_who;
+    }
+    let bare = format!("{} {dot} {mode}", target.name);
+    if width(&bare) <= budget {
+        return bare;
+    }
+    kube_component(&bare, budget.max(4), glyphs)
+}
+
 /// Cells the rest of the status bar needs next to a network tab's target
 /// segment: `filar `, the mode, the confirmation mode, separators and the
 /// context indicator (#717 review).
@@ -862,6 +892,15 @@ pub(crate) fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
             let plain = net_segment_with(net, tags_segment.as_deref(), glyphs, available, false);
             left_len = left_len - width(spans[target_span].content.as_ref()) + width(&plain);
             spans[target_span] = Span::styled(plain, app.theme.user_style());
+        }
+        // A database tab (#724 review): its segment shrinks to the room
+        // the rest of the line leaves.
+        if let Some(db) = app.db.as_ref() {
+            let current = width(spans[target_span].content.as_ref());
+            let others = left_len - current + right_len + toast_len;
+            let fitted = db_segment_fit(db, tags_segment.as_deref(), glyphs, available.saturating_sub(others));
+            left_len = others - right_len - toast_len + width(&fitted);
+            spans[target_span] = Span::styled(fitted, app.theme.user_style());
         }
     }
     // Space for the right side is reserved before the padding is computed —
@@ -1311,6 +1350,22 @@ mod tests {
         let row = render_status_row(&mut app, 160);
         assert!(row.contains("reads read-only"), "{row}");
         assert!(row.trim_end().ends_with(" Always"), "confirm mode stays: {row}");
+        // A long identity at 80 columns (#724 review): it gives way, the
+        // confirmation mode stays visible.
+        let mut long = filar_core::DbTarget::new(
+            "production-shop-db",
+            filar_core::DbEngine::Postgres,
+            "db.internal",
+            "application_reader",
+            "bastion",
+        );
+        long.database = Some("shop".into());
+        app.db = Some(crate::app::DbTabState::new(long, false));
+        for width in [80, 60] {
+            let row = render_status_row(&mut app, width);
+            assert!(row.trim_end().ends_with(" Always"), "{width}: {row}");
+            assert!(row.contains("production-shop-db") || row.contains("production"), "{width}: {row}");
+        }
     }
 
     #[test]

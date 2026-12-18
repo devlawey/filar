@@ -2544,8 +2544,13 @@ async fn run_app(
     // render so the bar and the confirm gate agree from the start (#414).
     app.sync_confirm_mode();
 
-    // Crossterm event stream for async keyboard input.
-    let mut events = EventStream::new();
+    // Crossterm event stream for async keyboard input. A target chosen at
+    // start-up (`--target`, the launcher, a restored session) is connected
+    // by the terminal-event branch; one synthetic, otherwise ignored event
+    // runs it right away instead of on the first key (#724 review).
+    let startup_wake: Option<std::io::Result<Event>> =
+        app.ctrl_o_needs_connect.then_some(Ok(Event::FocusGained));
+    let mut events = futures::stream::iter(startup_wake).chain(EventStream::new());
 
     // Interactive terminal backends — one per session, keyed by SessionId.
     // Each entry holds the backend Arc and its reader task JoinHandle for
@@ -4384,6 +4389,9 @@ async fn run_app(
                             app.sessions[idx].winrm = winrm.clone();
                             app.sessions[idx].net = net.clone();
                             app.sessions[idx].db = db.clone();
+                            // A trace of the previous target never reaches a
+                            // window on the new one (#724 review).
+                            app.sessions[idx].sql_gate_trace = None;
                             // A new executor is in: not detached any more.
                             app.sessions[idx].executor_detached = false;
                             app.sessions[idx].ssh_info = ssh_info.clone();
@@ -5978,8 +5986,18 @@ fn spawn_kube_agent(
 /// Whether `event` says a canary fleet write stage was sent (#705): its
 /// trace is emitted before the stage runs, so a stage whose connection then
 /// failed counts too — the conservative side.
+///
+/// A database query the SQL gate did not class as a read counts too (#724
+/// review): the retry rebuilds the history without its result and could
+/// propose the same `INSERT` again. Conservative — a denied write also
+/// blocks the retry.
 fn marks_fleet_write(event: &filar_agent::AgentEvent) -> bool {
     matches!(event, filar_agent::AgentEvent::FleetChanged { .. })
+        || matches!(
+            event,
+            filar_agent::AgentEvent::SqlClassified { class, .. }
+                if *class != filar_agent::SqlClass::Read
+        )
 }
 
 /// An overflow after a fleet write is not retried (#773 review): the retry
@@ -6231,6 +6249,15 @@ mod tests {
         };
         assert!(marks_fleet_write(&trace));
         assert!(!marks_fleet_write(&filar_agent::AgentEvent::Started));
+        // A database write proposal blocks it too (#724 review); a read not.
+        let sql = |class| filar_agent::AgentEvent::SqlClassified {
+            proposal_id: 1,
+            class,
+            trace: "SQL-гейт".into(),
+        };
+        assert!(marks_fleet_write(&sql(filar_agent::SqlClass::Write)));
+        assert!(marks_fleet_write(&sql(filar_agent::SqlClass::Destructive)));
+        assert!(!marks_fleet_write(&sql(filar_agent::SqlClass::Read)));
         assert!(blocked_by_fleet_write(true, true));
         assert!(!blocked_by_fleet_write(true, false), "no write, the usual retry");
         assert!(!blocked_by_fleet_write(false, true), "no overflow, nothing to block");
