@@ -26,10 +26,24 @@
 //! - a "read" that changes state anyway is a write: a data-modifying CTE
 //!   (`WITH d AS (DELETE … RETURNING …) SELECT …`), `SELECT … INTO`,
 //!   `SELECT … FOR UPDATE`, `EXPLAIN ANALYZE` of a write;
-//! - a function call is read-only only when the function is on the
-//!   compiled-in list of side-effect-free built-ins ([`READ_ONLY_FUNCTIONS`]);
-//!   any other function — `pg_terminate_backend`, `nextval`, `set_config`,
-//!   `sleep`, or one the user defined — makes the query a write.
+//! - a function call is read-only only when it surely reaches a built-in
+//!   without side effects; any other call — `pg_terminate_backend`,
+//!   `nextval`, `set_config`, `sleep`, or one the user defined — makes the
+//!   query a write:
+//!   - **PostgreSQL** resolves an unqualified name through `search_path`
+//!     and picks the best-typed overload, so a user function can stand in
+//!     for `now()` or `lower(1)`. Only `pg_catalog.`-qualified calls of
+//!     [`PG_READ_ONLY_FUNCTIONS`] are reads, plus the grammar forms nothing
+//!     can override (`coalesce`, `nullif`, `greatest`, `least` and
+//!     `CURRENT_DATE`-style keywords without parentheses). Quoted names keep
+//!     their case (`"LOWER"` is not `lower`);
+//!   - **MySQL/MariaDB**: built-in names take precedence over stored
+//!     functions, which must be called qualified, so unqualified calls of
+//!     [`MYSQL_READ_ONLY_FUNCTIONS`] are reads; a quoted or qualified name
+//!     is a write, and so is `LAST_INSERT_ID(expr)` (it sets the value);
+//! - a variable assignment (`@x := 1`) is a write;
+//! - MariaDB executable comments (`/*M! … */`), which the parser skips, make
+//!   the query a write.
 //!
 //! The list is compiled in and not configurable: it is a security boundary
 //! under the confirmation gate, like the shell catalogs in
@@ -39,7 +53,7 @@ use std::ops::ControlFlow;
 
 use filar_core::{CommandConfirmMode, DbEngine};
 use sqlparser::ast::{
-    AlterTableOperation, Expr, ObjectName, ObjectNamePart, Query, Select, SetExpr, Statement,
+    AlterTableOperation, BinaryOperator, Expr, FunctionArguments, ObjectName, ObjectNamePart, Query, Select, SetExpr, Statement,
     TableFactor, Visit, Visitor,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect};
@@ -113,7 +127,7 @@ impl SqlVerdict {
     /// The trace line for the feed, the session export and the audit
     /// journal: «SQL-гейт: <класс> (<причины>) — <цель>».
     pub fn trace(&self, target: &SqlTarget) -> String {
-        let mut line = format!("SQL-гейт: {}", self.class.label());
+        let mut line = format!("{SQL_TRACE_PREFIX}{}", self.class.label());
         if !self.reasons.is_empty() {
             line.push_str(&format!(" ({})", self.reasons.join("; ")));
         }
@@ -156,43 +170,34 @@ impl SqlTarget {
     }
 }
 
-/// Built-in functions known to have no side effects, lower case. A call to
-/// anything else makes the query a write (module docs).
-pub const READ_ONLY_FUNCTIONS: &[&str] = &[
+/// PostgreSQL built-ins without side effects, read when called as
+/// `pg_catalog.<name>(…)` (module docs).
+pub const PG_READ_ONLY_FUNCTIONS: &[&str] = &[
     // Aggregates and window functions.
     "count", "sum", "avg", "min", "max", "array_agg", "string_agg", "json_agg", "jsonb_agg",
     "json_object_agg", "jsonb_object_agg", "bool_and", "bool_or", "every", "bit_and", "bit_or",
     "bit_xor", "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp", "corr",
-    "covar_pop", "covar_samp", "percentile_cont", "percentile_disc", "mode", "group_concat",
-    "any_value", "row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag",
-    "lead", "first_value", "last_value", "nth_value",
-    // Conditionals.
-    "coalesce", "nullif", "greatest", "least", "ifnull", "if", "isnull",
+    "covar_pop", "covar_samp", "percentile_cont", "percentile_disc", "mode", "row_number", "rank",
+    "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value",
+    "last_value", "nth_value",
     // Strings.
-    "lower", "upper", "lcase", "ucase", "length", "char_length", "character_length",
-    "octet_length", "bit_length", "substr", "substring", "mid", "trim", "ltrim", "rtrim", "btrim",
-    "replace", "concat", "concat_ws", "left", "right", "lpad", "rpad", "repeat", "reverse",
-    "position", "strpos", "locate", "instr", "split_part", "regexp_replace", "regexp_matches",
-    "regexp_match", "regexp_like", "regexp_substr", "regexp_instr", "regexp_split_to_array",
-    "regexp_split_to_table", "initcap", "format", "to_char", "to_number", "translate", "ascii",
-    "chr", "char", "md5", "sha1", "sha2", "encode", "decode", "to_hex", "hex", "unhex",
-    "quote_ident", "quote_literal", "quote_nullable", "starts_with", "field", "find_in_set",
-    "elt", "space", "strcmp", "soundex", "string_to_array", "array_to_string",
+    "lower", "upper", "length", "char_length", "character_length", "octet_length", "bit_length",
+    "substr", "substring", "ltrim", "rtrim", "btrim", "replace", "concat", "concat_ws", "left",
+    "right", "lpad", "rpad", "repeat", "reverse", "strpos", "split_part", "regexp_replace",
+    "regexp_matches", "regexp_match", "regexp_like", "regexp_substr", "regexp_instr",
+    "regexp_split_to_array", "regexp_split_to_table", "initcap", "format", "to_char",
+    "to_number", "translate", "ascii", "chr", "md5", "sha256", "sha512", "encode", "decode",
+    "to_hex", "quote_ident", "quote_literal", "quote_nullable", "starts_with",
+    "string_to_array", "array_to_string",
     // Dates and times.
-    "now", "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp",
-    "clock_timestamp", "statement_timestamp", "transaction_timestamp", "timeofday", "date_trunc",
-    "date_part", "extract", "age", "make_date", "make_time", "make_timestamp", "make_timestamptz",
-    "make_interval", "justify_days", "justify_hours", "justify_interval", "to_date",
-    "to_timestamp", "date_format", "str_to_date", "curdate", "curtime", "sysdate",
-    "utc_timestamp", "utc_date", "utc_time", "unix_timestamp", "from_unixtime", "datediff",
-    "timestampdiff", "timestampadd", "date_add", "date_sub", "adddate", "subdate", "dayofweek",
-    "dayofmonth", "dayofyear", "dayname", "monthname", "year", "month", "day", "hour", "minute",
-    "second", "week", "weekday", "weekofyear", "quarter", "last_day", "date", "time",
+    "now", "clock_timestamp", "statement_timestamp", "transaction_timestamp", "timeofday",
+    "date_trunc", "date_part", "age", "make_date", "make_time", "make_timestamp",
+    "make_timestamptz", "make_interval", "justify_days", "justify_hours", "justify_interval",
+    "to_date", "to_timestamp",
     // Numbers.
-    "abs", "ceil", "ceiling", "floor", "round", "trunc", "truncate", "mod", "power", "pow",
-    "sqrt", "cbrt", "exp", "ln", "log", "log2", "log10", "sign", "pi", "degrees", "radians",
-    "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "div", "width_bucket", "random",
-    "rand", "crc32", "bit_count", "conv",
+    "abs", "ceil", "ceiling", "floor", "round", "trunc", "mod", "power", "sqrt", "cbrt", "exp",
+    "ln", "log", "log10", "sign", "pi", "degrees", "radians", "sin", "cos", "tan", "asin", "acos",
+    "atan", "atan2", "div", "width_bucket", "random",
     // JSON and arrays.
     "to_json", "to_jsonb", "row_to_json", "array_to_json", "json_build_object",
     "jsonb_build_object", "json_build_array", "jsonb_build_array", "json_extract_path",
@@ -200,14 +205,11 @@ pub const READ_ONLY_FUNCTIONS: &[&str] = &[
     "json_array_length", "jsonb_array_length", "json_typeof", "jsonb_typeof", "jsonb_pretty",
     "json_object_keys", "jsonb_object_keys", "json_each", "jsonb_each", "json_each_text",
     "jsonb_each_text", "json_array_elements", "jsonb_array_elements", "json_array_elements_text",
-    "jsonb_array_elements_text", "jsonb_path_query", "jsonb_path_exists", "json_extract",
-    "json_unquote", "json_object", "json_array", "json_contains", "json_keys", "json_length",
-    "json_valid", "json_type", "array_length", "array_lower", "array_upper", "array_position",
-    "array_positions", "cardinality", "unnest", "generate_series", "generate_subscripts",
+    "jsonb_array_elements_text", "jsonb_path_query", "jsonb_path_exists", "array_length",
+    "array_lower", "array_upper", "array_position", "array_positions", "cardinality", "unnest",
+    "generate_series", "generate_subscripts",
     // Server and session information (reads only).
-    "version", "current_user", "session_user", "user", "system_user", "current_role",
-    "current_schema", "current_schemas", "current_database", "current_catalog", "database",
-    "schema", "current_setting", "connection_id", "found_rows", "row_count", "last_insert_id",
+    "version", "current_schema", "current_schemas", "current_database", "current_setting",
     "pg_backend_pid", "pg_postmaster_start_time", "pg_conf_load_time", "pg_is_in_recovery",
     "pg_last_wal_receive_lsn", "pg_last_wal_replay_lsn", "pg_current_wal_lsn",
     "pg_wal_lsn_diff", "pg_last_xact_replay_timestamp", "pg_size_pretty", "pg_size_bytes",
@@ -219,15 +221,68 @@ pub const READ_ONLY_FUNCTIONS: &[&str] = &[
     "has_column_privilege", "has_schema_privilege", "has_database_privilege",
     "has_function_privilege", "pg_has_role", "pg_blocking_pids", "pg_table_is_visible",
     "to_regclass", "to_regtype", "to_regproc", "inet_server_addr", "inet_server_port",
-    "inet_client_addr", "inet_client_port", "inet_aton", "inet_ntoa", "inet6_aton",
-    "inet6_ntoa", "is_ipv4", "is_ipv6", "uuid",
+    "inet_client_addr", "inet_client_port",
 ];
 
-/// Schemas whose functions are the built-ins themselves: a qualified call
-/// such as `pg_catalog.count(*)` is judged by its last name. Any other
-/// schema may hold a user function of the same name, so such a call is
-/// unknown.
-const BUILTIN_SCHEMAS: &[&str] = &["pg_catalog", "information_schema"];
+/// PostgreSQL grammar forms that look like calls but are not resolved
+/// through `search_path`, so no user function can stand in for them.
+const PG_GRAMMAR_CALLS: &[&str] = &["coalesce", "nullif", "greatest", "least"];
+
+/// PostgreSQL keywords written without parentheses (`CURRENT_DATE`); the
+/// grammar maps them to fixed catalog functions.
+const PG_KEYWORD_VALUES: &[&str] = &[
+    "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp",
+    "current_user", "session_user", "user", "current_role", "current_catalog", "current_schema",
+    "system_user",
+];
+
+/// MySQL/MariaDB built-ins without side effects, read when called
+/// unqualified (module docs). `last_insert_id` only without arguments.
+pub const MYSQL_READ_ONLY_FUNCTIONS: &[&str] = &[
+    // Aggregates and window functions.
+    "count", "sum", "avg", "min", "max", "group_concat", "json_arrayagg", "json_objectagg",
+    "bit_and", "bit_or", "bit_xor", "std", "stddev", "stddev_pop", "stddev_samp", "variance",
+    "var_pop", "var_samp", "any_value", "row_number", "rank", "dense_rank", "percent_rank",
+    "cume_dist", "ntile", "lag", "lead", "first_value", "last_value", "nth_value",
+    // Conditionals.
+    "coalesce", "nullif", "greatest", "least", "ifnull", "if", "isnull",
+    // Strings.
+    "lower", "upper", "lcase", "ucase", "length", "char_length", "character_length",
+    "octet_length", "bit_length", "substr", "substring", "substring_index", "mid", "trim",
+    "ltrim", "rtrim", "replace", "concat", "concat_ws", "left", "right", "lpad", "rpad",
+    "repeat", "reverse", "position", "locate", "instr", "regexp_replace", "regexp_like",
+    "regexp_substr", "regexp_instr", "format", "ascii", "char", "ord", "md5", "sha1", "sha2",
+    "hex", "unhex", "to_base64", "from_base64", "field", "find_in_set", "elt", "space", "strcmp",
+    "soundex", "quote",
+    // Dates and times.
+    "now", "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp",
+    "curdate", "curtime", "sysdate", "utc_timestamp", "utc_date", "utc_time", "unix_timestamp",
+    "from_unixtime", "date_format", "str_to_date", "datediff", "timestampdiff", "timestampadd",
+    "date_add", "date_sub", "adddate", "subdate", "dayofweek", "dayofmonth", "dayofyear",
+    "dayname", "monthname", "year", "month", "day", "hour", "minute", "second", "week",
+    "weekday", "weekofyear", "quarter", "last_day", "date", "time", "makedate", "maketime",
+    "convert_tz", "time_format", "sec_to_time", "time_to_sec", "to_days", "from_days",
+    // Numbers.
+    "abs", "ceil", "ceiling", "floor", "round", "truncate", "mod", "power", "pow", "sqrt", "exp",
+    "ln", "log", "log2", "log10", "sign", "pi", "degrees", "radians", "sin", "cos", "tan", "asin",
+    "acos", "atan", "atan2", "rand", "crc32", "bit_count", "conv",
+    // JSON.
+    "json_extract", "json_unquote", "json_object", "json_array", "json_contains", "json_keys",
+    "json_length", "json_valid", "json_type", "json_search", "json_pretty", "json_depth",
+    // Server and session information (reads only).
+    "version", "current_user", "session_user", "user", "system_user", "current_role",
+    "database", "schema", "connection_id", "found_rows", "row_count", "last_insert_id",
+    "inet_aton", "inet_ntoa", "inet6_aton", "inet6_ntoa", "is_ipv4", "is_ipv6", "uuid",
+    "charset", "collation",
+];
+
+/// MySQL functions that read only when called without arguments; with one
+/// they set session state (`LAST_INSERT_ID(expr)`).
+const MYSQL_READ_ONLY_WITHOUT_ARGS: &[&str] = &["last_insert_id"];
+
+/// Prefix of every trace line (shared with the audit journal, which keeps
+/// the trace when it bounds a long explanation).
+pub const SQL_TRACE_PREFIX: &str = "SQL-гейт: ";
 
 /// Classify `sql` for a target of `engine`.
 pub fn classify_sql(engine: DbEngine, sql: &str) -> SqlVerdict {
@@ -237,6 +292,14 @@ pub fn classify_sql(engine: DbEngine, sql: &str) -> SqlVerdict {
             reasons: vec![format!(
                 "запрос длиннее {MAX_SQL_CHARS} символов не разбирается — считается записью"
             )],
+            statements: 0,
+        };
+    }
+    if engine == DbEngine::Mysql && sql.contains("/*M!") {
+        // MariaDB runs the body; the parser skips it as a comment.
+        return SqlVerdict {
+            class: SqlClass::Write,
+            reasons: vec!["исполняемый комментарий MariaDB /*M! … */ — считается записью".into()],
             statements: 0,
         };
     }
@@ -261,7 +324,7 @@ pub fn classify_sql(engine: DbEngine, sql: &str) -> SqlVerdict {
             statements: 0,
         };
     }
-    let mut scan = Scan::default();
+    let mut scan = Scan::new(engine);
     for statement in &statements {
         scan.top_level(statement);
     }
@@ -289,20 +352,31 @@ pub fn classify_sql(engine: DbEngine, sql: &str) -> SqlVerdict {
 
 /// Walks the parsed statements and keeps the most dangerous class seen.
 struct Scan {
+    engine: DbEngine,
     class: SqlClass,
     reasons: Vec<(SqlClass, String)>,
 }
 
-impl Default for Scan {
-    fn default() -> Self {
+/// How a function is called, as far as the allowlist cares.
+#[derive(Clone, Copy)]
+enum CallForm {
+    /// A keyword without parentheses (`CURRENT_DATE`).
+    NoParens,
+    /// `f()`.
+    NoArgs,
+    /// `f(…)` with arguments, or a table function.
+    WithArgs,
+}
+
+impl Scan {
+    fn new(engine: DbEngine) -> Self {
         Self {
+            engine,
             class: SqlClass::Read,
             reasons: Vec::new(),
         }
     }
-}
 
-impl Scan {
     fn raise(&mut self, class: SqlClass, reason: impl Into<String>) {
         if class > self.class {
             self.class = class;
@@ -341,28 +415,54 @@ impl Scan {
         let _ = statement.visit(self);
     }
 
-    fn check_function(&mut self, name: &ObjectName) {
-        let parts: Vec<String> = name
+    fn check_function(&mut self, name: &ObjectName, form: CallForm) {
+        // (name as the server sees it, was it quoted)
+        let parts: Vec<(String, bool)> = name
             .0
             .iter()
-            .map(|p| match p {
-                ObjectNamePart::Identifier(ident) => ident.value.to_ascii_lowercase(),
-                ObjectNamePart::Function(f) => f.name.value.to_ascii_lowercase(),
+            .map(|p| {
+                let ident = match p {
+                    ObjectNamePart::Identifier(ident) => ident,
+                    ObjectNamePart::Function(f) => &f.name,
+                };
+                match ident.quote_style {
+                    Some(_) => (ident.value.clone(), true),
+                    None => (ident.value.to_ascii_lowercase(), false),
+                }
             })
             .collect();
-        let Some(last) = parts.last() else {
-            self.raise(SqlClass::Write, "вызов функции без имени");
-            return;
+        let shown = parts.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(".");
+        let read = match self.engine {
+            DbEngine::Postgres => match parts.as_slice() {
+                [(n, false)] => {
+                    PG_GRAMMAR_CALLS.contains(&n.as_str())
+                        || (matches!(form, CallForm::NoParens)
+                            && PG_KEYWORD_VALUES.contains(&n.as_str()))
+                }
+                [(schema, _), (n, _)] => {
+                    schema == "pg_catalog" && PG_READ_ONLY_FUNCTIONS.contains(&n.as_str())
+                }
+                _ => false,
+            },
+            DbEngine::Mysql => match parts.as_slice() {
+                [(n, false)] => {
+                    MYSQL_READ_ONLY_FUNCTIONS.contains(&n.as_str())
+                        && !(MYSQL_READ_ONLY_WITHOUT_ARGS.contains(&n.as_str())
+                            && matches!(form, CallForm::WithArgs))
+                }
+                _ => false,
+            },
         };
-        let builtin_schema = parts.len() == 1
-            || (parts.len() == 2 && BUILTIN_SCHEMAS.contains(&parts[0].as_str()));
-        if builtin_schema && READ_ONLY_FUNCTIONS.contains(&last.as_str()) {
+        if read {
             return;
         }
-        self.raise(
-            SqlClass::Write,
-            format!("функция {}() не из списка безопасных", parts.join(".")),
-        );
+        let reason = match (self.engine, parts.as_slice()) {
+            (DbEngine::Postgres, [(_, false)]) => format!(
+                "функция {shown}() без pg_catalog. может оказаться пользовательской (search_path, перегрузки)"
+            ),
+            _ => format!("функция {shown}() не из списка безопасных"),
+        };
+        self.raise(SqlClass::Write, reason);
     }
 }
 
@@ -471,8 +571,20 @@ impl Visitor for Scan {
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        if let Expr::Function(function) = expr {
-            self.check_function(&function.name);
+        match expr {
+            Expr::Function(function) => {
+                let form = match &function.args {
+                    FunctionArguments::None => CallForm::NoParens,
+                    FunctionArguments::List(list) if list.args.is_empty() => CallForm::NoArgs,
+                    _ => CallForm::WithArgs,
+                };
+                self.check_function(&function.name, form);
+            }
+            Expr::BinaryOp {
+                op: BinaryOperator::Assignment,
+                ..
+            } => self.raise(SqlClass::Write, "присваивание переменной (:=)"),
+            _ => {}
         }
         ControlFlow::Continue(())
     }
@@ -484,7 +596,7 @@ impl Visitor for Scan {
                 args: Some(_),
                 ..
             }
-            | TableFactor::Function { name, .. } => self.check_function(name),
+            | TableFactor::Function { name, .. } => self.check_function(name, CallForm::WithArgs),
             _ => {}
         }
         ControlFlow::Continue(())
@@ -517,15 +629,17 @@ mod tests {
         for sql in [
             "SELECT 1",
             "select id, name from users where id = 1",
-            "SELECT count(*) FROM orders",
+            "SELECT pg_catalog.count(*) FROM orders",
             "SELECT a FROM t UNION SELECT b FROM u",
-            "WITH recent AS (SELECT * FROM orders WHERE created > now() - interval '1 day') \
-             SELECT count(*) FROM recent",
+            "WITH recent AS (SELECT * FROM orders WHERE created > CURRENT_TIMESTAMP - interval '1 day') \
+             SELECT pg_catalog.count(*) FROM recent",
             "SHOW search_path",
             "EXPLAIN SELECT * FROM orders",
-            "SELECT pg_size_pretty(pg_database_size(current_database()))",
-            "SELECT pg_catalog.count(*) FROM t",
-            "SELECT * FROM generate_series(1, 3)",
+            "SELECT pg_catalog.pg_size_pretty(pg_catalog.pg_database_size(CURRENT_CATALOG))",
+            "SELECT \"pg_catalog\".\"lower\"('A')",
+            "SELECT coalesce(a, 0), nullif(b, 1), greatest(1, 2) FROM t",
+            "SELECT CURRENT_DATE, CURRENT_USER",
+            "SELECT * FROM pg_catalog.generate_series(1, 3)",
             "VALUES (1), (2)",
         ] {
             let v = pg(sql);
@@ -538,10 +652,65 @@ mod tests {
             "DESCRIBE users",
             "DESC users",
             "SHOW CREATE TABLE users",
-            "SELECT IFNULL(a, 0) FROM t LIMIT 10",
+            "SELECT IFNULL(a, 0), count(*), NOW() FROM t LIMIT 10",
+            "SELECT LAST_INSERT_ID()",
+            "SELECT @x",
         ] {
-            assert_eq!(my(sql).class, SqlClass::Read, "{sql}");
+            let v = my(sql);
+            assert_eq!(v.class, SqlClass::Read, "{sql}: {:?}", v.reasons);
         }
+    }
+
+    #[test]
+    fn postgres_unqualified_calls_may_be_user_functions() {
+        // search_path and overload resolution can pick a user function.
+        for sql in [
+            "SELECT count(*) FROM t",
+            "SELECT now()",
+            "SELECT lower(1)",
+            "SELECT ifnull(1, 2)",
+            "SELECT CURRENT_DATE()",
+        ] {
+            let v = pg(sql);
+            assert_eq!(v.class, SqlClass::Write, "{sql}: {v:?}");
+            assert!(v.reasons.iter().any(|r| r.contains("pg_catalog")), "{sql}: {v:?}");
+        }
+        // A quoted name is an ordinary function name, not the grammar form.
+        assert_eq!(pg("SELECT \"coalesce\"(a, 0) FROM t").class, SqlClass::Write);
+        // A quoted name keeps its case: "LOWER" is not lower.
+        assert_eq!(pg("SELECT pg_catalog.\"LOWER\"('a')").class, SqlClass::Write);
+        // Only the engine's own catalog is exempt.
+        assert_eq!(pg("SELECT information_schema.count(*)").class, SqlClass::Write);
+        assert_eq!(my("SELECT pg_catalog.lower('a')").class, SqlClass::Write);
+    }
+
+    #[test]
+    fn mysql_quoted_or_qualified_calls_are_writes() {
+        assert_eq!(my("SELECT `lower`('a')").class, SqlClass::Write);
+        assert_eq!(my("SELECT shop.lower('a')").class, SqlClass::Write);
+        // Not a MySQL built-in: may be a stored function of the database.
+        assert_eq!(my("SELECT pg_size_pretty(1)").class, SqlClass::Write);
+    }
+
+    #[test]
+    fn last_insert_id_with_an_argument_sets_state() {
+        assert_eq!(my("SELECT LAST_INSERT_ID()").class, SqlClass::Read);
+        assert_eq!(my("SELECT LAST_INSERT_ID(100)").class, SqlClass::Write);
+    }
+
+    #[test]
+    fn variable_assignment_is_a_write() {
+        let v = my("SELECT @x := 1");
+        assert_eq!(v.class, SqlClass::Write, "{v:?}");
+        assert!(v.reasons.iter().any(|r| r.contains(":=")));
+        assert_eq!(my("SELECT id FROM t WHERE (@n := @n + 1) > 0").class, SqlClass::Write);
+    }
+
+    #[test]
+    fn mariadb_executable_comment_is_a_write() {
+        let v = my("SELECT * FROM users /*M! INTO OUTFILE '/tmp/users.tsv' */");
+        assert_eq!(v.class, SqlClass::Write, "{v:?}");
+        assert!(v.reasons[0].contains("/*M!"));
     }
 
     #[test]
@@ -621,7 +790,7 @@ mod tests {
 
     #[test]
     fn writes_hidden_in_reads_are_writes() {
-        let v = pg("WITH gone AS (DELETE FROM users RETURNING id) SELECT count(*) FROM gone");
+        let v = pg("WITH gone AS (DELETE FROM users RETURNING id) SELECT pg_catalog.count(*) FROM gone");
         assert_eq!(v.class, SqlClass::Destructive, "{v:?}");
         let v = pg("WITH n AS (INSERT INTO t VALUES (1) RETURNING id) SELECT * FROM n");
         assert_eq!(v.class, SqlClass::Write, "{v:?}");
@@ -647,6 +816,7 @@ mod tests {
             "SELECT pg_terminate_backend(123)",
             "SELECT nextval('orders_id_seq')",
             "SELECT set_config('search_path', 'x', false)",
+            "SELECT pg_catalog.pg_terminate_backend(123)",
             "SELECT my_report()",
             "SELECT public.count(*) FROM t",
             "SELECT * FROM dblink('host=x', 'DELETE FROM t') AS r(a int)",

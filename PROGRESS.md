@@ -16157,11 +16157,11 @@ docker-sshd — `#[ignore]`, ручной.
 - Консервативно: не разобралось, пусто, длиннее 64 KiB, транзакции, `SET` —
   запись. Изменяющий CTE, `SELECT … INTO`, `FOR UPDATE`, `EXPLAIN ANALYZE`
   записи — запись/деструктив по вложенному оператору.
-- Функции: чтением запрос остаётся, только если все вызовы — из встроенного
-  списка `READ_ONLY_FUNCTIONS` (без схемы или в `pg_catalog`/
-  `information_schema`); `pg_terminate_backend`, `nextval`, `set_config`,
-  `sleep`, пользовательские функции → запись. Иначе `SELECT f()` обходил бы
-  гейт в режиме allowlist.
+- Функции: чтением запрос остаётся, только если каждый вызов наверняка
+  попадает во встроенную функцию без побочных эффектов; `pg_terminate_backend`,
+  `nextval`, `set_config`, `sleep`, пользовательские функции → запись. Иначе
+  `SELECT f()` обходил бы гейт в режиме allowlist. Правила по движкам — ниже
+  (раунд ревью 1).
 - MySQL `/*! … */` парсер разбирает как код — запрос в нём не прячется.
 - `Show…`/`Drop…`-семейства опознаются по имени варианта из `Debug`
   (переименование варианта при апгрейде парсера даёт запись — fail closed).
@@ -16179,7 +16179,8 @@ docker-sshd — `#[ignore]`, ручной.
 
 **Контракты.** `CommandExecutor`/`LlmClient` не менялись. Новое:
 `DbEngine`, `sql_gate::{classify_sql, SqlClass, SqlVerdict, SqlTarget,
-READ_ONLY_FUNCTIONS, MAX_SQL_CHARS}`, `AgentBuilder::sql_target`,
+PG_READ_ONLY_FUNCTIONS, MYSQL_READ_ONLY_FUNCTIONS, SQL_TRACE_PREFIX,
+MAX_SQL_CHARS}`, `AgentBuilder::sql_target`,
 `AgentEvent::SqlClassified`, поле `ArbiterContext::database`.
 
 **Тесты.** 15 на классификацию (чтения, комментарии, `/*!`, записи,
@@ -16191,4 +16192,26 @@ READ_ONLY_FUNCTIONS, MAX_SQL_CHARS}`, `AgentBuilder::sql_target`,
 
 **Дальше.** #723 (`[[db_targets]]`), затем #724 (вкладка БД — она и
 подключит `sql_target` к реальному executor'у).
+
+
+## 2026-12-18 — #722: разбор ревью PR #796 (round 1)
+
+Принято всё (9 замечаний, ai-review + CodeRabbit):
+- PostgreSQL: неквалифицированное имя разрешается через `search_path` и
+  перегрузки — `public.now()` или `public.lower(integer)` подменят
+  встроенную. Чтение — только `pg_catalog.<f>(…)` из `PG_READ_ONLY_FUNCTIONS`
+  и грамматические формы (`coalesce`/`nullif`/`greatest`/`least`,
+  `CURRENT_DATE` и т. п. без скобок); имя в кавычках сохраняет регистр
+  (`"LOWER"` ≠ `lower`); исключение по схеме — только свой каталог движка.
+  Следствие: `SELECT count(*)` без `pg_catalog.` в allowlist спрашивается —
+  DBA-промпт (#724) должен учить модель квалифицировать функции.
+- MySQL/MariaDB: встроенные имена приоритетнее хранимых функций (те
+  вызываются только с базой), поэтому неквалифицированные из
+  `MYSQL_READ_ONLY_FUNCTIONS` — чтение; в кавычках или с базой — запись;
+  `LAST_INSERT_ID(expr)` — запись (меняет состояние сессии).
+- `@x := 1` — запись; MariaDB `/*M! … */` (парсер пропускает) — запись.
+- Шелл-страж длинных ожиданий (`reject_long_wait`) к SQL не применяется.
+- В `never` окно на БД открывает гейт — арбитр теперь отрабатывает и там.
+- Аудит: трасса гейта обрезается отдельно от пояснения
+  (`bound_explanation`), длинное пояснение её не вытесняет.
 

@@ -1329,6 +1329,13 @@ impl Agent {
         tool_name: &str,
     ) -> Option<arbiter::AuditResult> {
         let target_desc = arbiter::target_description(&self.arbiter_context);
+        // On a database the SQL gate opens the window even in `never`
+        // (#722): the user deciding there gets the arbiter's view too.
+        let mode = if self.sql.is_some() && self.confirm_mode == CommandConfirmMode::Never {
+            CommandConfirmMode::Always
+        } else {
+            self.confirm_mode
+        };
         self.run_command_audit_for(
             command,
             explanation,
@@ -1336,7 +1343,7 @@ impl Agent {
             conversation,
             tool_name,
             &target_desc,
-            self.confirm_mode,
+            mode,
         )
         .await
     }
@@ -2011,8 +2018,9 @@ impl Agent {
         }
 
         // Reject long sleep/wait patterns before confirm/execute — they only
-        // burn the command timeout and never finish usefully (#323).
-        if matches!(parsed.kind, tools::ToolKind::RunCommand) {
+        // burn the command timeout and never finish usefully (#323). A shell
+        // guard: SQL is not split into shell lines (#722 review).
+        if matches!(parsed.kind, tools::ToolKind::RunCommand) && self.sql.is_none() {
             if let Some(msg) = crate::long_wait::reject_long_wait(&parsed.command) {
                 warn!(command = %parsed.command, "long wait rejected by policy");
                 self.emit(AgentEvent::CommandFinished {
@@ -4273,10 +4281,10 @@ mod tests {
 
     #[tokio::test]
     async fn sql_read_follows_the_confirm_mode() {
-        let (ran, asked, _) = run_sql("SELECT count(*) FROM users", CommandConfirmMode::Allowlist, true).await;
+        let (ran, asked, _) = run_sql("SELECT pg_catalog.count(*) FROM users", CommandConfirmMode::Allowlist, true).await;
         assert!(asked.is_empty(), "a read is auto-approved in allowlist");
-        assert_eq!(ran, "SELECT count(*) FROM users");
-        let (_, asked, _) = run_sql("SELECT count(*) FROM users", CommandConfirmMode::Always, true).await;
+        assert_eq!(ran, "SELECT pg_catalog.count(*) FROM users");
+        let (_, asked, _) = run_sql("SELECT pg_catalog.count(*) FROM users", CommandConfirmMode::Always, true).await;
         assert_eq!(asked.len(), 1, "always asks even for a read");
         // A shell-looking "read" is not SQL: unparsable, so a write.
         let (_, asked, _) = run_sql("ls /", CommandConfirmMode::Allowlist, true).await;
@@ -4362,6 +4370,37 @@ mod tests {
         let sent = executor.last_command.lock().unwrap().clone();
         assert_eq!(sent, "SELECT '$FILAR_SECRET_1'");
         assert!(!sent.contains("pw-722"));
+    }
+
+    #[tokio::test]
+    async fn sql_query_is_not_judged_by_the_shell_wait_guard() {
+        let sql = "SELECT 'a\nsleep 120\nb'";
+        let (ran, _, _) = run_sql(sql, CommandConfirmMode::Always, true).await;
+        assert_eq!(ran, sql, "the query reached the database");
+    }
+
+    #[tokio::test]
+    async fn sql_write_in_never_mode_is_audited_by_the_arbiter() {
+        let call = ChatResponse::tool_calls("", vec![ToolCall {
+            id: "call_1".into(),
+            name: "run_command".into(),
+            arguments: serde_json::json!({ "command": "DELETE FROM users", "explanation": "x" }),
+        }]);
+        let arbiter = Arc::new(RecordingLlm {
+            inner: MockLlm::new(vec![ChatResponse::text(r#"{"verdict":"AGREE","reason":""}"#)]),
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let agent = Agent::builder()
+            .llm(Arc::new(MockLlm::new(vec![call, ChatResponse::text("ok")])))
+            .executor(Arc::new(MockExecutor { last_command: std::sync::Mutex::new(String::new()) }))
+            .confirmer(Arc::new(MockConfirmer { approve: false }))
+            .confirm_mode(CommandConfirmMode::Never)
+            .arbiter_llm(Some(arbiter.clone()))
+            .sql_target(sql_eval_target())
+            .build()
+            .unwrap();
+        agent.run("go", &[]).await.unwrap();
+        assert_eq!(arbiter.requests.lock().unwrap().len(), 1, "the arbiter saw the forced window");
     }
 
     #[test]

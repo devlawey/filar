@@ -384,8 +384,15 @@ let decision = v.decision(CommandConfirmMode::Never); // NeedsConfirmation
   the most dangerous class.
 - **Fail closed.** Unparsable or empty text, a query over `MAX_SQL_CHARS`, a
   data-modifying CTE, `SELECT … INTO`, `SELECT … FOR UPDATE`, `EXPLAIN
-  ANALYZE` of a write, and a call to any function not in
-  `READ_ONLY_FUNCTIONS` (built-ins without side effects) count as a write.
+  ANALYZE` of a write, a variable assignment (`@x := 1`), a MariaDB
+  executable comment (`/*M! … */`) and any function call that may not reach
+  a side-effect-free built-in count as a write. PostgreSQL resolves
+  unqualified names through `search_path` and overloads, so there only
+  `pg_catalog.<f>(…)` for `f` in `PG_READ_ONLY_FUNCTIONS` is a read (plus
+  `coalesce`/`nullif`/`greatest`/`least` and `CURRENT_DATE`-style keywords);
+  quoted names keep their case. On MySQL/MariaDB built-ins win over stored
+  functions, so unqualified `MYSQL_READ_ONLY_FUNCTIONS` are reads (not
+  `LAST_INSERT_ID(expr)`); quoted or qualified names are writes.
 - **Decision.** `SqlVerdict::decision(mode)`: a read follows the mode
   (auto-approved in `allowlist` and `never`); a write and a destructive query
   are put to the user in **every** mode.

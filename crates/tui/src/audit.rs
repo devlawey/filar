@@ -641,13 +641,23 @@ fn bound_confirmation(text: &str) -> String {
     }
 }
 
+/// Bound an explanation: a SQL gate trace (#722) at its end is cut on its
+/// own, so a long explanation cannot push the trace past the field limit.
+fn bound_explanation(text: &str) -> String {
+    let marker = format!("\n{}", filar_agent::sql_gate::SQL_TRACE_PREFIX);
+    match text.rsplit_once(marker.as_str()) {
+        Some((head, trace)) => format!("{}{marker}{}", bound_confirmation(head), bound_chars(trace)),
+        None => bound_confirmation(text),
+    }
+}
+
 /// Mask every persisted text field against the snapshot, then bound it.
 /// Masking first is the point: a secret crossing the size cut must already
 /// be replaced, or its prefix would reach the journal (#698 review).
 fn redact_and_bound(mut record: AuditRecord, snapshot: &StaticSecretProvider) -> AuditRecord {
     use filar_core::secrets::redact_secrets;
     record.command = bound_chars(&redact_secrets(&record.command, snapshot));
-    record.explanation = bound_confirmation(&redact_secrets(&record.explanation, snapshot));
+    record.explanation = bound_explanation(&redact_secrets(&record.explanation, snapshot));
     if let Some(reason) = &record.arbiter_reason {
         record.arbiter_reason = Some(bound_chars(&redact_secrets(reason, snapshot)));
     }
@@ -2234,6 +2244,17 @@ mod tests {
         });
         let records = c.handle(finished("1", 3, "SELECT 2", false, "2"));
         assert!(!records[0].explanation.contains("SQL-гейт"));
+    }
+
+    /// A long explanation does not cut the SQL gate trace off (#722 review).
+    #[test]
+    fn bounding_keeps_the_sql_trace() {
+        let long = "x".repeat(MAX_AUDIT_FIELD_CHARS + 50);
+        let text = format!("{long}\nSQL-гейт: деструктив (DROP)");
+        let bounded = bound_explanation(&text);
+        assert!(bounded.ends_with("\nSQL-гейт: деструктив (DROP)"), "{}", &bounded[bounded.len() - 80..]);
+        assert!(bounded.chars().count() < text.chars().count());
+        assert_eq!(bound_explanation("short"), "short");
     }
 
     /// The journal on disk must not contain a secret value: the writer
