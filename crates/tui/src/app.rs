@@ -7381,6 +7381,11 @@ impl App {
                     // session export, like a cluster write.
                     self.push_message(ChatBlock::System(trace));
                 }
+                filar_agent::AgentEvent::SqlClassified { trace, .. } => {
+                    // The SQL gate's verdict on a query (#722): in the feed
+                    // and the session export, before the confirmation window.
+                    self.push_message(ChatBlock::System(trace));
+                }
                 filar_agent::AgentEvent::CommandFinished {
                     command,
                     output,

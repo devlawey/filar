@@ -145,6 +145,20 @@ pub enum AgentEvent {
         trace: String,
     },
 
+    /// The SQL gate classified a proposed query (#722): one trace line,
+    /// «SQL-гейт: <класс> (<причины>) — <цель>», emitted right after
+    /// [`AgentEvent::CommandProposed`] and before any confirmation. For the
+    /// feed, the session export and the audit journal; never part of the
+    /// conversation.
+    SqlClassified {
+        /// The proposal the query belongs to.
+        proposal_id: u64,
+        /// The query's class.
+        class: crate::sql_gate::SqlClass,
+        /// The trace line.
+        trace: String,
+    },
+
     /// A stage of a canary fleet write was sent to hosts, or stage 2 was
     /// declined after the canary ran (#704): «Изменение во флоте: …». For
     /// the feed and the session export, like [`AgentEvent::ClusterChanged`];

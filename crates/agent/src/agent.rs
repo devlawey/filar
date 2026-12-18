@@ -16,6 +16,7 @@ use tracing::{info, warn};
 
 use filar_core::{CommandConfirmMode, CoreError, Result, SecretProvider};
 use filar_transport::{CommandExecutor, SecretSubstitutingExecutor};
+use crate::sql_gate::SqlTarget;
 
 use crate::{
     arbiter::{
@@ -509,6 +510,10 @@ const NET_TOOL_UNAVAILABLE: &str = "is not available on a network device: it has
      files to read through a shell and no background jobs. Use run_command with the device's own \
      read-only commands (show …, or print on RouterOS).";
 
+/// Tool error for a tool a database target does not support (#722).
+const SQL_TOOL_UNAVAILABLE: &str = "is not available on a database: it has no shell, no files \
+     to read and no background jobs. Use run_command with one SQL query.";
+
 /// The vendor paragraph of the network-device prompt.
 fn net_vendor_rules(vendor: filar_core::NetVendor) -> &'static str {
     use filar_core::NetVendor;
@@ -686,6 +691,10 @@ pub struct Agent {
     /// Vendors of the network device(s) (#718): their destructive patterns
     /// mark a proposal destructive. Empty off a network target.
     net_vendors: Vec<filar_core::NetVendor>,
+    /// A database (#722): queries go through the SQL gate instead of the
+    /// shell checks; no secret substitution, no background jobs, no
+    /// read_file / list_dir.
+    sql: Option<SqlTarget>,
     /// Working over a fleet (#434): single-host tools are neither offered
     /// nor executed.
     fleet: bool,
@@ -738,6 +747,7 @@ pub struct AgentBuilder {
     winrm: bool,
     net: bool,
     net_vendors: Vec<filar_core::NetVendor>,
+    sql: Option<SqlTarget>,
     fleet: bool,
     fleet_catalogs: Vec<filar_transport::ReadOnlyCatalog>,
     risk_scorer: Option<Arc<dyn RiskScorer>>,
@@ -777,6 +787,7 @@ impl AgentBuilder {
             winrm: false,
             net: false,
             net_vendors: Vec::new(),
+            sql: None,
             fleet_catalogs: Vec::new(),
             runbook_replay: false,
             canary: None,
@@ -969,6 +980,7 @@ impl AgentBuilder {
             kubernetes: None,
             winrm: None,
             network: None,
+            database: None,
         })
     }
 
@@ -980,6 +992,7 @@ impl AgentBuilder {
             kubernetes: None,
             winrm: None,
             network: None,
+            database: None,
         })
     }
 
@@ -995,6 +1008,7 @@ impl AgentBuilder {
             kubernetes: Some(KubernetesArbiterTarget::new(target, namespace)),
             winrm: None,
             network: None,
+            database: None,
         })
     }
 
@@ -1006,6 +1020,7 @@ impl AgentBuilder {
             kubernetes: Some(KubernetesArbiterTarget::pod(target)),
             winrm: None,
             network: None,
+            database: None,
         })
     }
 
@@ -1027,6 +1042,7 @@ impl AgentBuilder {
             kubernetes: None,
             winrm: Some(info.unwrap_or("Windows").to_string()),
             network: None,
+            database: None,
         })
     }
 
@@ -1052,6 +1068,7 @@ impl AgentBuilder {
             kubernetes: None,
             winrm: None,
             network: Some(info.to_string()),
+            database: None,
         })
     }
 
@@ -1067,6 +1084,25 @@ impl AgentBuilder {
         self.system_prompt(build_net_prompt(Some(info), vendor))
             .is_local(false)
             .arbiter_net_context(info)
+    }
+
+    /// A database target (#722): every `run_command` is SQL and goes
+    /// through the SQL gate ([`crate::sql_gate`]) — a read follows the
+    /// confirm mode, a write and a destructive query are put to the user in
+    /// every mode; the arbiter and the risk scorer are told the engine,
+    /// database and tags. `$FILAR_SECRET_N` substitution, background jobs,
+    /// `read_file` and `list_dir` are off. The system prompt is left as set.
+    /// Pair with a database executor.
+    pub fn sql_target(mut self, target: SqlTarget) -> Self {
+        self.sql = Some(target.clone());
+        self.is_local(false).arbiter_context(ArbiterContext {
+            is_local: false,
+            ssh_info: None,
+            kubernetes: None,
+            winrm: None,
+            network: None,
+            database: Some(target),
+        })
     }
 
     /// Convenience: a fleet of network devices (#718) — the vendor CLI
@@ -1125,7 +1161,13 @@ impl AgentBuilder {
         // Nor on a network device (#716): substitution sets shell
         // variables, and a device CLI would receive the assignment — secret
         // included — as a command.
-        let secret_provider = if self.fleet || self.net { None } else { self.secret_provider };
+        // Nor on a database (#722): the assignment would reach the server
+        // as SQL, secret included.
+        let secret_provider = if self.fleet || self.net || self.sql.is_some() {
+            None
+        } else {
+            self.secret_provider
+        };
         let executor: Arc<dyn CommandExecutor> = match &secret_provider {
             Some(provider) => {
                 let wrapped = SecretSubstitutingExecutor::new(executor, provider.clone());
@@ -1203,6 +1245,7 @@ impl AgentBuilder {
                 kubernetes: None,
                 winrm: None,
                 network: None,
+                database: None,
             }),
             arbiter_model_name: self
                 .arbiter_model_name
@@ -1214,6 +1257,7 @@ impl AgentBuilder {
             winrm: self.winrm,
             net: self.net,
             net_vendors: self.net_vendors,
+            sql: self.sql,
             fleet: self.fleet,
             fleet_catalogs: self.fleet_catalogs,
             risk_scorer: self.risk_scorer,
@@ -1285,6 +1329,13 @@ impl Agent {
         tool_name: &str,
     ) -> Option<arbiter::AuditResult> {
         let target_desc = arbiter::target_description(&self.arbiter_context);
+        // On a database the SQL gate opens the window even in `never`
+        // (#722): the user deciding there gets the arbiter's view too.
+        let mode = if self.sql.is_some() && self.confirm_mode == CommandConfirmMode::Never {
+            CommandConfirmMode::Always
+        } else {
+            self.confirm_mode
+        };
         self.run_command_audit_for(
             command,
             explanation,
@@ -1292,7 +1343,7 @@ impl Agent {
             conversation,
             tool_name,
             &target_desc,
-            self.confirm_mode,
+            mode,
         )
         .await
     }
@@ -1466,7 +1517,7 @@ impl Agent {
         if self.winrm {
             tool_defs.retain(|d| !tools::BACKGROUND_JOB_TOOLS.contains(&d.name.as_str()));
         }
-        if self.net {
+        if self.net || self.sql.is_some() {
             tool_defs.retain(|d| !net_tool_unavailable(&d.name));
         }
         if let Some(sources) = &self.log_sources {
@@ -1817,6 +1868,15 @@ impl Agent {
             ));
         }
 
+        // On a database (#722) the same tools make no sense: their shell
+        // text would reach the server as SQL.
+        if self.sql.is_some() && net_tool_unavailable(&tc.name) {
+            return Ok(ChatMessage::tool(
+                &tc.id,
+                format!("Error: {} {SQL_TOOL_UNAVAILABLE}", tc.name),
+            ));
+        }
+
         // Background jobs on a WinRM target (#710): the job runner is
         // POSIX-only (nohup, a log under /tmp). They are not offered; a call
         // anyway is refused before anyone is asked to approve it.
@@ -1839,12 +1899,22 @@ impl Agent {
             _ => parsed.command.clone(),
         };
 
+        // The SQL gate (#722) replaces the shell checks on a database: the
+        // query is parsed, not matched against shell words.
+        let sql_verdict = self
+            .sql
+            .as_ref()
+            .map(|target| (crate::sql_gate::classify_sql(target.engine, &parsed.command), target));
+
         // Check security / confirmation.
-        let mut decision = security::tool_needs_confirmation(
-            parsed.kind,
-            &parsed.command,
-            self.confirm_mode,
-        );
+        let mut decision = match &sql_verdict {
+            Some((verdict, _)) => verdict.decision(self.confirm_mode),
+            None => security::tool_needs_confirmation(
+                parsed.kind,
+                &parsed.command,
+                self.confirm_mode,
+            ),
+        };
         // The fleet gate (#435). A read-only command is always put to the
         // user, whatever the mode would auto-approve: one approval covers
         // every host, so the radius must be seen before it is given. A write
@@ -1880,11 +1950,18 @@ impl Agent {
 
         // On a network device its vendor's own patterns count too (#718):
         // `reload`, `no shutdown`, `commit`, `remove` are no shell words.
-        let destructive = security::is_destructive(&parsed.command)
-            || matches!(parsed.kind, tools::ToolKind::CancelBackgroundJob)
-            || self.net_vendors.iter().any(|v| {
-                filar_transport::PromptProfile::for_vendor(*v).is_destructive(&parsed.command)
-            });
+        // On a database only the SQL gate decides (#722).
+        let destructive = match &sql_verdict {
+            Some((verdict, _)) => verdict.is_destructive(),
+            None => {
+                security::is_destructive(&parsed.command)
+                    || matches!(parsed.kind, tools::ToolKind::CancelBackgroundJob)
+                    || self.net_vendors.iter().any(|v| {
+                        filar_transport::PromptProfile::for_vendor(*v)
+                            .is_destructive(&parsed.command)
+                    })
+            }
+        };
 
         // Emit CommandProposed before any confirmation logic.
         let proposal_id = NEXT_PROPOSAL_ID.fetch_add(1, Ordering::Relaxed);
@@ -1900,6 +1977,17 @@ impl Agent {
             },
             confirm_mode: self.confirm_mode,
         });
+
+        // The gate's class and reasons (#722), before anyone is asked: the
+        // feed, the session export and the audit journal show why a query
+        // was or was not put to the user.
+        if let Some((verdict, target)) = &sql_verdict {
+            self.emit(AgentEvent::SqlClassified {
+                proposal_id,
+                class: verdict.class,
+                trace: verdict.trace(target),
+            });
+        }
 
         // Safety rating (#549): every command the agent proposes, in every
         // confirmation mode, without waiting. Not for fleet runs of hosts
@@ -1930,8 +2018,9 @@ impl Agent {
         }
 
         // Reject long sleep/wait patterns before confirm/execute — they only
-        // burn the command timeout and never finish usefully (#323).
-        if matches!(parsed.kind, tools::ToolKind::RunCommand) {
+        // burn the command timeout and never finish usefully (#323). A shell
+        // guard: SQL is not split into shell lines (#722 review).
+        if matches!(parsed.kind, tools::ToolKind::RunCommand) && self.sql.is_none() {
             if let Some(msg) = crate::long_wait::reject_long_wait(&parsed.command) {
                 warn!(command = %parsed.command, "long wait rejected by policy");
                 self.emit(AgentEvent::CommandFinished {
@@ -4120,6 +4209,214 @@ mod tests {
                 "{reply}"
             );
         }
+    }
+
+    // ── SQL gate (#722) ────────────────────────────────────────────────
+
+    /// Records every confirmation request: (command, destructive).
+    struct RecordingConfirmer {
+        approve: bool,
+        asked: std::sync::Mutex<Vec<(String, bool)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandConfirmer for RecordingConfirmer {
+        async fn confirm(&self, command: &str, _explanation: &str, destructive: bool) -> Result<bool> {
+            self.asked.lock().unwrap().push((command.to_string(), destructive));
+            Ok(self.approve)
+        }
+    }
+
+    fn sql_eval_target() -> crate::sql_gate::SqlTarget {
+        crate::sql_gate::SqlTarget {
+            engine: filar_core::DbEngine::Postgres,
+            database: "shop".into(),
+            info: "app@db1 via bastion".into(),
+            tags: vec!["prod".into()],
+        }
+    }
+
+    /// Run one `run_command` with `sql` on a database agent in `mode`;
+    /// returns what ran, what was asked and the events.
+    async fn run_sql(
+        sql: &str,
+        mode: CommandConfirmMode,
+        approve: bool,
+    ) -> (String, Vec<(String, bool)>, Vec<AgentEvent>) {
+        let call = ChatResponse::tool_calls("", vec![ToolCall {
+            id: "call_1".into(),
+            name: "run_command".into(),
+            arguments: serde_json::json!({ "command": sql, "explanation": "check" }),
+        }]);
+        let executor = Arc::new(MockExecutor { last_command: std::sync::Mutex::new(String::new()) });
+        let confirmer = Arc::new(RecordingConfirmer { approve, asked: std::sync::Mutex::new(Vec::new()) });
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ev = events.clone();
+        let agent = Agent::builder()
+            .llm(Arc::new(MockLlm::new(vec![call, ChatResponse::text("ok")])))
+            .executor(executor.clone())
+            .confirmer(confirmer.clone())
+            .confirm_mode(mode)
+            .event_sink(Arc::new(move |e| ev.lock().unwrap().push(e)))
+            .sql_target(sql_eval_target())
+            .build()
+            .unwrap();
+        agent.run("go", &[]).await.unwrap();
+        let ran = executor.last_command.lock().unwrap().clone();
+        let asked = confirmer.asked.lock().unwrap().clone();
+        let events = events.lock().unwrap().clone();
+        (ran, asked, events)
+    }
+
+    #[tokio::test]
+    async fn sql_write_is_confirmed_even_in_never_and_allowlist() {
+        for mode in [CommandConfirmMode::Never, CommandConfirmMode::Allowlist] {
+            let (ran, asked, _) =
+                run_sql("UPDATE users SET name = 'x' WHERE id = 1", mode, true).await;
+            assert_eq!(asked.len(), 1, "{mode:?}: the write was put to the user");
+            assert!(!asked[0].1, "{mode:?}: a WHERE-bounded update is not destructive");
+            assert_eq!(ran, "UPDATE users SET name = 'x' WHERE id = 1");
+        }
+    }
+
+    #[tokio::test]
+    async fn sql_read_follows_the_confirm_mode() {
+        let (ran, asked, _) = run_sql("SELECT pg_catalog.count(*) FROM users", CommandConfirmMode::Allowlist, true).await;
+        assert!(asked.is_empty(), "a read is auto-approved in allowlist");
+        assert_eq!(ran, "SELECT pg_catalog.count(*) FROM users");
+        let (_, asked, _) = run_sql("SELECT pg_catalog.count(*) FROM users", CommandConfirmMode::Always, true).await;
+        assert_eq!(asked.len(), 1, "always asks even for a read");
+        // A shell-looking "read" is not SQL: unparsable, so a write.
+        let (_, asked, _) = run_sql("ls /", CommandConfirmMode::Allowlist, true).await;
+        assert_eq!(asked.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sql_destructive_is_flagged_and_traced() {
+        let (_, asked, events) = run_sql("DELETE FROM users", CommandConfirmMode::Never, true).await;
+        assert_eq!(asked, vec![("DELETE FROM users".to_string(), true)]);
+        let proposed_destructive = events.iter().any(|e| {
+            matches!(e, AgentEvent::CommandProposed { destructive: true, .. })
+        });
+        assert!(proposed_destructive, "the proposal is marked destructive");
+        let trace = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::SqlClassified { class, trace, .. } => Some((*class, trace.clone())),
+                _ => None,
+            })
+            .expect("a gate trace");
+        assert_eq!(trace.0, crate::sql_gate::SqlClass::Destructive);
+        assert!(trace.1.contains("DELETE без WHERE"), "{}", trace.1);
+        assert!(trace.1.contains("необратимо"), "{}", trace.1);
+        assert!(trace.1.contains("postgres database shop"), "{}", trace.1);
+    }
+
+    #[tokio::test]
+    async fn sql_denial_does_not_run_the_query() {
+        let (ran, asked, events) = run_sql("DROP TABLE users", CommandConfirmMode::Never, false).await;
+        assert_eq!(asked.len(), 1);
+        assert!(ran.is_empty(), "nothing reached the database: {ran}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::CommandFinished { denied: true, .. })));
+    }
+
+    #[tokio::test]
+    async fn sql_agent_refuses_shell_tools_and_secret_substitution() {
+        for tool in ["read_file", "list_dir", "start_background_job"] {
+            let call = ChatResponse::tool_calls("", vec![ToolCall {
+                id: "call_1".into(),
+                name: tool.into(),
+                arguments: serde_json::json!({ "path": "/etc/passwd", "command": "SELECT 1" }),
+            }]);
+            let llm = Arc::new(RecordingLlm {
+                inner: MockLlm::new(vec![call, ChatResponse::text("ok")]),
+                requests: std::sync::Mutex::new(Vec::new()),
+            });
+            let executor = Arc::new(MockExecutor { last_command: std::sync::Mutex::new(String::new()) });
+            let agent = Agent::builder()
+                .llm(llm.clone())
+                .executor(executor.clone())
+                .confirmer(Arc::new(MockConfirmer { approve: true }))
+                .sql_target(sql_eval_target())
+                .build()
+                .unwrap();
+            agent.run("go", &[]).await.unwrap();
+            assert!(executor.last_command.lock().unwrap().is_empty(), "{tool}: nothing ran");
+            let requests = llm.requests.lock().unwrap();
+            let names: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+            assert!(!names.contains(&"read_file") && !names.contains(&"list_dir"));
+            let reply = &requests[1].messages.last().expect("tool result").content;
+            assert!(reply.starts_with(&format!("Error: {tool} is not available on a database")), "{reply}");
+        }
+
+        let provider = filar_core::StaticSecretProvider::new();
+        provider.insert("$FILAR_SECRET_1", "pw-722");
+        let executor = Arc::new(MockExecutor { last_command: std::sync::Mutex::new(String::new()) });
+        let call = ChatResponse::tool_calls("", vec![ToolCall {
+            id: "call_1".into(),
+            name: "run_command".into(),
+            arguments: serde_json::json!({ "command": "SELECT '$FILAR_SECRET_1'" }),
+        }]);
+        let agent = Agent::builder()
+            .llm(Arc::new(MockLlm::new(vec![call, ChatResponse::text("ok")])))
+            .executor(executor.clone())
+            .confirmer(Arc::new(MockConfirmer { approve: true }))
+            .confirm_mode(CommandConfirmMode::Never)
+            .secret_provider(Arc::new(provider))
+            .sql_target(sql_eval_target())
+            .build()
+            .unwrap();
+        agent.run("go", &[]).await.unwrap();
+        let sent = executor.last_command.lock().unwrap().clone();
+        assert_eq!(sent, "SELECT '$FILAR_SECRET_1'");
+        assert!(!sent.contains("pw-722"));
+    }
+
+    #[tokio::test]
+    async fn sql_query_is_not_judged_by_the_shell_wait_guard() {
+        let sql = "SELECT 'a\nsleep 120\nb'";
+        let (ran, _, _) = run_sql(sql, CommandConfirmMode::Always, true).await;
+        assert_eq!(ran, sql, "the query reached the database");
+    }
+
+    #[tokio::test]
+    async fn sql_write_in_never_mode_is_audited_by_the_arbiter() {
+        let call = ChatResponse::tool_calls("", vec![ToolCall {
+            id: "call_1".into(),
+            name: "run_command".into(),
+            arguments: serde_json::json!({ "command": "DELETE FROM users", "explanation": "x" }),
+        }]);
+        let arbiter = Arc::new(RecordingLlm {
+            inner: MockLlm::new(vec![ChatResponse::text(r#"{"verdict":"AGREE","reason":""}"#)]),
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let agent = Agent::builder()
+            .llm(Arc::new(MockLlm::new(vec![call, ChatResponse::text("ok")])))
+            .executor(Arc::new(MockExecutor { last_command: std::sync::Mutex::new(String::new()) }))
+            .confirmer(Arc::new(MockConfirmer { approve: false }))
+            .confirm_mode(CommandConfirmMode::Never)
+            .arbiter_llm(Some(arbiter.clone()))
+            .sql_target(sql_eval_target())
+            .build()
+            .unwrap();
+        agent.run("go", &[]).await.unwrap();
+        assert_eq!(arbiter.requests.lock().unwrap().len(), 1, "the arbiter saw the forced window");
+    }
+
+    #[test]
+    fn sql_target_sets_arbiter_and_scorer_context() {
+        let agent = Agent::builder()
+            .llm(Arc::new(MockLlm::new(vec![])))
+            .executor(Arc::new(MockExecutor { last_command: std::sync::Mutex::new(String::new()) }))
+            .confirmer(Arc::new(MockConfirmer { approve: true }))
+            .sql_target(sql_eval_target())
+            .build()
+            .unwrap();
+        assert!(!agent.is_local);
+        assert_eq!(
+            arbiter::target_description(&agent.arbiter_context),
+            "SQL session, not a shell: postgres database shop (app@db1 via bastion, tags: prod)"
+        );
     }
 
     #[test]

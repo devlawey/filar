@@ -360,6 +360,56 @@ let result = db.run("SELECT id, name FROM users LIMIT 10").await?;
   `password_secret`; passed to `mysql_async` for the handshake, never
   logged, never in an error or `Debug`.
 
+## SQL gate — `classify_sql` (#722)
+
+A write to a database is a change of the target, so database queries go
+through their own confirmation gate. `filar_agent::sql_gate` parses the
+query with `sqlparser` in the target engine's dialect
+(`filar_core::DbEngine::{Postgres, Mysql}`) — no word matching:
+
+```rust
+use filar_agent::{classify_sql, SqlClass, SqlTarget};
+use filar_core::DbEngine;
+
+let v = classify_sql(DbEngine::Postgres, "DELETE FROM users");
+assert_eq!(v.class, SqlClass::Destructive);           // DELETE without WHERE
+assert_eq!(v.reasons[0], "DELETE без WHERE");
+let decision = v.decision(CommandConfirmMode::Never); // NeedsConfirmation
+```
+
+- **Classes.** `Read`: `SELECT` (CTEs, set operations), `SHOW`, `DESCRIBE`,
+  `EXPLAIN` without `ANALYZE`. `Write`: everything else, transaction control,
+  `SET` and anything not parsed. `Destructive`: `DELETE`/`UPDATE` without
+  `WHERE`, `DROP …`, `TRUNCATE`, `ALTER … DROP …`. Several statements take
+  the most dangerous class.
+- **Fail closed.** Unparsable or empty text, a query over `MAX_SQL_CHARS`, a
+  data-modifying CTE, `SELECT … INTO`, `SELECT … FOR UPDATE`, `EXPLAIN
+  ANALYZE` of a write, a variable assignment (`@x := 1`), a MariaDB
+  executable comment (`/*M! … */`) and any function call that may not reach
+  a side-effect-free built-in count as a write. PostgreSQL resolves
+  unqualified names through `search_path` and overloads, so there only
+  `pg_catalog.<f>(…)` for `f` in `PG_READ_ONLY_FUNCTIONS` is a read (plus
+  `coalesce`/`nullif`/`greatest`/`least` and `CURRENT_DATE`-style keywords);
+  quoted names keep their case. On MySQL/MariaDB built-ins win over stored
+  functions, so unqualified `MYSQL_READ_ONLY_FUNCTIONS` are reads (not
+  `LAST_INSERT_ID(expr)`); quoted or qualified names are writes.
+- **Decision.** `SqlVerdict::decision(mode)`: a read follows the mode
+  (auto-approved in `allowlist` and `never`); a write and a destructive query
+  are put to the user in **every** mode.
+- **Agent.** `AgentBuilder::sql_target(SqlTarget { engine, database, info,
+  tags })` makes `run_command` go through the gate instead of the shell
+  checks; the proposal's `destructive` flag is the gate's; right after
+  `CommandProposed` the agent emits `AgentEvent::SqlClassified { proposal_id,
+  class, trace }` («SQL-гейт: <класс> (<причины>) — <цель>») for the feed,
+  the session export and the audit journal. `ArbiterContext` gained
+  `database: Option<SqlTarget>`, so the arbiter and the risk scorer are told
+  engine, database and tags. On such a target `$FILAR_SECRET_N`
+  substitution, `read_file`, `list_dir` and background jobs are off. The
+  system prompt is not changed by `sql_target`.
+- **Upgrading.** `ArbiterContext` literals need `database: None`; exhaustive
+  matches on `AgentEvent` need a `SqlClassified` arm. `CommandExecutor` and
+  `LlmClient` are unchanged.
+
 ## WinRM — `WinrmExecutor` (#708)
 
 With the `winrm` feature, `WinrmExecutor` is another `CommandExecutor` for
