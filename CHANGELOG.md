@@ -19,6 +19,10 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 - PostgreSQL over an SSH tunnel: `PostgresExecutor` (feature `postgres`, default) runs SQL through tokio-postgres on a `direct-tcpip` tunnel — no `psql` anywhere — returning a text table, server errors and notices in stderr; read-only by default (one statement per query in a `READ ONLY` transaction, rolled back), `statement_timeout`, row and byte limits with server-side cancel of the rest, `cancel()` via the cancel request, password only from the `SecretProvider`, TLS verify-full by default with an optional private CA file ([#720](https://github.com/devlawey/filar/issues/720)).
 - SSH tunnels: `SshExecutor::open_tunnel` opens a `direct-tcpip` channel to `host:port` behind the SSH server on the tab's existing connection (same host key and authentication, nothing started on the remote side) and returns `SshTunnel`, an in-process `AsyncRead`/`AsyncWrite` stream with no local listener; it closes on drop or `close()` (EOF first) and with the connection, opening is bounded by one timeout, holds no lock while the server connects and closes a channel the server accepts too late; an executor reconnect now disconnects the replaced connection ([#719](https://github.com/devlawey/filar/issues/719)).
 
+### Fixed
+
+- Config load errors no longer quote the offending source line: a misspelled key (`passwrod = "…"`) or a syntax error on a secret line showed the value; errors now give the message with line and column only ([#723](https://github.com/devlawey/filar/issues/723)).
+
 ## [3.5.0] - 2026-12-17
 
 ### Added

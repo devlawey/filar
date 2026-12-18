@@ -2804,6 +2804,24 @@ fn reject_winrm_password_values(value: &toml::Value) -> std::result::Result<(), 
     Ok(())
 }
 
+/// A TOML error as its message with line and column, never with the quoted
+/// source line (invariant 3): the line could hold a secret the structural
+/// checks did not catch — a misspelled key (`passwrod = "…"`) or a syntax
+/// error on a password line (#723 review).
+fn toml_error_without_source(e: &toml::de::Error, contents: &str) -> String {
+    let message = e.message().trim_end();
+    match e.span() {
+        Some(span) => {
+            let start = span.start.min(contents.len());
+            let before = &contents[..start];
+            let line = before.matches('\n').count() + 1;
+            let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+            format!("{message} at line {line}, column {column}")
+        }
+        None => message.to_string(),
+    }
+}
+
 impl Config {
     /// Load configuration from a TOML file at `path`.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
@@ -2816,11 +2834,13 @@ impl Config {
         })?;
         // Parse generically first so a forbidden password can be rejected
         // without TOML quoting its value. The typed pass below intentionally
-        // remains separate: ordinary type/serde errors keep line and column.
+        // remains separate: ordinary type/serde errors keep line and column,
+        // without the quoted source line (`toml_error_without_source`).
         let value: toml::Value = toml::from_str(&contents).map_err(|e| {
             CoreError::Config(format!(
-                "failed to parse config file {}: {e}",
-                path.display()
+                "failed to parse config file {}: {}",
+                path.display(),
+                toml_error_without_source(&e, &contents)
             ))
         })?;
         reject_secret_values(&value).map_err(|message| {
@@ -2831,8 +2851,9 @@ impl Config {
         })?;
         let mut cfg: Self = toml::from_str(&contents).map_err(|e| {
             CoreError::Config(format!(
-                "failed to parse config file {}: {e}",
-                path.display()
+                "failed to parse config file {}: {}",
+                path.display(),
+                toml_error_without_source(&e, &contents)
             ))
         })?;
         // Validate LLM parameter ranges.
@@ -3408,8 +3429,7 @@ confirm_mode = "explain"
         let err = winrm_err("accept_invalid_certs = true");
         assert!(err.contains("unknown field"), "{err}");
 
-        // Only the sensitive password rejection bypasses the source snippet.
-        // Ordinary type errors keep TOML's line and column context.
+        // Ordinary type errors keep line and column (never the source line).
         let err = winrm_err("port = \"not-a-port\"");
         assert!(err.contains("at line"), "{err}");
         assert!(err.contains("column"), "{err}");
@@ -3619,6 +3639,22 @@ confirm_mode = "explain"
             assert!(err.contains("array of tables"), "{toml}: {err}");
             assert!(!err.contains("inline-db"), "{toml}: {err}");
         }
+    }
+
+    #[test]
+    fn toml_errors_do_not_quote_the_source_line() {
+        // A misspelled key passes the structural check and fails typed parsing.
+        let err = db_err("passwrod = \"hunter2-typo\"\n");
+        assert!(err.contains("unknown field `passwrod`"), "{err}");
+        assert!(err.contains("at line 12, column 1"), "{err}");
+        assert!(!err.contains("hunter2-typo"), "{err}");
+        // A syntax error on a secret line fails the generic pass.
+        let err = winrm_err_raw("[[db_targets]]\nname = \"x\"\npassword = \"hunter2-syntax\n");
+        assert!(!err.contains("hunter2-syntax"), "{err}");
+        assert!(err.contains("at line 3"), "{err}");
+        // The same holds for every section.
+        let err = net_err("enable_secre = \"hunter2-net\"\n");
+        assert!(!err.contains("hunter2-net"), "{err}");
     }
 
     #[test]
