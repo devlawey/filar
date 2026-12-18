@@ -132,6 +132,13 @@ pub enum AuditInput {
     /// `AgentEvent::ClusterChanged`: one changed object, journaled with the
     /// dry-run window text as its explanation.
     ClusterChanged { session_id: String, trace: String },
+    /// `AgentEvent::SqlClassified`: the SQL gate's verdict (#722), added
+    /// to the pending proposal's explanation as a note.
+    SqlClassified {
+        session_id: String,
+        proposal_id: u64,
+        trace: String,
+    },
     /// `TuiEvent::FleetSummary`: the operation's person-facing view — one
     /// record per host with that host's result.
     Fleet {
@@ -414,6 +421,15 @@ pub fn input_from_event(app: &App, event: &TuiEvent) -> Option<AuditInput> {
                         safety_pct: *safety_pct,
                     });
                 }
+                AgentEvent::SqlClassified {
+                    proposal_id, trace, ..
+                } => {
+                    return Some(AuditInput::SqlClassified {
+                        session_id: sid,
+                        proposal_id: *proposal_id,
+                        trace: trace.clone(),
+                    });
+                }
                 AgentEvent::ClusterChanged { trace } => {
                     // The collector reads the dry-run text from its own
                     // pending proposal, not from the tab.
@@ -674,6 +690,9 @@ struct Pending {
     /// The confirmation window's full text — for a cluster write it carries
     /// the dry-run preview the user approved.
     confirm_explanation: Option<String>,
+    /// The SQL gate's trace (#722), kept so the confirmation window's text
+    /// — which replaces the explanation in the record — carries it too.
+    sql_trace: Option<String>,
 }
 
 /// What a fleet summary needs from its proposal, kept after the proposal
@@ -809,6 +828,7 @@ impl AuditCollector {
                     arbiter_reason: None,
                     arbiter_model: None,
                     confirm_explanation: None,
+                    sql_trace: None,
                 };
                 self.remember_fleet_ctx(&session_id, &p);
                 self.pending.insert(session_id, p);
@@ -875,12 +895,31 @@ impl AuditCollector {
                 // here must not take the rating the finish still needs.
                 out
             }
+            AuditInput::SqlClassified {
+                session_id,
+                proposal_id,
+                trace,
+            } => {
+                if let Some(p) = self.pending.get_mut(&session_id) {
+                    if p.proposal_id == Some(proposal_id) {
+                        p.explanation = with_note(std::mem::take(&mut p.explanation), &trace);
+                        if let Some(confirm) = p.confirm_explanation.take() {
+                            p.confirm_explanation = Some(with_note(confirm, &trace));
+                        }
+                        p.sql_trace = Some(trace);
+                    }
+                }
+                Vec::new()
+            }
             AuditInput::Confirmation {
                 session_id,
                 explanation,
             } => {
                 if let Some(p) = self.pending.get_mut(&session_id) {
-                    p.confirm_explanation = Some(explanation);
+                    p.confirm_explanation = Some(match &p.sql_trace {
+                        Some(trace) => with_note(explanation, trace),
+                        None => explanation,
+                    });
                     let update = p
                         .fleet_op
                         .map(|op| ((session_id.clone(), op), FleetCtx::from_pending(p)));
@@ -2146,6 +2185,55 @@ mod tests {
         let records = c.handle(finished("1", 1, "k8s_apply manifest.yaml", false, "scaled"));
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].explanation, window);
+    }
+
+    /// The SQL gate's trace (#722) reaches the record whether or not the
+    /// confirmation window's text replaced the explanation.
+    #[test]
+    fn a_sql_gate_trace_is_journaled_with_the_query() {
+        let trace = "SQL-гейт: деструктив (DELETE без WHERE) — необратимо";
+        // Confirmed: the window text wins, the trace is appended to it.
+        let mut c = AuditCollector::default();
+        c.handle(proposed("1", 1, "DELETE FROM users"));
+        c.handle(AuditInput::SqlClassified {
+            session_id: "1".into(),
+            proposal_id: 1,
+            trace: trace.into(),
+        });
+        c.handle(AuditInput::Confirmation {
+            session_id: "1".into(),
+            explanation: "remove stale users".into(),
+        });
+        c.handle(AuditInput::Decision {
+            session_id: "1".into(),
+            command: "DELETE FROM users".into(),
+            approved: true,
+            mode_switch: false,
+        });
+        let records = c.handle(finished("1", 1, "DELETE FROM users", false, "DELETE 3"));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].explanation, format!("remove stale users\n{trace}"));
+        // Auto-approved read: no window, the trace follows the explanation.
+        let mut c = AuditCollector::default();
+        c.handle(proposed("1", 2, "SELECT 1"));
+        c.handle(AuditInput::SqlClassified {
+            session_id: "1".into(),
+            proposal_id: 2,
+            trace: "SQL-гейт: чтение".into(),
+        });
+        let records = c.handle(finished("1", 2, "SELECT 1", false, "1"));
+        assert_eq!(records.len(), 1);
+        assert!(records[0].explanation.ends_with("SQL-гейт: чтение"), "{}", records[0].explanation);
+        // A trace for another proposal is ignored.
+        let mut c = AuditCollector::default();
+        c.handle(proposed("1", 3, "SELECT 2"));
+        c.handle(AuditInput::SqlClassified {
+            session_id: "1".into(),
+            proposal_id: 99,
+            trace: "SQL-гейт: запись".into(),
+        });
+        let records = c.handle(finished("1", 3, "SELECT 2", false, "2"));
+        assert!(!records[0].explanation.contains("SQL-гейт"));
     }
 
     /// The journal on disk must not contain a secret value: the writer

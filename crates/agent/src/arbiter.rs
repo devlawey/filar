@@ -175,6 +175,9 @@ pub struct ArbiterContext {
     /// Network device (#716): the device description (user, host, vendor),
     /// `Some` only for a network-device session.
     pub network: Option<String>,
+    /// Database (#722): engine, database, connection and tags, `Some` only
+    /// for a database session.
+    pub database: Option<crate::sql_gate::SqlTarget>,
 }
 
 /// Kubernetes target details included in arbiter and risk-scorer context.
@@ -388,6 +391,9 @@ pub fn target_description(ctx: &ArbiterContext) -> String {
     }
     if let Some(winrm) = &ctx.winrm {
         return format!("remote Windows over WinRM/PowerShell ({winrm})");
+    }
+    if let Some(db) = &ctx.database {
+        return format!("SQL session, not a shell: {}", db.describe());
     }
     if let Some(device) = &ctx.network {
         return format!("network device CLI over SSH, not a shell ({device})");
@@ -650,6 +656,7 @@ mod tests {
             kubernetes: Some(KubernetesArbiterTarget::new(&target, None)),
             winrm: None,
             network: None,
+            database: None,
         };
         assert_eq!(
             target_description(&context),
@@ -681,6 +688,7 @@ mod tests {
             kubernetes: Some(KubernetesArbiterTarget::pod(&target)),
             winrm: None,
             network: None,
+            database: None,
         };
         assert_eq!(
             target_description(&context),

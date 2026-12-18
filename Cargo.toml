@@ -64,6 +64,9 @@ alacritty_terminal = "0.26"
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
 rfd = "0.15"
 
+# SQL parser for the database gate (#722)
+sqlparser = { version = "0.64", features = ["visitor"] }
+
 # OS credential storage (Windows Credential Manager, macOS Keychain, Linux Secret Service)
 keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service"] }
 

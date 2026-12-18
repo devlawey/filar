@@ -63,6 +63,7 @@ pub mod risk;
 pub mod runbook;
 pub mod runbook_replay;
 pub mod security;
+pub mod sql_gate;
 pub mod tools;
 
 // Re-export key types for convenience.
@@ -106,6 +107,7 @@ pub use runbook_replay::{
     FLEET_RUNBOOK_MARKER, MAX_REPLAY_RUNBOOK_BYTES, REPLAY_PLAN_SYSTEM_PROMPT, SECRET_PLACEHOLDER,
 };
 pub use security::{CliConfirmer, CommandConfirmer, ConfirmDecision};
+pub use sql_gate::{classify_sql, SqlClass, SqlTarget, SqlVerdict};
 pub use tools::{tool_definitions, ToolKind};
 
 use filar_core::Result;

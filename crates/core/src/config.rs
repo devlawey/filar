@@ -1016,6 +1016,30 @@ impl NetVendor {
     }
 }
 
+/// Database engine of a database target (#722). Selects the SQL dialect of
+/// the gate's parser and the wire protocol of the executor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbEngine {
+    /// PostgreSQL.
+    Postgres,
+    /// MySQL or MariaDB.
+    Mysql,
+}
+
+impl DbEngine {
+    /// Every engine, in the order they are listed in messages.
+    pub const ALL: [DbEngine; 2] = [Self::Postgres, Self::Mysql];
+
+    /// The value used in `config.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Mysql => "mysql",
+        }
+    }
+}
+
 /// How a network device authenticates the SSH login.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

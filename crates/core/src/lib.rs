@@ -35,7 +35,7 @@ pub use compaction::{
 pub use config::{
     is_read_only_net_target, is_read_only_target, is_read_only_winrm_target, net_target_matches_group, select_hosts_for_group, tag_policy_floor, target_matches_group,
     validate_canary_hosts,
-    AuditConfig, CanaryRequirement, CanarySettings, CommandConfirmMode, Config, HostGroup,
+    AuditConfig, CanaryRequirement, CanarySettings, CommandConfirmMode, Config, DbEngine, HostGroup,
     HostGroupPolicy, HostKeyPolicy,
     KeePassXcProviderConfig, KubeCluster, KubeGroup, LlmConfig, LlmProfile, NetAuth,
     NetPasswordSource, NetTarget, NetVendor, ProviderItemsConfig,
