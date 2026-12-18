@@ -2032,6 +2032,17 @@ pub fn is_read_only_net_target(groups: &[HostGroup], target: &NetTarget) -> bool
     })
 }
 
+/// Whether a database falls under a read-only policy (#724): it carries
+/// every tag of at least one [`HostGroupPolicy::ReadOnly`] or
+/// [`HostGroupPolicy::Canary`] group — the rule the other target kinds
+/// follow. Its tab then has no writable connection.
+pub fn is_read_only_db_target(groups: &[HostGroup], target: &DbTarget) -> bool {
+    groups.iter().any(|g| {
+        matches!(g.policy, HostGroupPolicy::ReadOnly | HostGroupPolicy::Canary)
+            && tags_match_group(g, &target.tags)
+    })
+}
+
 /// Check every canary group against the targets the session will actually
 /// use (#701): the canary fields are well-formed and `canary_host` is an
 /// SSH target that belongs to its group.
@@ -3683,6 +3694,20 @@ confirm_mode = "explain"
         // PostgreSQL connects to the tunnel stream directly: no bridge, no opt-in.
         let cfg = load_str(&db_toml("ssl_mode = \"disable\"\n"));
         assert_eq!(cfg.db_target("shop-db").unwrap().ssl_mode, DbSslMode::Disable);
+    }
+
+    #[test]
+    fn db_target_in_a_read_only_group_is_read_only() {
+        let mut t = DbTarget::new("shop-db", DbEngine::Postgres, "db", "app", "bastion");
+        t.tags = vec!["prod".into(), "db".into()];
+        let group = |tags: &[&str], policy| HostGroup {
+            name: "g".into(),
+            match_tags: tags.iter().map(|s| s.to_string()).collect(),
+            policy,
+            ..HostGroup::default()
+        };
+        assert!(is_read_only_db_target(&[group(&["db"], HostGroupPolicy::ReadOnly)], &t));
+        assert!(!is_read_only_db_target(&[group(&["edge"], HostGroupPolicy::ReadOnly)], &t));
     }
 
     #[test]

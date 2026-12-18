@@ -350,6 +350,42 @@ pub fn classify_sql(engine: DbEngine, sql: &str) -> SqlVerdict {
     }
 }
 
+/// Whether `sql` would leave a transaction open when it ends (#724): a
+/// `BEGIN`/`START TRANSACTION` with no plain `COMMIT` or full `ROLLBACK`
+/// after it. `ROLLBACK TO <savepoint>` keeps it open, and `… AND CHAIN`
+/// starts the next one. A database tab runs each call on its own; an open
+/// transaction would hold its locks across calls, so such a query is
+/// refused before it runs. Text over [`MAX_SQL_CHARS`] cannot be checked
+/// and counts as open; other unparsable text is judged `false` — the gate
+/// already treats it as a write that the user confirms.
+pub fn leaves_transaction_open(engine: DbEngine, sql: &str) -> bool {
+    if sql.chars().count() > MAX_SQL_CHARS {
+        return true;
+    }
+    let dialect: Box<dyn Dialect> = match engine {
+        DbEngine::Postgres => Box::new(PostgreSqlDialect {}),
+        DbEngine::Mysql => Box::new(MySqlDialect {}),
+    };
+    let Ok(statements) = Parser::parse_sql(dialect.as_ref(), sql) else {
+        return false;
+    };
+    let mut open = false;
+    for statement in &statements {
+        match statement {
+            Statement::StartTransaction { .. } => open = true,
+            Statement::Commit { chain, .. } => open = *chain,
+            Statement::Rollback { chain, savepoint } => {
+                // `ROLLBACK TO s` only rewinds; the transaction goes on.
+                if savepoint.is_none() {
+                    open = *chain;
+                }
+            }
+            _ => {}
+        }
+    }
+    open
+}
+
 /// Walks the parsed statements and keeps the most dangerous class seen.
 struct Scan {
     engine: DbEngine,
@@ -872,6 +908,38 @@ mod tests {
         let trace = pg("DELETE FROM users").trace(&t);
         assert!(trace.starts_with("SQL-гейт: деструктив (DELETE без WHERE) — необратимо"), "{trace}");
         assert!(trace.ends_with("tags: prod)"));
+    }
+
+    #[test]
+    fn an_unclosed_transaction_is_detected() {
+        for sql in ["BEGIN", "START TRANSACTION", "BEGIN; UPDATE t SET a = 1 WHERE id = 1"] {
+            assert!(leaves_transaction_open(DbEngine::Postgres, sql), "{sql}");
+        }
+        for sql in [
+            "SELECT 1",
+            "BEGIN; UPDATE t SET a = 1 WHERE id = 1; COMMIT",
+            "START TRANSACTION; DELETE FROM t WHERE id = 1; ROLLBACK",
+            "COMMIT",
+            "not sql at all",
+        ] {
+            assert!(!leaves_transaction_open(DbEngine::Postgres, sql), "{sql}");
+        }
+        assert!(leaves_transaction_open(DbEngine::Mysql, "START TRANSACTION"));
+        // A savepoint rollback or a chained end keeps a transaction open.
+        for sql in [
+            "BEGIN; UPDATE t SET a = 1 WHERE id = 1; SAVEPOINT s; ROLLBACK TO s",
+            "BEGIN; UPDATE t SET a = 1 WHERE id = 1; COMMIT AND CHAIN",
+            "BEGIN; UPDATE t SET a = 1 WHERE id = 1; ROLLBACK AND CHAIN",
+        ] {
+            assert!(leaves_transaction_open(DbEngine::Postgres, sql), "{sql}");
+        }
+        assert!(!leaves_transaction_open(
+            DbEngine::Postgres,
+            "BEGIN; SAVEPOINT s; ROLLBACK TO s; COMMIT"
+        ));
+        // Text too long to check counts as open.
+        let padded = format!("BEGIN; UPDATE t SET a = 1 WHERE id = 1;{}", " ".repeat(MAX_SQL_CHARS));
+        assert!(leaves_transaction_open(DbEngine::Postgres, &padded));
     }
 
     #[test]

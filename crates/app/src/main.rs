@@ -81,7 +81,7 @@ fn parse_args() -> Args {
                 eprintln!();
                 eprintln!("Options:");
                 eprintln!(
-                    "  --target <name>   Connect to 'local', an SSH target, winrm/<name>, net/<name> (network device), or a Kubernetes cluster (cluster[/namespace[/pod or selector]])"
+                    "  --target <name>   Connect to 'local', an SSH target, winrm/<name>, net/<name> (network device), db/<name> (database), or a Kubernetes cluster (cluster[/namespace[/pod or selector]])"
                 );
                 eprintln!("  --group <name>    Open the fleet layer over this host group ([[host_groups]])");
                 eprintln!(
@@ -277,6 +277,8 @@ enum CliTarget {
     Winrm(String),
     /// A `[[net_targets]]` entry, by name (#717).
     Net(String),
+    /// A `[[db_targets]]` entry, by name (#724).
+    Db(String),
 }
 
 /// Resolve `local`, an SSH target, `cluster[/namespace]`, or a WinRM target
@@ -311,6 +313,18 @@ fn resolve_cli_target(config: &Config, value: &str) -> filar_core::Result<CliTar
             )));
         }
     }
+    // `db/<name>` names a database (#724); a cluster called `db` keeps its
+    // `db/<namespace>` form.
+    if let Some(name) = value.strip_prefix("db/") {
+        if let Some(target) = config.db_target(name) {
+            return Ok(CliTarget::Db(target.name.clone()));
+        }
+        if config.kube_cluster("db").is_none() {
+            return Err(CoreError::Other(format!(
+                "database target '{name}' not found in [[db_targets]]"
+            )));
+        }
+    }
     if let Some(target) = config.ssh_target(value) {
         return Ok(CliTarget::Ssh(target.clone()));
     }
@@ -319,6 +333,9 @@ fn resolve_cli_target(config: &Config, value: &str) -> filar_core::Result<CliTar
     }
     if let Some(target) = config.net_target(value) {
         return Ok(CliTarget::Net(target.name.clone()));
+    }
+    if let Some(target) = config.db_target(value) {
+        return Ok(CliTarget::Db(target.name.clone()));
     }
     // `cluster[/namespace[/pod-or-selector]]`; a pod part opens a pod tab
     // (#565): a name, or a label selector when it contains `=`.
@@ -364,8 +381,8 @@ fn resolve_cli_target(config: &Config, value: &str) -> filar_core::Result<CliTar
         }));
     }
     Err(CoreError::Other(format!(
-        "Target '{value}' not found in [[ssh_targets]], [[kube_clusters]], [[winrm_targets]] \
-         or [[net_targets]]"
+        "Target '{value}' not found in [[ssh_targets]], [[kube_clusters]], [[winrm_targets]], \
+         [[net_targets]] or [[db_targets]]"
     )))
 }
 
@@ -889,6 +906,8 @@ async fn run() -> anyhow::Result<()> {
     let mut launch_winrm: Option<String> = None;
     // A network device to open the first tab on (#717), like `launch_winrm`.
     let mut launch_net: Option<String> = None;
+    // A database to open the first tab on (#724), like `launch_net`.
+    let mut launch_db: Option<String> = None;
 
     // ── Determine launch parameters ──────────────────────────────────
     // When no CLI args, check for pending launch from a previous GUI
@@ -1008,6 +1027,7 @@ async fn run() -> anyhow::Result<()> {
                 launch_audit = launch.audit.clone();
                 launch_winrm = launch.winrm.clone();
                 launch_net = launch.net.clone();
+                launch_db = launch.db.clone();
                 (
                     target_name,
                     launch.session_id,
@@ -1068,6 +1088,10 @@ async fn run() -> anyhow::Result<()> {
                 }
                 CliTarget::Net(name) => {
                     launch_net = Some(name.clone());
+                    (name, None, None)
+                }
+                CliTarget::Db(name) => {
+                    launch_db = Some(name.clone());
                     (name, None, None)
                 }
             };
@@ -1200,7 +1224,7 @@ async fn run() -> anyhow::Result<()> {
         } else {
             ssh
         }
-    } else if target_name == "local" || launch_kube.is_some() || launch_winrm.is_some() || launch_net.is_some() {
+    } else if target_name == "local" || launch_kube.is_some() || launch_winrm.is_some() || launch_net.is_some() || launch_db.is_some() {
         info!("initialising local command executor");
         Arc::new(
             LocalExecutor::with_timeout(command_timeout)
@@ -1238,6 +1262,8 @@ async fn run() -> anyhow::Result<()> {
         winrm: Option<String>,
         /// Network target name, resolved again from the configuration (#717).
         net: Option<String>,
+        /// Database target name, resolved again from the configuration (#724).
+        db: Option<String>,
     }
     let loaded = if let Some(ref sid) = session_id {
         info!(session_id = %sid, "loading session");
@@ -1268,6 +1294,7 @@ async fn run() -> anyhow::Result<()> {
                         kube: session.kube,
                         winrm: session.winrm,
                         net: session.net,
+                        db: session.db,
                     }
                 }
                 Ok(None) => {
@@ -1335,11 +1362,12 @@ async fn run() -> anyhow::Result<()> {
     let launch_names_remote = ssh_target.is_some()
         || launch_kube.is_some()
         || launch_winrm.is_some()
-        || launch_net.is_some();
-    let (saved_kube, saved_winrm, saved_net) = if launch_names_remote {
-        (None, None, None)
+        || launch_net.is_some()
+        || launch_db.is_some();
+    let (saved_kube, saved_winrm, saved_net, saved_db) = if launch_names_remote {
+        (None, None, None, None)
     } else {
-        (loaded.kube, loaded.winrm, loaded.net)
+        (loaded.kube, loaded.winrm, loaded.net, loaded.db)
     };
     let tui_config = TuiConfig {
         target_name: target_name.clone(),
@@ -1357,6 +1385,8 @@ async fn run() -> anyhow::Result<()> {
         initial_winrm: launch_winrm.or(saved_winrm),
         net_targets: config.net_targets.clone(),
         initial_net: launch_net.or(saved_net),
+        db_targets: config.db_targets.clone(),
+        initial_db: launch_db.or(saved_db),
         llm_profile: default_profile_name.clone(),
         initial_messages: loaded.messages,
         initial_input_history: loaded.input_history,
@@ -1585,6 +1615,32 @@ mod tests {
             .err()
             .expect("an unknown network name is an error");
         assert!(missing.to_string().contains("[[net_targets]]"), "{missing}");
+    }
+
+    /// `--target db/<name>` and the bare name open a database tab (#724); an
+    /// unknown `db/` name is an error.
+    #[test]
+    fn cli_target_resolves_a_db_target() {
+        let config = filar_core::Config {
+            db_targets: vec![filar_core::DbTarget::new(
+                "shop-db",
+                filar_core::DbEngine::Postgres,
+                "db.internal",
+                "reader",
+                "bastion",
+            )],
+            ..filar_core::Config::default()
+        };
+        for value in ["db/shop-db", "shop-db"] {
+            match resolve_cli_target(&config, value).unwrap() {
+                CliTarget::Db(name) => assert_eq!(name, "shop-db"),
+                _ => panic!("expected a database target for {value}"),
+            }
+        }
+        let missing = resolve_cli_target(&config, "db/other")
+            .err()
+            .expect("an unknown database name is an error");
+        assert!(missing.to_string().contains("[[db_targets]]"), "{missing}");
     }
 
     /// A cluster called `winrm` keeps its `winrm/<namespace>` form when no

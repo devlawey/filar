@@ -14,6 +14,7 @@ pub mod audit;
 pub mod audit_view;
 pub mod chat_password;
 pub mod confirmer;
+pub mod db_exec;
 pub mod event;
 /// File panels (Ctrl+G): two-pane browsing of local and SSH filesystems.
 pub mod file_panels;

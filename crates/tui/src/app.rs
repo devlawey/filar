@@ -577,6 +577,11 @@ pub(crate) enum HostSelectRow {
     /// Network target at `net_targets[target]` (#717). `selection` is its
     /// flat index after every WinRM target.
     Net { target: usize, selection: usize },
+    /// Non-selectable header of the database section (#724).
+    DbHeader { count: usize },
+    /// Database target at `db_targets[target]` (#724). `selection` is its
+    /// flat index after every network target.
+    Db { target: usize, selection: usize },
 }
 
 impl HostSelectRow {
@@ -589,14 +594,16 @@ impl HostSelectRow {
             | HostSelectRow::KubeHeader { .. }
             | HostSelectRow::GroupsHeader { .. }
             | HostSelectRow::WinrmHeader { .. }
-            | HostSelectRow::NetHeader { .. } => None,
+            | HostSelectRow::NetHeader { .. }
+            | HostSelectRow::DbHeader { .. } => None,
             HostSelectRow::EnterPod => Some(ENTER_POD_SELECTION),
             HostSelectRow::Local => Some(0),
             HostSelectRow::Target(i) => Some(i + 1),
             HostSelectRow::Kube { selection, .. }
             | HostSelectRow::Group { selection, .. }
             | HostSelectRow::Winrm { selection, .. }
-            | HostSelectRow::Net { selection, .. } => Some(*selection),
+            | HostSelectRow::Net { selection, .. }
+            | HostSelectRow::Db { selection, .. } => Some(*selection),
         }
     }
 }
@@ -607,6 +614,8 @@ pub mod winrm_tab;
 pub use winrm_tab::WinrmTabState;
 pub mod net_tab;
 pub use net_tab::NetTabState;
+pub mod db_tab;
+pub use db_tab::DbTabState;
 pub use pod_tab::{DebugProposal, KubePodConnectRequest, KubePodListRequest, KubePodSelect, PodChoice};
 
 /// Flat Ctrl+O selection index of [`HostSelectRow::EnterPod`]: outside the
@@ -876,9 +885,12 @@ pub struct App {
     /// `!enable` requested in the active network tab (#717); the runner
     /// takes it, looks the secret up and enters privileged mode.
     pub pending_net_enable: bool,
-    /// Tabs that left a network device for a cluster (#717 review): their
-    /// device sessions are closed by the runner.
+    /// Tabs that left a network device or a database for a cluster (#717
+    /// review, #724): their sessions are closed by the runner.
     pending_net_releases: Vec<SessionId>,
+    /// Configured databases, selectable via the Ctrl+O overlay (#724).
+    /// Their flat selection indices follow the network targets.
+    pub db_targets: Vec<filar_core::DbTarget>,
     /// Cluster connections and namespace discoveries awaiting the runner.
     pub pending_kube_connects: Vec<KubeConnectRequest>,
     /// Pod lists for the pod chooser, consumed by the runner (#565).
@@ -1194,6 +1206,13 @@ pub struct Session {
     /// The network device this tab runs on (#717); mutually exclusive with
     /// SSH, Kubernetes and WinRM. Set when the runner has swapped it in.
     pub net: Option<NetTabState>,
+    /// The database this tab runs on (#724); mutually exclusive with the
+    /// other transports. Set when the runner has swapped it in.
+    pub db: Option<DbTabState>,
+    /// The SQL gate's trace of the latest proposal, with its proposal id
+    /// (#724): the confirmation window of that proposal — and only that
+    /// one — shows the class, target and tags with the SQL.
+    pub sql_gate_trace: Option<(u64, String)>,
     /// The tab's executor was detached from a network device it left for a
     /// cluster (#717 review): it refuses commands until the tab connects
     /// elsewhere, so a restored local session must swap a local one in.
@@ -1355,6 +1374,7 @@ impl App {
             net_targets: Vec::new(),
             pending_net_enable: false,
             pending_net_releases: Vec::new(),
+            db_targets: Vec::new(),
             pending_kube_connects: Vec::new(),
             pending_kube_pod_lists: Vec::new(),
             pending_kube_pod_connects: Vec::new(),
@@ -1717,6 +1737,8 @@ impl Session {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
+            sql_gate_trace: None,
             executor_detached: false,
             cwd: local_cwd(),
             pty_prompt_cwd: None,
@@ -2949,6 +2971,9 @@ impl App {
         if let Some(net) = &self.net {
             return net.target.tags.clone();
         }
+        if let Some(db) = &self.db {
+            return db.target.tags.clone();
+        }
         let Some(info) = self.ssh_info.as_deref() else {
             return Vec::new();
         };
@@ -3043,10 +3068,11 @@ impl App {
             && self.kube_clusters.is_empty()
             && self.winrm_targets.is_empty()
             && self.net_targets.is_empty()
+            && self.db_targets.is_empty()
         {
             self.push_message(ChatBlock::System("No [[ssh_targets]] configured. Add targets in config.toml, then restart filar.\nSyntax: [[ssh_targets]] + name/host/user + [ssh_targets.auth] type = \"agent\"".into()));
         }
-        let list_size = self.net_selection_base() + self.net_targets.len();
+        let list_size = self.db_selection_base() + self.db_targets.len();
         // Derive current position from the active SSH target — or, in the
         // fleet layer, from the fleet's group (#432).
         let fleet_group = self.sessions[self.active].fleet.as_ref().and_then(|f| {
@@ -3074,6 +3100,12 @@ impl App {
                 .position(|target| target.name == net.target.name)
                 .map(|i| self.net_selection_base() + i)
                 .unwrap_or(0)
+        } else if let Some(db) = &self.db {
+            self.db_targets
+                .iter()
+                .position(|target| target.name == db.target.name)
+                .map(|i| self.db_selection_base() + i)
+                .unwrap_or(0)
         } else if let Some(ref info) = self.ssh_info {
             self.ssh_targets
                 .iter()
@@ -3100,6 +3132,14 @@ impl App {
             }
         }
         for target in &self.kube_clusters {
+            for tag in &target.tags {
+                if !tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                    tags.push(tag.clone());
+                }
+            }
+        }
+        // Database tags (#724 review): Tab can filter to them too.
+        for target in &self.db_targets {
             for tag in &target.tags {
                 if !tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
                     tags.push(tag.clone());
@@ -3313,6 +3353,33 @@ impl App {
                 selection: base + target,
             }));
         }
+        // Databases (#724): agent targets like network devices — not fleet
+        // hosts and not file-panel sources.
+        let db: Vec<usize> = self
+            .db_targets
+            .iter()
+            .enumerate()
+            .filter(|_| fleet.is_none() && !for_panel)
+            .filter(|(_, target)| {
+                tag.is_none_or(|tf| target.tags.iter().any(|t| t.eq_ignore_ascii_case(tf)))
+                    && (q.is_empty()
+                        || target.name.to_lowercase().contains(&q)
+                        || target.host.to_lowercase().contains(&q)
+                        || target.user.to_lowercase().contains(&q)
+                        || target.database.as_deref().is_some_and(|d| d.to_lowercase().contains(&q))
+                        || target.engine.as_str().contains(&q)
+                        || target.tags.iter().any(|t| t.to_lowercase().contains(&q)))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if !db.is_empty() {
+            rows.push(HostSelectRow::DbHeader { count: db.len() });
+            let base = self.db_selection_base();
+            rows.extend(db.into_iter().map(|target| HostSelectRow::Db {
+                target,
+                selection: base + target,
+            }));
+        }
         rows
     }
 
@@ -3477,12 +3544,19 @@ impl App {
         // A network device (#717) connects the same way.
         let net = idx
             .checked_sub(self.net_selection_base())
+            .filter(|_| idx < self.db_selection_base())
             .and_then(|i| self.net_targets.get(i));
+        // So does a database (#724).
+        let db = idx
+            .checked_sub(self.db_selection_base())
+            .and_then(|i| self.db_targets.get(i));
         let tags = if idx == 0 {
             Vec::new()
         } else if let Some(target) = winrm {
             target.tags.clone()
         } else if let Some(target) = net {
+            target.tags.clone()
+        } else if let Some(target) = db {
             target.tags.clone()
         } else {
             self.ssh_targets
@@ -3495,6 +3569,8 @@ impl App {
         } else if let Some(target) = winrm {
             format!("~{}", target.name)
         } else if let Some(target) = net {
+            format!("~{}", target.name)
+        } else if let Some(target) = db {
             format!("~{}", target.name)
         } else {
             match self.ssh_targets.get(idx - 1) {
@@ -3588,7 +3664,10 @@ impl App {
     /// drop the device state and queue its session for release (#717
     /// review). The runner closes it with the next loop.
     fn leave_net_for_kube(&mut self, sid: SessionId) {
-        if self.net.take().is_some() {
+        // A database tab (#724) likewise closes its connection.
+        let left_net = self.net.take().is_some();
+        let left_db = self.db.take().is_some();
+        if left_net || left_db {
             self.pending_net_releases.push(sid);
             self.executor_detached = true;
         }
@@ -3768,6 +3847,10 @@ impl App {
         }
         if self.in_net_tab() {
             self.refuse_net_action(net_tab::NET_PANELS_REFUSAL);
+            return;
+        }
+        if self.in_db_tab() {
+            self.refuse_db_action(db_tab::DB_PANELS_REFUSAL);
             return;
         }
         use crate::file_panels::{FilePanels, PanelSource, Side};
@@ -4156,6 +4239,19 @@ impl App {
         // A target gone from the config leaves the tab on no remote host:
         // the restored conversation must not continue on the previous one
         // (review of #711).
+        // A database tab likewise reconnects by name (#724).
+        if let Some(name) = session.db.as_deref() {
+            if self.db_targets.iter().any(|t| t.name == name) {
+                self.connect_db_by_name(name);
+            } else {
+                self.push_error(format!(
+                    "database target '{name}' from the saved session is not configured in \
+                     [[db_targets]]; the tab switches to local"
+                ));
+                self.leave_remote_for_local();
+            }
+            return;
+        }
         // A network tab likewise reconnects by name (#717).
         if let Some(name) = session.net.as_deref() {
             if self.net_targets.iter().any(|t| t.name == name) {
@@ -4228,7 +4324,11 @@ impl App {
             // is swapped out and its shell deleted (review of #711).
             // The same after a tab left a device for a cluster: its executor
             // was detached and refuses commands (#717 review).
-            if self.winrm.is_some() || self.net.is_some() || self.executor_detached {
+            if self.winrm.is_some()
+                || self.net.is_some()
+                || self.db.is_some()
+                || self.executor_detached
+            {
                 self.leave_remote_for_local();
             }
         }
@@ -4445,6 +4545,9 @@ impl App {
         let session = &self.sessions[idx];
         match &session.fleet {
             Some(op) => fleet_export_dir_name(op.group_name()),
+            // A database tab (#724) exports under its target's name: it has
+            // no `ssh_info`, but it is not the local machine.
+            None if session.db.is_some() => sanitize_dir_segment(&session.target_name),
             None => export_dir_name(&session.target_name, &session.ssh_info),
         }
     }
@@ -5703,6 +5806,10 @@ impl App {
                         self.refuse_net_action(net_tab::NET_TERMINAL_REFUSAL);
                         return;
                     }
+                    if self.in_db_tab() {
+                        self.refuse_db_action(db_tab::DB_TERMINAL_REFUSAL);
+                        return;
+                    }
                     if self.in_pod_tab() && self.pod_agent_target().is_none() {
                         self.push_message(ChatBlock::System(format!(
                             "Под {} ещё подключается: терминал откроется после подключения.",
@@ -6518,6 +6625,8 @@ impl App {
                     self.refuse_winrm_action(winrm_tab::WINRM_TERMINAL_REFUSAL);
                 } else if self.in_net_tab() {
                     self.refuse_net_action(net_tab::NET_TERMINAL_REFUSAL);
+                } else if self.in_db_tab() {
+                    self.refuse_db_action(db_tab::DB_TERMINAL_REFUSAL);
                 } else if self.in_fleet() {
                     self.fleet_refusal(FleetRefusal::Terminal);
                 } else if self.connecting.is_some() {
@@ -7381,9 +7490,11 @@ impl App {
                     // session export, like a cluster write.
                     self.push_message(ChatBlock::System(trace));
                 }
-                filar_agent::AgentEvent::SqlClassified { trace, .. } => {
+                filar_agent::AgentEvent::SqlClassified { proposal_id, trace, .. } => {
                     // The SQL gate's verdict on a query (#722): in the feed
-                    // and the session export, before the confirmation window.
+                    // and the session export, before the confirmation window,
+                    // which repeats it next to the SQL (#724).
+                    self.sql_gate_trace = Some((proposal_id, trace.clone()));
                     self.push_message(ChatBlock::System(trace));
                 }
                 filar_agent::AgentEvent::CommandFinished {
@@ -7673,6 +7784,18 @@ impl App {
                     .filter(|(cmd, _, _)| *cmd == command)
                     .and(self.pending_proposal_id);
                 pending.explanation = self.with_fleet_radius(pending.explanation);
+                // A database query (#724): the gate's class, target and tags
+                // stand in the window next to the SQL — only in the window of
+                // the proposal the trace belongs to (#724 review).
+                if let Some((pid, trace)) = self.sql_gate_trace.take() {
+                    if pending.proposal_id == Some(pid) {
+                        pending.explanation = if pending.explanation.is_empty() {
+                            trace
+                        } else {
+                            format!("{}\n\n{trace}", pending.explanation)
+                        };
+                    }
+                }
                 pending.chat_password = self.contains_chat_password(&pending.command);
                 self.pending_confirm = Some(pending);
                 self.mode = AppMode::Confirming;
@@ -16820,6 +16943,7 @@ mod tests {
             fleet_group: None,
             winrm: None,
             net: None,
+            db: None,
         }];
         app.session_select_visible = true;
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -16864,6 +16988,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         };
         app.apply_loaded_session(session);
         assert!(app
@@ -16926,6 +17051,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         };
         app.apply_loaded_session(session);
 
@@ -16972,6 +17098,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         };
         app.apply_loaded_session(session);
         assert_eq!(
@@ -17015,6 +17142,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         };
         app.apply_loaded_session(session);
         assert!(
@@ -17060,6 +17188,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         };
         app.apply_loaded_session(session);
         assert!(
@@ -17102,6 +17231,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         };
         app.apply_loaded_session(session);
         assert!(
@@ -17148,6 +17278,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         };
         app.apply_loaded_session(session);
         // Matching target → routed through the Ctrl+O connect path (password
@@ -17200,6 +17331,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         };
         app.apply_loaded_session(session);
         assert_eq!(app.llm_profile.as_deref(), Some("glm"));
@@ -17508,6 +17640,7 @@ mod tests {
             kube: None,
             winrm: None,
             net: None,
+            db: None,
         }
     }
 

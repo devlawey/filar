@@ -235,6 +235,7 @@ fn row_line(app: &App, row: &HostSelectRow, glyphs: &Glyphs) -> Line<'static> {
                     && app.kube.is_none()
                     && app.winrm.is_none()
                     && app.net.is_none()
+                    && app.db.is_none()
                     && !app.in_fleet(),
             ),
             Span::raw(" "),
@@ -382,6 +383,41 @@ fn row_line(app: &App, row: &HostSelectRow, glyphs: &Glyphs) -> Line<'static> {
                 ),
                 Span::raw("  "),
                 Span::styled(crate::app::net_tab::net_info(t), app.theme.muted()),
+            ];
+            for tag in &t.tags {
+                spans.push(Span::styled(format!("  #{}", tag), app.theme.dim()));
+            }
+            Line::from(spans)
+        }
+        HostSelectRow::DbHeader { count } => Line::from(vec![
+            Span::raw(format!(" {}{} ", glyphs.separator, glyphs.separator)),
+            Span::styled(
+                format!("databases ({count})"),
+                Style::default()
+                    .fg(app.theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        HostSelectRow::Db { target, selection } => {
+            let Some(t) = app.db_targets.get(*target) else {
+                return Line::default();
+            };
+            let is_current = app
+                .db
+                .as_ref()
+                .is_some_and(|active| active.target.name == t.name);
+            let mut spans = vec![
+                cursor_span(app, glyphs, *selection),
+                current_span(glyphs, is_current),
+                Span::raw(" "),
+                Span::styled(
+                    t.name.clone(),
+                    Style::default()
+                        .fg(app.theme.fg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(crate::app::db_tab::db_info(t), app.theme.muted()),
             ];
             for tag in &t.tags {
                 spans.push(Span::styled(format!("  #{}", tag), app.theme.dim()));

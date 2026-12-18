@@ -406,9 +406,18 @@ let decision = v.decision(CommandConfirmMode::Never); // NeedsConfirmation
   engine, database and tags. On such a target `$FILAR_SECRET_N`
   substitution, `read_file`, `list_dir` and background jobs are off. The
   system prompt is not changed by `sql_target`.
+- **DBA mode (#724).** `AgentBuilder::db_mode(SqlTarget)` = the DBA system
+  prompt for the engine (read-only first, `EXPLAIN` before heavy queries,
+  `LIMIT`, `pg_catalog.`-qualified functions on PostgreSQL, one statement
+  per call, no shell) + `sql_target`. `sql_gate::leaves_transaction_open(engine,
+  sql)` tells a query that would leave `BEGIN` open; a front end should
+  refuse it, since each call stands alone. `filar_core::is_read_only_db_target`
+  applies read-only host groups to a database. The filar TUI runs reads on a
+  read-only connection and confirmed writes on a separate writable one
+  (`filar_tui::db_exec::DbRoutingExecutor`).
 - **Upgrading.** `ArbiterContext` literals need `database: None`; exhaustive
-  matches on `AgentEvent` need a `SqlClassified` arm. `CommandExecutor` and
-  `LlmClient` are unchanged.
+  matches on `AgentEvent` need a `SqlClassified` arm; `Session` literals need
+  `db` (#724). `CommandExecutor` and `LlmClient` are unchanged.
 
 ## WinRM — `WinrmExecutor` (#708)
 

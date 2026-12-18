@@ -408,6 +408,10 @@ pub struct LaunchConfig {
     /// entry in `config.toml`. Only the name crosses the handoff.
     #[serde(default)]
     pub net: Option<String>,
+    /// Database tab to open (#724): the name of a `[[db_targets]]` entry in
+    /// `config.toml`. Only the name crosses the handoff.
+    #[serde(default)]
+    pub db: Option<String>,
     /// Model name (e.g. `"deepseek-chat"`).
     pub model: String,
     /// API base URL.
@@ -3126,6 +3130,11 @@ struct LauncherApp {
     selected_net: Option<usize>,
     /// Network devices from `config.toml` (#717), listed read-only.
     net_targets: Vec<filar_core::NetTarget>,
+    /// Selected `[[db_targets]]` entry (#724). While set, no other target
+    /// selection applies.
+    selected_db: Option<usize>,
+    /// Databases from `config.toml` (#724), listed read-only.
+    db_targets: Vec<filar_core::DbTarget>,
     ssh_slots: Vec<SshSlot>,
     kube_slots: Vec<KubeSlot>,
     next_kube_slot_id: u64,
@@ -3429,6 +3438,19 @@ impl LauncherApp {
         // (review of #711); a saved tab selects its own target again.
         self.selected_winrm = None;
         self.selected_net = None;
+        self.selected_db = None;
+        if let Some(name) = meta.db.as_deref() {
+            match self.db_targets.iter().position(|t| t.name == name) {
+                Some(i) => {
+                    self.set_target_selection(0, None, None);
+                    self.selected_db = Some(i);
+                    self.clear_error();
+                }
+                None => self.set_other_error(format!(
+                    "Database target '{name}' from this session is not in config.toml. Select a target manually."
+                )),
+            }
+        }
         if let Some(name) = meta.net.as_deref() {
             match self.net_targets.iter().position(|t| t.name == name) {
                 Some(i) => {
@@ -3461,10 +3483,15 @@ impl LauncherApp {
         let mut winrm_mode = self.selected_winrm;
         let before = (self.target_mode, self.selected_kube, self.selected_winrm);
         let mut net_mode = self.selected_net;
+        let mut db_mode = self.selected_db;
         let mut local_clicked = false;
         if ui
             .radio(
-                kube_mode.is_none() && mode == 0 && winrm_mode.is_none() && net_mode.is_none(),
+                kube_mode.is_none()
+                    && mode == 0
+                    && winrm_mode.is_none()
+                    && net_mode.is_none()
+                    && db_mode.is_none(),
                 "Local",
             )
             .clicked()
@@ -3689,16 +3716,57 @@ impl LauncherApp {
                 );
             });
         }
-        if net_clicked {
+
+        // Databases (#724): picked here, edited in config.toml.
+        ui.label(format!("Databases ({}):", self.db_targets.len()));
+        if self.db_targets.is_empty() {
+            ui.label(egui::RichText::new("  (add [[db_targets]] to config.toml)").weak());
+        }
+        let mut db_clicked = false;
+        for (i, target) in self.db_targets.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if ui.radio(db_mode == Some(i), "").clicked() {
+                    db_mode = Some(i);
+                    db_clicked = true;
+                }
+                ui.label(target.name.as_str());
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}@{}:{}/{} via {} ({})",
+                        target.user,
+                        target.host,
+                        target.port,
+                        target.database.as_deref().unwrap_or("-"),
+                        target.ssh_target,
+                        target.engine.as_str()
+                    ))
+                    .weak(),
+                );
+            });
+        }
+        if db_clicked {
             self.set_target_selection(0, None, None);
+            self.selected_net = None;
+            self.selected_db = db_mode.filter(|i| *i < self.db_targets.len());
+        } else if net_clicked {
+            self.set_target_selection(0, None, None);
+            self.selected_db = None;
             self.selected_net = net_mode.filter(|i| *i < self.net_targets.len());
         } else {
             let changed = (mode, kube_mode, winrm_mode) != before;
             self.set_target_selection(mode, kube_mode, winrm_mode);
             if changed || local_clicked {
                 self.selected_net = None;
+                self.selected_db = None;
             }
         }
+    }
+
+    /// Name of the selected database target (#724), if any.
+    fn selected_db_name(&self) -> Option<String> {
+        self.selected_db
+            .and_then(|i| self.db_targets.get(i))
+            .map(|target| target.name.clone())
     }
 
     /// Name of the selected network target (#717), if any.
@@ -5969,6 +6037,10 @@ impl LauncherApp {
         if let Some(name) = &net {
             target = name.clone();
         }
+        let db = self.selected_db_name();
+        if let Some(name) = &db {
+            target = name.clone();
+        }
 
         let settings = Settings {
             model: p.model.clone(), api_base_url: p.api_base_url.clone(),
@@ -6097,6 +6169,7 @@ impl LauncherApp {
             kube_clusters: Some(kube_clusters),
             winrm,
             net,
+            db,
             model: p.model.clone(), api_base_url: p.api_base_url.clone(),
             api_key: sanitize_secret_clipboard(&p.api_key), session_id,
             temperature: p.temperature.clone(), extra_body: p.extra_body.clone(),
@@ -6362,6 +6435,8 @@ pub fn run_launcher(config: &Config) {
         winrm_targets: config.winrm_targets.clone(),
         selected_net: None,
         net_targets: config.net_targets.clone(),
+        selected_db: None,
+        db_targets: config.db_targets.clone(),
         ssh_slots,
         kube_slots,
         next_kube_slot_id,
@@ -6476,7 +6551,7 @@ mod tests {
 
     #[test]
     fn launch_config_serialization_excludes_secrets() {
-        let cfg = LaunchConfig { winrm: None, net: None,
+        let cfg = LaunchConfig { winrm: None, net: None, db: None,
             target: "ssh".into(),
             ssh: Some(SshConnection {
                 host: "10.0.0.5".into(),
@@ -6545,7 +6620,7 @@ mod tests {
             default_namespace: Some("shop".into()),
             ..filar_core::KubeCluster::default()
         };
-        let cfg = LaunchConfig { winrm: None, net: None,
+        let cfg = LaunchConfig { winrm: None, net: None, db: None,
             target: "prod-eu".into(),
             ssh: None,
             kube: Some(filar_core::KubeSessionSnapshot {
@@ -6667,7 +6742,7 @@ mod tests {
         // Regression: SshAuth::Password { password: None } must NOT emit a
         // `"password":` key, otherwise load_pending_launch() mistakes the file
         // for an old-format plaintext-secret payload and deletes it (#258).
-        let cfg = LaunchConfig { winrm: None, net: None,
+        let cfg = LaunchConfig { winrm: None, net: None, db: None,
             target: "ssh".into(),
             ssh: None,
             kube: None,
@@ -6772,7 +6847,7 @@ mod tests {
     fn pending_launch_carries_max_tokens_and_top_p_to_the_tui() {
         // The handoff file is what the TUI actually reads (#255), so the
         // values have to arrive there, not only in settings.json.
-        let cfg = LaunchConfig { winrm: None, net: None,
+        let cfg = LaunchConfig { winrm: None, net: None, db: None,
             target: "local".into(),
             ssh: None,
             kube: None,
@@ -7025,7 +7100,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_config_round_trips_arbiter_profile() {        let cfg = LaunchConfig { winrm: None, net: None,
+    fn launch_config_round_trips_arbiter_profile() {        let cfg = LaunchConfig { winrm: None, net: None, db: None,
             target: "local".into(),
             ssh: None,
             kube: None,
@@ -7728,6 +7803,7 @@ mod tests {
             fleet_group: None,
             winrm: None,
             net: None,
+            db: None,
         }
     }
 
@@ -7740,6 +7816,8 @@ mod tests {
             winrm_targets: Vec::new(),
             selected_net: None,
             net_targets: Vec::new(),
+            selected_db: None,
+            db_targets: Vec::new(),
             sessions: vec![meta],
             selected_session: None,
             target_mode: 0,
@@ -9339,6 +9417,32 @@ host_key_policy = \"strict\"
     }
 
     #[test]
+    fn saved_database_session_selects_its_database_alone() {
+        let mut app = make_app(make_meta(None, None, None, None));
+        app.db_targets = vec![filar_core::DbTarget::new(
+            "shop-db",
+            filar_core::DbEngine::Postgres,
+            "db.internal",
+            "reader",
+            "bastion",
+        )];
+        app.selected_net = Some(0);
+        app.sessions[0].db = Some("shop-db".into());
+        app.on_session_selected(0);
+        assert_eq!(app.selected_db_name().as_deref(), Some("shop-db"));
+        assert_eq!(app.selected_net, None);
+        assert_eq!(app.target_mode, 0);
+        assert_eq!(app.selected_kube, None);
+        assert_eq!(app.selected_winrm, None);
+        app.sessions[0].db = None;
+        app.on_session_selected(0);
+        assert_eq!(app.selected_db, None);
+        app.sessions[0].db = Some("gone".into());
+        app.on_session_selected(0);
+        assert_eq!(app.selected_db, None);
+    }
+
+    #[test]
     fn saved_network_session_selects_its_device_alone() {
         let mut app = make_app(make_meta(None, None, None, None));
         app.net_targets = vec![filar_core::NetTarget::new(
@@ -9384,7 +9488,7 @@ host_key_policy = \"strict\"
 
     #[test]
     fn launch_config_without_winrm_field_still_loads() {
-        let cfg = LaunchConfig { winrm: Some("dc01".into()), net: None,
+        let cfg = LaunchConfig { winrm: Some("dc01".into()), net: None, db: None,
             target: "dc01".into(), ssh: None, kube: None, kube_clusters: None,
             model: String::new(), api_base_url: String::new(), api_key: String::new(),
             session_id: None, temperature: String::new(), extra_body: String::new(),
@@ -9500,7 +9604,7 @@ host_key_policy = \"strict\"
         })
         .unwrap();
         assert!(toml_text.contains("[risk_scorer]") && !toml_text.contains("SECRET"), "{toml_text}");
-        let launch = LaunchConfig { winrm: None, net: None,
+        let launch = LaunchConfig { winrm: None, net: None, db: None,
             target: "local".into(),
             ssh: None,
             kube: None,
@@ -9621,7 +9725,7 @@ host_key_policy = \"strict\"
         };
         let toml_text = toml::to_string_pretty(&config).unwrap();
         assert!(toml_text.contains("[[log_sources]]") && !toml_text.contains("SECRET-LOG-KEY"), "{toml_text}");
-        let launch = LaunchConfig { winrm: None, net: None,
+        let launch = LaunchConfig { winrm: None, net: None, db: None,
             target: "local".into(),
             ssh: None,
             kube: None,
@@ -9944,7 +10048,7 @@ host_key_policy = \"strict\"
     #[test]
     fn pending_launch_carries_the_secret_provider_choice_without_secrets() {
         let choice = secret_draft().to_launch().unwrap();
-        let launch = LaunchConfig { winrm: None, net: None,
+        let launch = LaunchConfig { winrm: None, net: None, db: None,
             target: "local".into(),
             ssh: None,
             kube: None,
@@ -10194,7 +10298,7 @@ host_key_policy = \"strict\"
         assert!(text.contains("[audit]"), "{text}");
         assert!(text.contains("enabled = true"), "{text}");
 
-        let launch = LaunchConfig { winrm: None, net: None,
+        let launch = LaunchConfig { winrm: None, net: None, db: None,
             target: "local".into(),
             ssh: None, kube: None, kube_clusters: None,
             model: "m".into(), api_base_url: String::new(), api_key: String::new(),

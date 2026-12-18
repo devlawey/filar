@@ -107,7 +107,7 @@ pub use runbook_replay::{
     FLEET_RUNBOOK_MARKER, MAX_REPLAY_RUNBOOK_BYTES, REPLAY_PLAN_SYSTEM_PROMPT, SECRET_PLACEHOLDER,
 };
 pub use security::{CliConfirmer, CommandConfirmer, ConfirmDecision};
-pub use sql_gate::{classify_sql, SqlClass, SqlTarget, SqlVerdict};
+pub use sql_gate::{classify_sql, leaves_transaction_open, SqlClass, SqlTarget, SqlVerdict};
 pub use tools::{tool_definitions, ToolKind};
 
 use filar_core::Result;

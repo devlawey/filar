@@ -471,6 +471,59 @@ fn net_segment_with(
     }
 }
 
+/// Status-bar target of a database tab (#724): name, engine, database,
+/// user and the read-only mode (a read-only host group), then the tags.
+/// Only the `user@database` part is shortened (to a quarter of the bar).
+fn db_segment(
+    db: &crate::app::DbTabState,
+    tags: Option<&str>,
+    glyphs: &Glyphs,
+    bar_width: usize,
+) -> String {
+    let dot = glyphs.middle_dot;
+    let target = &db.target;
+    let database = target.database.as_deref().unwrap_or("-");
+    let who = kube_component(&format!("{}@{database}", target.user), (bar_width / 4).max(12), glyphs);
+    let engine = crate::app::db_tab::engine_label(target.engine);
+    let mode = if db.read_only { "read-only" } else { "reads read-only" };
+    let mut out = format!("{} {dot} {engine} {dot} {who} {dot} {mode}", target.name);
+    if let Some(tags) = tags {
+        out.push(' ');
+        out.push_str(tags);
+    }
+    out
+}
+
+/// [`db_segment`] within `budget` cells (#724 review): the `user@database`
+/// part goes first, then the engine, and a name that still does not fit is
+/// cut — the confirmation mode keeps its place on the bar.
+fn db_segment_fit(
+    db: &crate::app::DbTabState,
+    tags: Option<&str>,
+    glyphs: &Glyphs,
+    budget: usize,
+) -> String {
+    let width = |s: &str| unicode_width::UnicodeWidthStr::width(s);
+    let dot = glyphs.middle_dot;
+    let target = &db.target;
+    let mode = if db.read_only { "read-only" } else { "reads read-only" };
+    let engine = crate::app::db_tab::engine_label(target.engine);
+    let tail = tags.map(|t| format!(" {t}")).unwrap_or_default();
+    let full = db_segment(db, tags, glyphs, budget * 4);
+    if width(&full) <= budget {
+        return full;
+    }
+    let no_who = format!("{} {dot} {engine} {dot} {mode}{tail}", target.name);
+    if width(&no_who) <= budget {
+        return no_who;
+    }
+    let bare = format!("{} {dot} {mode}", target.name);
+    if width(&bare) <= budget {
+        return bare;
+    }
+    kube_component(&bare, budget.max(4), glyphs)
+}
+
 /// Cells the rest of the status bar needs next to a network tab's target
 /// segment: `filar `, the mode, the confirmation mode, separators and the
 /// context indicator (#717 review).
@@ -591,6 +644,7 @@ pub(crate) fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
                 .map(|kube| kube_segment(kube, None, glyphs))
                 .or_else(|| app.winrm.as_ref().map(|w| winrm_segment(w, None, glyphs, available)))
                 .or_else(|| app.net.as_ref().map(|n| net_segment(n, None, glyphs, available)))
+                .or_else(|| app.db.as_ref().map(|d| db_segment(d, None, glyphs, available)))
                 .unwrap_or_else(|| app.status_target()),
             None,
         ),
@@ -777,6 +831,7 @@ pub(crate) fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
             .map(|kube| kube_segment(kube, Some(t), glyphs))
             .or_else(|| app.winrm.as_ref().map(|w| winrm_segment(w, Some(t), glyphs, available)))
             .or_else(|| app.net.as_ref().map(|n| net_segment(n, Some(t), glyphs, available)))
+            .or_else(|| app.db.as_ref().map(|d| db_segment(d, Some(t), glyphs, available)))
             .unwrap_or_else(|| app.status_target_with_tags(Some(t))),
         _ => target,
     };
@@ -837,6 +892,15 @@ pub(crate) fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
             let plain = net_segment_with(net, tags_segment.as_deref(), glyphs, available, false);
             left_len = left_len - width(spans[target_span].content.as_ref()) + width(&plain);
             spans[target_span] = Span::styled(plain, app.theme.user_style());
+        }
+        // A database tab (#724 review): its segment shrinks to the room
+        // the rest of the line leaves.
+        if let Some(db) = app.db.as_ref() {
+            let current = width(spans[target_span].content.as_ref());
+            let others = left_len - current + right_len + toast_len;
+            let fitted = db_segment_fit(db, tags_segment.as_deref(), glyphs, available.saturating_sub(others));
+            left_len = others - right_len - toast_len + width(&fitted);
+            spans[target_span] = Span::styled(fitted, app.theme.user_style());
         }
     }
     // Space for the right side is reserved before the padding is computed —
@@ -1260,6 +1324,48 @@ mod tests {
             !row.contains('$'),
             "absent cost must omit $ amount, got: {row}"
         );
+    }
+
+    #[test]
+    fn status_bar_db_shows_engine_database_user_and_mode() {
+        let mut app = App::new("shop-db".into(), CommandConfirmMode::Always);
+        let mut target = filar_core::DbTarget::new(
+            "shop-db",
+            filar_core::DbEngine::Postgres,
+            "db.internal",
+            "reader",
+            "bastion",
+        );
+        target.database = Some("shop".into());
+        target.tags = vec!["prod".into()];
+        app.db = Some(crate::app::DbTabState::new(target.clone(), true));
+        let row = render_status_row(&mut app, 160);
+        assert!(row.contains("shop-db"), "{row}");
+        assert!(row.contains("PostgreSQL"), "{row}");
+        assert!(row.contains("reader@shop"), "{row}");
+        assert!(row.contains("read-only"), "{row}");
+        assert!(!row.contains("reads read-only"), "{row}");
+        assert!(row.contains("[prod]"), "{row}");
+        app.db = Some(crate::app::DbTabState::new(target, false));
+        let row = render_status_row(&mut app, 160);
+        assert!(row.contains("reads read-only"), "{row}");
+        assert!(row.trim_end().ends_with(" Always"), "confirm mode stays: {row}");
+        // A long identity at 80 columns (#724 review): it gives way, the
+        // confirmation mode stays visible.
+        let mut long = filar_core::DbTarget::new(
+            "production-shop-db",
+            filar_core::DbEngine::Postgres,
+            "db.internal",
+            "application_reader",
+            "bastion",
+        );
+        long.database = Some("shop".into());
+        app.db = Some(crate::app::DbTabState::new(long, false));
+        for width in [80, 60] {
+            let row = render_status_row(&mut app, width);
+            assert!(row.trim_end().ends_with(" Always"), "{width}: {row}");
+            assert!(row.contains("production-shop-db") || row.contains("production"), "{width}: {row}");
+        }
     }
 
     #[test]
