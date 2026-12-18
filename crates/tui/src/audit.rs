@@ -641,12 +641,30 @@ fn bound_confirmation(text: &str) -> String {
     }
 }
 
-/// Bound an explanation: a SQL gate trace (#722) at its end is cut on its
-/// own, so a long explanation cannot push the trace past the field limit.
+/// Longest SQL gate trace kept in an explanation, in characters.
+const MAX_SQL_TRACE_CHARS: usize = 512;
+
+/// Cut `text` to at most `max` characters, the cut marked by `…`.
+fn cut_to(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{kept}…")
+}
+
+/// Bound an explanation: a SQL gate trace (#722) at its end is kept, cut to
+/// [`MAX_SQL_TRACE_CHARS`], and the explanation before it gets the rest of
+/// the field budget, so a long explanation cannot push the trace out and
+/// the field stays within [`MAX_AUDIT_FIELD_CHARS`].
 fn bound_explanation(text: &str) -> String {
     let marker = format!("\n{}", filar_agent::sql_gate::SQL_TRACE_PREFIX);
     match text.rsplit_once(marker.as_str()) {
-        Some((head, trace)) => format!("{}{marker}{}", bound_confirmation(head), bound_chars(trace)),
+        Some((head, trace)) => {
+            let tail = format!("{marker}{}", cut_to(trace, MAX_SQL_TRACE_CHARS));
+            let room = MAX_AUDIT_FIELD_CHARS.saturating_sub(tail.chars().count());
+            format!("{}{tail}", cut_to(head, room))
+        }
         None => bound_confirmation(text),
     }
 }
@@ -2253,7 +2271,11 @@ mod tests {
         let text = format!("{long}\nSQL-гейт: деструктив (DROP)");
         let bounded = bound_explanation(&text);
         assert!(bounded.ends_with("\nSQL-гейт: деструктив (DROP)"), "{}", &bounded[bounded.len() - 80..]);
-        assert!(bounded.chars().count() < text.chars().count());
+        assert!(bounded.chars().count() <= MAX_AUDIT_FIELD_CHARS);
+        let huge_trace = format!("why\nSQL-гейт: {}", "y".repeat(MAX_AUDIT_FIELD_CHARS * 2));
+        let bounded = bound_explanation(&huge_trace);
+        assert!(bounded.chars().count() <= MAX_AUDIT_FIELD_CHARS);
+        assert!(bounded.starts_with("why\nSQL-гейт: "));
         assert_eq!(bound_explanation("short"), "short");
     }
 
