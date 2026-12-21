@@ -279,7 +279,8 @@ pub(crate) fn sanitize_output(s: &str) -> String {
 /// the result holds `\n` between the command's lines (a heredoc stays a
 /// heredoc) and no other control character:
 ///
-/// - `\r\n` and a lone `\r` both end a line; trailing line ends are dropped;
+/// - `\r\n` ends a line like `\n`; trailing line ends are dropped; a lone
+///   `\r` is not a line end for the shell and is shown as `^M` (#799 review);
 /// - `\t` is expanded to spaces at [`TAB_STOP`] boundaries of its line;
 /// - every other C0 control and DEL is shown in caret notation (`^[`, `^?`),
 ///   a C1 control as `\x9b`, so an escape sequence is visible as text rather
@@ -290,7 +291,7 @@ pub(crate) fn sanitize_output(s: &str) -> String {
 /// backend then leaves stale glyphs on screen until a resize. Display only —
 /// the executor, the audit journal, exports and the model get the original.
 pub(crate) fn display_command(s: &str) -> String {
-    let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = s.replace("\r\n", "\n");
     // A trailing newline adds no line a reader can see.
     let normalized = normalized.trim_end_matches('\n');
     let mut out = String::with_capacity(normalized.len());
@@ -784,7 +785,7 @@ mod tests {
     fn display_command_keeps_lines_and_shows_no_raw_controls() {
         // #799
         assert_eq!(display_command("uname -r"), "uname -r");
-        assert_eq!(display_command("a\r\nb\rc\n"), "a\nb\nc");
+        assert_eq!(display_command("a\r\nb\rc\n"), "a\nb^Mc");
         assert_eq!(display_command("x\ty\n\tz"), "x       y\n        z");
         assert_eq!(display_command("echo \x1b[31mred"), "echo ^[[31mred");
         assert_eq!(display_command("a\u{7f}b\u{9b}c\u{0}"), "a^?b\\x9bc^@");
