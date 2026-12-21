@@ -65,7 +65,18 @@ pub(crate) fn window_lines(app: &App, run: &ReplayRun, room: usize) -> Vec<Line<
     let bold = Style::default()
         .fg(app.theme.fg)
         .add_modifier(Modifier::BOLD);
-    let mut tail = tail_lines(app, run);
+    let mut tail = tail_lines(app, run, usize::MAX);
+    // A long multi-line command must not push the keys out of the window
+    // (#799 review): it gives up rows first, down to one and a "more" mark.
+    // The checklist needs up to three rows: a step and its two marks.
+    let checklist_min = run.plan.steps.len().min(3);
+    let over = (1 + tail.len() + checklist_min).saturating_sub(room);
+    if over > 0 {
+        let cmd_rows = current_command_lines(run);
+        if cmd_rows > 1 {
+            tail = tail_lines(app, run, cmd_rows.saturating_sub(over).max(2));
+        }
+    }
     let mut out = vec![Line::from(vec![
         Span::styled(run.name.clone(), bold),
         Span::styled(format!("  · {}", run.target), muted),
@@ -111,8 +122,18 @@ pub(crate) fn window_lines(app: &App, run: &ReplayRun, room: usize) -> Vec<Line<
     out
 }
 
-/// The current step's state and the keys.
-fn tail_lines(app: &App, run: &ReplayRun) -> Vec<Line<'static>> {
+/// Lines of the current step's command as displayed (0 without one).
+fn current_command_lines(run: &ReplayRun) -> usize {
+    run.plan
+        .steps
+        .get(run.current.min(run.plan.steps.len().saturating_sub(1)))
+        .and_then(|step| step.command.as_deref())
+        .map_or(0, |cmd| crate::ui::text::display_command(cmd).split('\n').count())
+}
+
+/// The current step's state and the keys; the command takes at most
+/// `max_cmd_rows` rows, the last of them a "… N more lines" mark when cut.
+fn tail_lines(app: &App, run: &ReplayRun, max_cmd_rows: usize) -> Vec<Line<'static>> {
     let muted = app.theme.muted();
     let bold = Style::default()
         .fg(app.theme.fg)
@@ -136,10 +157,28 @@ fn tail_lines(app: &App, run: &ReplayRun) -> Vec<Line<'static>> {
                 app.theme.warning_fg(),
             )));
             if let Some(cmd) = &step.command {
-                out.push(Line::from(Span::styled(
-                    format!("  $ {cmd}"),
-                    app.theme.command_style(),
-                )));
+                // No raw `\n`/`\t` in a span (#799): each line of a
+                // multi-line command is its own row.
+                let shown = crate::ui::text::display_command(cmd);
+                let lines: Vec<&str> = shown.split('\n').collect();
+                let keep = if lines.len() > max_cmd_rows {
+                    max_cmd_rows.saturating_sub(1).max(1)
+                } else {
+                    lines.len()
+                };
+                for (i, l) in lines.iter().take(keep).enumerate() {
+                    let prefix = if i == 0 { "  $ " } else { "    " };
+                    out.push(Line::from(Span::styled(
+                        format!("{prefix}{l}"),
+                        app.theme.command_style(),
+                    )));
+                }
+                if keep < lines.len() {
+                    out.push(Line::from(Span::styled(
+                        format!("    … {} more lines — full command in the runbook", lines.len() - keep),
+                        muted,
+                    )));
+                }
             }
             out.push(Line::from(Span::styled(
                 "Enter/m done by hand · s skip · q stop · Esc hide",
@@ -258,6 +297,36 @@ mod tests {
         ] {
             assert!(s.contains(want), "{want:?}:\n{s}");
         }
+    }
+
+    #[test]
+    fn a_heredoc_operator_command_is_shown_by_lines_and_keeps_the_keys() {
+        // #799 review: each line of a multi-line command is its own `Line`
+        // with no `\n`/`\t` in a span; a command too long for the window
+        // gives up rows so the keys stay on screen.
+        let mut r = run(ReplayPhase::Operator);
+        let body: String = (1..=40).map(|i| format!("\tkey{i} = v;\n")).collect();
+        r.plan.steps[1].command = Some(format!("tee /etc/x << EOF\r\n{body}EOF"));
+        let app = app_with(r.clone());
+        let lines = window_lines(&app, &r, 60);
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(texts.iter().all(|t| !t.chars().any(|c| c.is_control())), "{texts:#?}");
+        assert!(texts.iter().any(|t| t == "  $ tee /etc/x << EOF"), "{texts:#?}");
+        assert!(texts.iter().any(|t| t.starts_with("            key2 = v;")), "{texts:#?}");
+        // A short screen: the command is cut with a mark, the keys stay.
+        let lines = window_lines(&app, &r, 15);
+        assert!(lines.len() <= 15, "{} rows", lines.len());
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(texts.iter().any(|t| t.contains("more lines")), "{texts:#?}");
+        assert!(texts.last().is_some_and(|t| t.contains("Enter/m done by hand")), "{texts:#?}");
+        let s = screen(&app);
+        assert!(s.contains("Enter/m done by hand"), "{s}");
     }
 
     #[test]

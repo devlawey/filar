@@ -192,9 +192,15 @@ pub(crate) fn body_lines(app: &App, preview: &ReplayPreview) -> Vec<Line<'static
         )));
         match &step.command {
             Some(cmd) => {
+                // A multi-line command keeps its lines, aligned under the
+                // first; no raw control character reaches a span (#799).
+                let shown = crate::ui::text::display_command(cmd);
+                let mut cmd_lines = shown.split('\n');
+                let first = cmd_lines.next().unwrap_or("").to_string();
+                let rest: Vec<String> = cmd_lines.map(|l| format!("     {l}")).collect();
                 let mut line = vec![
                     Span::styled("   $ ", muted),
-                    Span::styled(cmd.clone(), app.theme.command_style()),
+                    Span::styled(first, app.theme.command_style()),
                 ];
                 if let Some(rating) = &step.original_safety {
                     let style = if rating.contains('⛔') {
@@ -207,6 +213,9 @@ pub(crate) fn body_lines(app: &App, preview: &ReplayPreview) -> Vec<Line<'static
                     line.push(Span::styled(format!("  · in runbook: {rating}"), style));
                 }
                 out.push(Line::from(line));
+                for l in rest {
+                    out.push(Line::from(Span::styled(l, app.theme.command_style())));
+                }
             }
             None => out.push(Line::from(Span::styled(
                 "   (no command — done by hand)",
@@ -329,6 +338,24 @@ mod tests {
             notice: None,
         });
         app
+    }
+
+    #[test]
+    fn a_heredoc_step_command_is_shown_line_by_line() {
+        // #799 review: no raw `\n`/`\t` in a span; continuation lines align
+        // under the first.
+        let mut app = app_with_preview(CommandConfirmMode::Always);
+        let preview = app.replay_preview.as_mut().unwrap();
+        preview.plan.steps[0].command = Some("cat > /etc/x << EOF\r\n\tk = v;\nEOF".into());
+        let preview = app.replay_preview.clone().unwrap();
+        let texts: Vec<String> = body_lines(&app, &preview)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(texts.iter().all(|t| !t.chars().any(|c| c.is_control())), "{texts:#?}");
+        assert!(texts.iter().any(|t| t.starts_with("   $ cat > /etc/x << EOF")), "{texts:#?}");
+        assert!(texts.iter().any(|t| t == "             k = v;"), "{texts:#?}");
+        assert!(texts.iter().any(|t| t == "     EOF"), "{texts:#?}");
     }
 
     fn screen(app: &App, w: u16, h: u16) -> String {

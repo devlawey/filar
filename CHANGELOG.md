@@ -11,6 +11,10 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ## [Unreleased]
 
+### Fixed
+
+- Scrolling a session that ran a multi-line command (a heredoc, `\r\n` line ends, tabs) no longer leaves fragments of the command at the edges of the chat until a resize: the command block header, the confirmation window and the runbook/replay previews show each line of the command on its own row (the side panel shows the first line with `…`), with tabs expanded and other control characters in caret notation (`^[`, `^M`), instead of passing raw `\n`/`\t` to the terminal; a long multi-line command in the replay step window gives up rows with a "… N more lines" mark so the keys stay visible; the executor, the audit journal, exports and the model still get the original command ([#799](https://github.com/devlawey/filar/issues/799)).
+
 ## [3.6.0] - 2026-12-21
 
 ### Added

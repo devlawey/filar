@@ -499,9 +499,11 @@ fn render_tail(f: &mut Frame, app: &App, area: Rect, op: &Operation, host_idx: u
 
 /// First line of a (possibly multi-line) label.
 fn one_line(s: &str) -> String {
-    let first = s.lines().next().unwrap_or("");
+    // Tabs and control characters never reach a span (#799).
+    let shown = crate::ui::text::display_command(s);
+    let first = shown.lines().next().unwrap_or("");
     let cleaned = strip_emoji(first);
-    if s.lines().nth(1).is_some() {
+    if shown.lines().nth(1).is_some() {
         format!("{cleaned} …")
     } else {
         cleaned
@@ -539,7 +541,16 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
-    fn host(name: &str, state: HostOpState, exit: Option<i32>, tail: &str) -> OpHost {
+#[test]
+    fn one_line_keeps_text_after_a_carriage_return_and_marks_more_lines() {
+        // #799 review: a lone `\r` (a copy destination) is not a line end.
+        assert_eq!(one_line("/foo\rbar"), "/foo^Mbar");
+        assert_eq!(one_line("a\tb"), "a       b");
+        assert_eq!(one_line("cat << EOF\r\nx\nEOF"), "cat << EOF …");
+        assert_eq!(one_line("uptime\n"), "uptime");
+    }
+
+        fn host(name: &str, state: HostOpState, exit: Option<i32>, tail: &str) -> OpHost {
         OpHost { name: name.into(), state, exit_code: exit, tail: tail.into(), stale: false, settled: true }
     }
 

@@ -19,7 +19,8 @@ use unicode_width::UnicodeWidthStr;
 use filar_core::ChatBlock;
 
 use super::text::{
-    expand_tabs, render_markdown_line, sanitize_output, strip_emoji, wrap_text, MarkdownState,
+    display_command, expand_tabs, render_markdown_line, sanitize_output, strip_emoji, wrap_text,
+    MarkdownState,
 };
 use super::theme::Theme;
 use crate::app::SafetyLevel;
@@ -237,7 +238,13 @@ impl ChatLayoutCache {
                     let with_status = inner > indent + status_width;
                     let reserve = indent + if with_status { status_width } else { 0 };
                     let avail = inner.saturating_sub(reserve).max(1);
-                    let rows = wrap_words(command, avail);
+                    // A multi-line command (heredoc) keeps its lines as
+                    // header rows; raw `\n`/`\t` in a span desync the
+                    // physical screen (#799).
+                    let rows: Vec<String> = display_command(command)
+                        .split('\n')
+                        .flat_map(|line| wrap_words(line, avail))
+                        .collect();
                     let last = rows.len() - 1;
                     for (row_idx, row) in rows.into_iter().enumerate() {
                         let mut line = if row_idx == 0 && !compact {
@@ -886,6 +893,43 @@ mod tests {
             first_prefix_width,
             "continuation indent must align under the command: {indent:?}"
         );
+    }
+
+    #[test]
+    fn a_multi_line_command_keeps_its_lines_without_control_chars() {
+        // #799: header rows never carry `\n`, `\r`, `\t` or ESC, every row
+        // fits the width, and each line of the heredoc gets rows of its own,
+        // aligned under the command.
+        let theme = Theme::default_dark();
+        let mut cache = ChatLayoutCache::new();
+        let command = "cat > /tmp/x.conf << EOF\r\nbase {\n\tlog = on;\x1b[31m\n}\nEOF".to_string();
+        let msgs = vec![ChatBlock::Command {
+            command: command.clone(),
+            explanation: String::new(),
+            output: None,
+            approved: true,
+            tool: None,
+        }];
+        let width: usize = 60;
+        cache.rebuild(&msgs, width as u16, &theme, &HashSet::new(), 1);
+        let rows: Vec<String> = cache
+            .lines
+            .iter()
+            .filter(|l| l.region == LineRegion::Header)
+            .map(|l| l.line.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        for row in &rows {
+            assert!(!row.chars().any(|c| c.is_control()), "control char in {row:?}");
+            assert!(UnicodeWidthStr::width(row.as_str()) <= width, "too wide: {row:?}");
+        }
+        assert!(rows.len() >= 5, "one row per heredoc line at least: {rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("        log = on;^[[31m")), "{rows:#?}");
+        assert!(rows.last().is_some_and(|r| r.contains("EOF")), "{rows:#?}");
+        // The block itself is untouched: the executor runs the original.
+        match &msgs[0] {
+            ChatBlock::Command { command: c, .. } => assert_eq!(c, &command),
+            _ => unreachable!(),
+        }
     }
 
     #[test]

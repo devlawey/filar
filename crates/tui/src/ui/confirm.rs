@@ -80,6 +80,8 @@ pub(crate) fn render_confirm_modal(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         command.clone()
     };
+    // Lines stay lines; tabs and control characters never reach a span (#799).
+    let shown_command = crate::ui::text::display_command(&shown_command);
     let audit_verdict = confirm.audit_verdict.clone();
     let audit_reason = confirm.audit_reason.clone();
     let audit_model = confirm.audit_model.clone();
@@ -1416,6 +1418,38 @@ mod tests {
     fn pending(command: &str, destructive: bool) -> PendingConfirm {
         let (tx, _rx) = oneshot::channel();
         PendingConfirm::new(command.to_string(), "long command".into(), destructive, tx)
+    }
+
+    #[test]
+    fn a_heredoc_command_is_shown_line_by_line_without_control_chars() {
+        // #799: the dialog keeps the heredoc's lines, expands tabs, and no
+        // cell carries a control character; the pending command is untouched.
+        let command = "tee /etc/x.conf << EOF\r\nbase {\n\tlog = on;\n}\nEOF";
+        let mut app = App::new("local".into(), CommandConfirmMode::Always);
+        app.pending_confirm = Some(pending(command, false));
+        app.mode = AppMode::Confirming;
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        terminal
+            .draw(|f| {
+                let chat = Rect::new(0, 2, 80, 26);
+                app.chat_area = chat;
+                render_confirm_modal(f, &mut app, chat);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let mut rows = Vec::new();
+        for y in 0..30 {
+            let mut row = String::new();
+            for x in 0..80 {
+                let sym = buf[(x, y)].symbol();
+                assert!(!sym.chars().any(|c| c.is_control()), "control char {sym:?} at ({x},{y})");
+                row.push_str(sym);
+            }
+            rows.push(row);
+        }
+        assert!(rows.iter().any(|r| r.contains("$ tee /etc/x.conf << EOF")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("        log = on;")), "{rows:#?}");
+        assert_eq!(app.pending_confirm.as_ref().map(|p| p.command.as_str()), Some(command));
     }
 
     #[test]
