@@ -192,9 +192,15 @@ pub(crate) fn body_lines(app: &App, preview: &ReplayPreview) -> Vec<Line<'static
         )));
         match &step.command {
             Some(cmd) => {
+                // A multi-line command keeps its lines, aligned under the
+                // first; no raw control character reaches a span (#799).
+                let shown = crate::ui::text::display_command(cmd);
+                let mut cmd_lines = shown.split('\n');
+                let first = cmd_lines.next().unwrap_or("").to_string();
+                let rest: Vec<String> = cmd_lines.map(|l| format!("     {l}")).collect();
                 let mut line = vec![
                     Span::styled("   $ ", muted),
-                    Span::styled(cmd.clone(), app.theme.command_style()),
+                    Span::styled(first, app.theme.command_style()),
                 ];
                 if let Some(rating) = &step.original_safety {
                     let style = if rating.contains('⛔') {
@@ -207,6 +213,9 @@ pub(crate) fn body_lines(app: &App, preview: &ReplayPreview) -> Vec<Line<'static
                     line.push(Span::styled(format!("  · in runbook: {rating}"), style));
                 }
                 out.push(Line::from(line));
+                for l in rest {
+                    out.push(Line::from(Span::styled(l, app.theme.command_style())));
+                }
             }
             None => out.push(Line::from(Span::styled(
                 "   (no command — done by hand)",

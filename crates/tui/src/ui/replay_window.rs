@@ -136,10 +136,16 @@ fn tail_lines(app: &App, run: &ReplayRun) -> Vec<Line<'static>> {
                 app.theme.warning_fg(),
             )));
             if let Some(cmd) = &step.command {
-                out.push(Line::from(Span::styled(
-                    format!("  $ {cmd}"),
-                    app.theme.command_style(),
-                )));
+                // No raw `\n`/`\t` in a span (#799): each line of a
+                // multi-line command is its own row.
+                let shown = crate::ui::text::display_command(cmd);
+                for (i, l) in shown.split('\n').enumerate() {
+                    let prefix = if i == 0 { "  $ " } else { "    " };
+                    out.push(Line::from(Span::styled(
+                        format!("{prefix}{l}"),
+                        app.theme.command_style(),
+                    )));
+                }
             }
             out.push(Line::from(Span::styled(
                 "Enter/m done by hand · s skip · q stop · Esc hide",

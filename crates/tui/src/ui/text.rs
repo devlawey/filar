@@ -272,6 +272,51 @@ pub(crate) fn sanitize_output(s: &str) -> String {
     out
 }
 
+/// Make the text of a command safe to put on screen (#799).
+///
+/// A command is not output: it is what the user approves, so nothing in it
+/// may vanish or be replayed as cursor movement. Line structure is kept —
+/// the result holds `\n` between the command's lines (a heredoc stays a
+/// heredoc) and no other control character:
+///
+/// - `\r\n` and a lone `\r` both end a line; trailing line ends are dropped;
+/// - `\t` is expanded to spaces at [`TAB_STOP`] boundaries of its line;
+/// - every other C0 control and DEL is shown in caret notation (`^[`, `^?`),
+///   a C1 control as `\x9b`, so an escape sequence is visible as text rather
+///   than interpreted by the terminal or silently dropped.
+///
+/// ratatui writes span content verbatim: a raw `\n` or `\t` in a span moves
+/// the physical cursor while the buffer believes it did not, and the diff
+/// backend then leaves stale glyphs on screen until a resize. Display only —
+/// the executor, the audit journal, exports and the model get the original.
+pub(crate) fn display_command(s: &str) -> String {
+    let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+    // A trailing newline adds no line a reader can see.
+    let normalized = normalized.trim_end_matches('\n');
+    let mut out = String::with_capacity(normalized.len());
+    for (i, line) in normalized.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let mut visible = String::with_capacity(line.len());
+        for c in line.chars() {
+            let cp = c as u32;
+            match c {
+                '\t' => visible.push('\t'),
+                _ if cp < 0x20 => {
+                    visible.push('^');
+                    visible.push(char::from_u32(cp + 0x40).unwrap_or('?'));
+                }
+                '\u{7f}' => visible.push_str("^?"),
+                _ if (0x80..=0x9F).contains(&cp) => visible.push_str(&format!("\\x{cp:02x}")),
+                _ => visible.push(c),
+            }
+        }
+        out.push_str(&expand_tabs(&visible));
+    }
+    out
+}
+
 /// Conservative whitelist of renderable characters: ASCII, Cyrillic, Latin,
 /// punctuation, arrows, math and box drawing. Everything else is treated as
 /// unsupported by a legacy Windows console.
@@ -733,6 +778,19 @@ mod tests {
             assert_eq!(wrapped, vec![&text[..text.len() - 1], "a"], "{text:?}");
             assert_eq!(UnicodeWidthStr::width(wrapped[0].as_str()), 2, "{text:?}");
         }
+    }
+
+    #[test]
+    fn display_command_keeps_lines_and_shows_no_raw_controls() {
+        // #799
+        assert_eq!(display_command("uname -r"), "uname -r");
+        assert_eq!(display_command("a\r\nb\rc\n"), "a\nb\nc");
+        assert_eq!(display_command("x\ty\n\tz"), "x       y\n        z");
+        assert_eq!(display_command("echo \x1b[31mred"), "echo ^[[31mred");
+        assert_eq!(display_command("a\u{7f}b\u{9b}c\u{0}"), "a^?b\\x9bc^@");
+        let shown = display_command("cat << EOF\n\tk = v;\x08\nEOF\n\n");
+        assert!(!shown.chars().any(|c| c.is_control() && c != '\n'), "{shown:?}");
+        assert_eq!(shown.lines().count(), 3);
     }
 
     #[test]

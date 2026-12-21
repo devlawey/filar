@@ -493,6 +493,54 @@ mod tests {
     }
 
     #[test]
+    fn a_heredoc_command_leaves_no_control_chars_in_the_buffer() {
+        // #799: a heredoc command put raw `\n`/`\t` into the header span;
+        // the terminal moved its cursor on them and scrolling left stale
+        // heredoc fragments at the edges until a resize.
+        let mut app = App::new("local".into(), CommandConfirmMode::Allowlist);
+        let heredoc = "sudo tee /etc/redsocks.conf << CFGEOF\r\nbase {\n\tlog_debug = off;\n\tlog_info = on;\n}\nredsocks {\n\tlocal_port = 12345;\n}\nCFGEOF\n";
+        app.messages = vec![
+            ChatBlock::Command {
+                command: heredoc.into(),
+                explanation: String::new(),
+                output: Some("OK\n".into()),
+                approved: true,
+                tool: None,
+            },
+            ChatBlock::Agent("Перезапускаю".into()),
+        ];
+        app.message_rev = 1;
+        for scroll in [6, 0, 3] {
+            app.scroll = scroll;
+            let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+            terminal
+                .draw(|f| render_chat_history(f, &mut app, Rect::new(0, 0, 40, 10)))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            for y in 0..10 {
+                for x in 0..40 {
+                    let sym = buf[(x, y)].symbol();
+                    assert!(
+                        !sym.chars().any(|c| c.is_control()),
+                        "scroll {scroll}: control char {sym:?} at ({x},{y})"
+                    );
+                }
+            }
+        }
+        // The heredoc keeps its lines: the body is shown on rows of its own.
+        app.scroll = 0;
+        let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+        terminal
+            .draw(|f| render_chat_history(f, &mut app, Rect::new(0, 0, 40, 20)))
+            .unwrap();
+        let rows: Vec<String> = (0..20)
+            .map(|y| chat_row(terminal.backend().buffer(), y, 40))
+            .collect();
+        assert!(rows.iter().any(|r| r.contains("log_debug = off;")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.trim_end().ends_with("CFGEOF")), "{rows:#?}");
+    }
+
+    #[test]
     fn streamed_agent_text_is_shown_whole_at_every_delta() {
         // #683: a long streamed answer used to lose the tail of the phrase
         // mid-word until the stream finished. After every delta the visible

@@ -499,9 +499,11 @@ fn render_tail(f: &mut Frame, app: &App, area: Rect, op: &Operation, host_idx: u
 
 /// First line of a (possibly multi-line) label.
 fn one_line(s: &str) -> String {
-    let first = s.lines().next().unwrap_or("");
+    // Tabs and control characters never reach a span (#799).
+    let shown = crate::ui::text::display_command(s);
+    let first = shown.lines().next().unwrap_or("");
     let cleaned = strip_emoji(first);
-    if s.lines().nth(1).is_some() {
+    if shown.lines().nth(1).is_some() {
         format!("{cleaned} …")
     } else {
         cleaned
