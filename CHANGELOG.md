@@ -11,6 +11,8 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ## [Unreleased]
 
+## [3.6.0] - 2026-12-21
+
 ### Added
 
 - Database tabs in the TUI: `[[db_targets]]` appear in Ctrl+O (searchable by name, host, user, database, engine and tag), open with `--target db/<name>` (or the bare name) or from the launcher, and connect PostgreSQL or MySQL through an SSH tunnel on the target's `ssh_target`; the agent runs with a DBA system prompt (read-only first, `EXPLAIN` before heavy queries, `LIMIT`, `pg_catalog.`-qualified functions, no shell) and the SQL gate; reads run on a read-only connection and confirmed writes on a separate writable one (none for read-only host groups), a query that leaves a transaction open is refused; the confirmation window shows the SQL with its class, target and tags; the status bar shows engine, database, user and read-only mode; Ctrl+T and Ctrl+G are refused with what to use instead; a saved session keeps only the target name and reconnects by it; `eval/prompts/db-system.txt` and five `db-*` eval cases; USER_GUIDE §4.16 ([#724](https://github.com/devlawey/filar/issues/724)).
@@ -1649,7 +1651,8 @@ TUI modernization: the mouse becomes a first-class input alongside the keyboard.
 - Layout stability: no flicker or artifacts on mode change, and graceful
   degradation when mouse capture is unavailable (#23).
 
-[Unreleased]: https://github.com/devlawey/filar/compare/v3.5.0...HEAD
+[Unreleased]: https://github.com/devlawey/filar/compare/v3.6.0...HEAD
+[3.6.0]: https://github.com/devlawey/filar/compare/v3.5.0...v3.6.0
 [3.5.0]: https://github.com/devlawey/filar/compare/v3.4.0...v3.5.0
 [3.4.0]: https://github.com/devlawey/filar/compare/v3.2.1...v3.4.0
 [3.2.1]: https://github.com/devlawey/filar/compare/v3.0.7...v3.2.1
