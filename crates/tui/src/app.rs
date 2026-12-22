@@ -4521,6 +4521,11 @@ impl App {
                 // A known command pasted into an empty line is a command,
                 // as if typed (#803 review); a pasted path (`/etc/hosts`) or
                 // an unknown name stays text for the agent.
+                // A palette left over a line that is no command any more is
+                // stale: a paste must not land in it (#803 review).
+                if self.slash_palette.is_some() && !self.slash_palette_open() {
+                    self.slash_palette = None;
+                }
                 let was_empty = self.input.is_empty();
                 let char_count = self.input.chars().count();
                 let insert_at = self.cursor_pos.min(char_count);

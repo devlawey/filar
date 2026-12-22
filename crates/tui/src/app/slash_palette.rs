@@ -144,6 +144,15 @@ impl App {
                 }
                 true
             }
+            KeyCode::Delete => {
+                self.delete_at_cursor();
+                if !self.input.trim_start().starts_with('/') {
+                    self.close_slash_palette(false);
+                } else {
+                    self.reset_slash_selection();
+                }
+                true
+            }
             KeyCode::Backspace => {
                 self.history_pos = None;
                 self.backspace_at_cursor();
@@ -458,6 +467,32 @@ mod tests {
         app.cursor_pos = 4;
         app.paste_text("/help");
         assert!(app.slash_palette.is_none());
+    }
+
+    #[test]
+    fn a_paste_after_deleting_the_slash_is_text() {
+        // `/`, Home, Delete, then paste a path: plain text for the agent,
+        // not an unknown command.
+        let mut app = app();
+        typed(&mut app, "/");
+        app.handle_key(key(KeyCode::Home));
+        app.handle_key(key(KeyCode::Delete));
+        assert!(app.slash_palette.is_none());
+        assert!(app.input.is_empty());
+        app.paste_text("/etc/hosts");
+        assert!(app.slash_palette.is_none());
+        assert_eq!(app.input, "/etc/hosts");
+        // A stale palette (set by hand) is dropped by the paste too.
+        let mut app = self::app();
+        app.slash_palette = Some(SlashPalette::default());
+        app.paste_text("/etc/hosts");
+        assert!(app.slash_palette.is_none());
+        // A paste into an active query stays in it.
+        let mut app = self::app();
+        typed(&mut app, "/he");
+        app.paste_text("lp");
+        assert!(app.slash_palette_open());
+        assert_eq!(app.input, "/help");
     }
 
     #[test]
