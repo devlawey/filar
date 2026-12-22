@@ -115,6 +115,13 @@ fn help_items(mode: AppMode) -> Vec<HelpItem> {
                 desc: "close",
                 action: None,
             },
+            // After the existing shortcuts, so a narrow bar keeps them
+            // (#804 review).
+            HelpItem {
+                key: "/",
+                desc: "commands",
+                action: None,
+            },
             HelpItem {
                 key: "wheel",
                 desc: "scroll",

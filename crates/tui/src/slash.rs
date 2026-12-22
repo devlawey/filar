@@ -12,11 +12,38 @@
 //! palette, so `//etc/hosts` stays a path for the agent — and
 //! Ctrl+Shift+F/D stay the picker.
 
-/// What a command does when run.
+/// What a command does when run: each one is a path the keys already take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlashAction {
+    /// The runbook list of the export folder → plan → preview (#668).
+    Runbook,
+    /// The plan preview of the newest runbook (latest modification time).
+    Replay,
+    /// The host overlay (Ctrl+O); with a name, that host at once.
+    Host,
+    /// A new local tab (Ctrl+N).
+    New,
+    /// Close the tab (Ctrl+W).
+    Close,
+    /// The tab's confirmation mode (F2 for `explain`).
+    Mode,
+    /// The tab's LLM profile (Ctrl+L).
+    Profile,
+    /// Save the session (Ctrl+S).
+    Save,
     /// The key help overlay (F1).
     Help,
+}
+
+/// Whether a command takes arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlashArgs {
+    /// None: arguments are an error.
+    None,
+    /// One, optional.
+    Optional,
+    /// One, required.
+    Required,
 }
 
 /// A built-in slash command.
@@ -30,15 +57,79 @@ pub struct SlashCommand {
     pub description: &'static str,
     /// What it does.
     pub action: SlashAction,
+    /// Whether it takes an argument.
+    pub args: SlashArgs,
 }
 
+/// Confirmation modes `/mode` accepts, as typed.
+pub const MODE_NAMES: [&str; 4] = ["always", "allowlist", "explain", "never"];
+
 /// The built-in commands, in palette order.
-pub const COMMANDS: &[SlashCommand] = &[SlashCommand {
-    name: "help",
-    usage: "",
-    description: "keys and commands (F1)",
-    action: SlashAction::Help,
-}];
+pub const COMMANDS: &[SlashCommand] = &[
+    SlashCommand {
+        name: "runbook",
+        usage: "",
+        description: "runbooks of the export folder → plan → preview",
+        action: SlashAction::Runbook,
+        args: SlashArgs::None,
+    },
+    SlashCommand {
+        name: "replay",
+        usage: "",
+        description: "plan of the newest runbook (by file time)",
+        action: SlashAction::Replay,
+        args: SlashArgs::None,
+    },
+    SlashCommand {
+        name: "host",
+        usage: "[name]",
+        description: "pick a target (Ctrl+O); with a name — connect to it",
+        action: SlashAction::Host,
+        args: SlashArgs::Optional,
+    },
+    SlashCommand {
+        name: "new",
+        usage: "",
+        description: "new local tab (Ctrl+N)",
+        action: SlashAction::New,
+        args: SlashArgs::None,
+    },
+    SlashCommand {
+        name: "close",
+        usage: "",
+        description: "close the tab (Ctrl+W)",
+        action: SlashAction::Close,
+        args: SlashArgs::None,
+    },
+    SlashCommand {
+        name: "mode",
+        usage: "<always|allowlist|explain|never>",
+        description: "confirmation mode of the tab (never looser than config)",
+        action: SlashAction::Mode,
+        args: SlashArgs::Required,
+    },
+    SlashCommand {
+        name: "profile",
+        usage: "<name>",
+        description: "LLM profile of the tab (Ctrl+L)",
+        action: SlashAction::Profile,
+        args: SlashArgs::Required,
+    },
+    SlashCommand {
+        name: "save",
+        usage: "",
+        description: "save the session to .md (Ctrl+S)",
+        action: SlashAction::Save,
+        args: SlashArgs::None,
+    },
+    SlashCommand {
+        name: "help",
+        usage: "",
+        description: "keys and commands (F1)",
+        action: SlashAction::Help,
+        args: SlashArgs::None,
+    },
+];
 
 /// Split `/name args` into the name as typed and the trimmed arguments.
 ///
@@ -136,7 +227,11 @@ mod tests {
     fn the_palette_filters_as_the_name_is_typed() {
         assert_eq!(filter("/").len(), COMMANDS.len());
         assert_eq!(filter("/he").first().map(|c| c.name), Some("help"));
-        assert_eq!(filter("/el").first().map(|c| c.name), Some("help"), "contains");
+        assert_eq!(filter("/elp").first().map(|c| c.name), Some("help"), "contains");
+        // Prefix matches come before those that only contain the name.
+        let names: Vec<&str> = filter("/r").iter().map(|c| c.name).collect();
+        assert_eq!(&names[..2], ["runbook", "replay"], "{names:?}");
+        assert!(names.contains(&"profile"), "{names:?}");
         assert_eq!(filter("/ру").first().map(|c| c.name), Some("help"), "ЙЦУКЕН");
         assert!(filter("/zzz").is_empty());
         assert_eq!(filter("/help x").len(), 1, "args: the exact command only");

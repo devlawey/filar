@@ -101,7 +101,8 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
         let s = screen(&app);
         assert!(s.contains("Commands"), "{s}");
-        assert!(s.contains("› /help"), "{s}");
+        assert!(s.contains("› /runbook"), "{s}");
+        assert!(s.contains("/mode <always"), "{s}");
         assert!(s.contains("Esc close"), "{s}");
     }
 
