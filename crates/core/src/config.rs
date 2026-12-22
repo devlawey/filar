@@ -1657,7 +1657,9 @@ impl SlashAlias {
         let shape_ok = !rest.is_empty()
             && !rest.starts_with('/')
             && !rest.starts_with(char::is_whitespace)
-            && !command.chars().any(char::is_control);
+            // On the raw value: `trim` would drop a trailing newline first
+            // (#805 review).
+            && !self.command.chars().any(char::is_control);
         if !shape_ok {
             return Err(CoreError::Config(format!(
                 "[[slash_aliases]] {name}: command must be one slash command such as \
@@ -3366,7 +3368,7 @@ command = "/runbook"
         for bad in ["", "Web", "1web", "we b", "web/x", "ве"] {
             assert!(alias(bad, "/help").validate().is_err(), "name {bad:?}");
         }
-        for bad in ["help", "!rm -rf /", "//etc", "/", "/ help", "/host\nweb", "rm"] {
+        for bad in ["help", "!rm -rf /", "//etc", "/", "/ help", "/host\nweb", "rm", "/help\n", "\t/help"] {
             assert!(alias("x", bad).validate().is_err(), "command {bad:?}");
         }
         assert!(alias("web-1_a", " /host web1 ").validate().is_ok());
