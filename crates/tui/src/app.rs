@@ -5663,11 +5663,15 @@ impl App {
                     && key.modifiers.contains(KeyModifiers::SHIFT)
                     && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&en) || c == ru)
             };
+            // A picker asked for by hand is a file picker, not a pending
+            // `/runbook` (#804 review); the command re-arms it after this.
             if ctrl_shift_key('f', 'а') {
+                self.pending_runbook_open = None;
                 self.pending_path_picker = Some(crate::path_picker::PathPickerKind::File);
                 return;
             }
             if ctrl_shift_key('d', 'в') {
+                self.pending_runbook_open = None;
                 self.pending_path_picker = Some(crate::path_picker::PathPickerKind::Folder);
                 return;
             }
@@ -5903,6 +5907,7 @@ impl App {
                             self.cursor_pos,
                         )
                     {
+                        self.pending_runbook_open = None;
                         self.pending_path_picker = Some(crate::path_picker::PathPickerKind::File);
                     } else {
                         self.insert_char(c);

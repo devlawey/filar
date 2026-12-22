@@ -375,8 +375,10 @@ impl App {
             self.slash_note(format!("Режим подтверждения уже {name}."));
             return;
         }
+        // Explain is F2's toggle and always allowed; the ceiling is for the
+        // other modes (#804 review).
         let ceiling = self.global_confirm_mode;
-        if wanted.strictness() < ceiling.strictness() {
+        if wanted != CommandConfirmMode::Explain && wanted.strictness() < ceiling.strictness() {
             self.slash_note(format!(
                 "Режим {} мягче, чем {} из конфигурации: команда не ослабляет гейт                  сверх запуска. Измените confirm_mode в config.toml.",
                 crate::ui::confirm_mode_name(wanted),
@@ -420,14 +422,14 @@ impl App {
             );
             return;
         }
-        self.pending_runbook_open = Some(open);
         self.handle_key(hotkey(
             KeyCode::Char('F'),
             KeyModifiers::CONTROL | KeyModifiers::SHIFT,
         ));
-        if self.pending_path_picker.is_none() {
-            // The picker was refused on the way: nothing to switch.
-            self.pending_runbook_open = None;
+        // Armed only once the picker is queued (a refusal queues nothing);
+        // any other picker request clears it again (#804 review).
+        if self.pending_path_picker.is_some() {
+            self.pending_runbook_open = Some(open);
         }
     }
 
@@ -937,6 +939,26 @@ mod tests {
         runner_opens_picker(&mut app);
         let req = app.take_pending_replay_plan().expect("plan queued");
         assert_eq!(req.name, "web-1/new.runbook.md");
+    }
+
+    #[test]
+    fn a_picker_asked_for_by_hand_is_not_switched_to_runbooks() {
+        let dir = exports("byhand");
+        let mut app = app();
+        app.save_dir = Some(dir);
+        run(&mut app, "/runbook");
+        assert!(app.pending_runbook_open.is_some());
+        // Ctrl+Shift+D before the runner opened the first request.
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('D'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert!(app.pending_runbook_open.is_none());
+        runner_opens_picker(&mut app);
+        assert_eq!(
+            app.path_picker_source,
+            crate::app::runbook_replay::PickerSource::Files
+        );
     }
 
     #[test]
