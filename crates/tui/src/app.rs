@@ -610,6 +610,7 @@ impl HostSelectRow {
 
 pub mod pod_tab;
 pub mod runbook_replay;
+pub mod slash_palette;
 pub mod winrm_tab;
 pub use winrm_tab::WinrmTabState;
 pub mod net_tab;
@@ -1105,6 +1106,11 @@ pub struct Session {
     pub folded_history: Vec<ChatBlock>,
     /// Current input text.
     pub input: String,
+    /// The slash-command palette (#725), open while this tab's input line
+    /// is a `/command` (the line is its query). Kept with the draft it
+    /// belongs to, so a tab switch never turns another tab's draft into a
+    /// command or the reverse (#803 review).
+    pub slash_palette: Option<slash_palette::SlashPalette>,
     /// Cursor position in the input (char index, 0 = before first char).
     pub cursor_pos: usize,
     /// Current interaction mode.
@@ -1690,6 +1696,7 @@ impl Session {
             folded_history: Vec::new(),
             messages: vec![ChatBlock::System(format!("Connected to: {name}"))],
             input: String::new(),
+            slash_palette: None,
             cursor_pos: 0,
             mode: AppMode::Normal,
             scroll: 0,
@@ -4511,6 +4518,15 @@ impl App {
                 if clean.is_empty() {
                     return;
                 }
+                // A known command pasted into an empty line is a command,
+                // as if typed (#803 review); a pasted path (`/etc/hosts`) or
+                // an unknown name stays text for the agent.
+                // A palette left over a line that is no command any more is
+                // stale: a paste must not land in it (#803 review).
+                if self.slash_palette.is_some() && !self.slash_palette_open() {
+                    self.slash_palette = None;
+                }
+                let was_empty = self.input.is_empty();
                 let char_count = self.input.chars().count();
                 let insert_at = self.cursor_pos.min(char_count);
                 let byte_pos = self
@@ -4521,6 +4537,13 @@ impl App {
                     .unwrap_or(self.input.len());
                 self.input.insert_str(byte_pos, &clean);
                 self.cursor_pos = insert_at + clean.chars().count();
+                if was_empty
+                    && self.mode == AppMode::Normal
+                    && crate::slash::parse(&self.input)
+                        .is_some_and(|(name, _)| crate::slash::find(name).is_some())
+                {
+                    self.slash_palette = Some(slash_palette::SlashPalette::default());
+                }
             }
             AppMode::PasswordInput => {
                 // Same as typing: masked, never logged, never in history.
@@ -5569,6 +5592,12 @@ impl App {
             return;
         }
 
+        // The slash palette (#725) takes its keys before the side panel and
+        // the Normal-mode editing; anything it leaves goes on as usual.
+        if self.mode == AppMode::Normal && self.handle_slash_palette_key(&key) {
+            return;
+        }
+
         // Side panel (#431): ^J, and Esc/Up/Down while it is open. After
         // the overlays, so an overlay's Esc stays the overlay's. A canary
         // stage window's host picker comes first (#705 review).
@@ -5845,6 +5874,10 @@ impl App {
                     // in one batch) is the same `//` as in the overlay (#670).
                     if c == '/' && self.pending_path_picker.take().is_some() {
                         self.insert_char('/');
+                    // `/` in an empty line opens the command palette (#725);
+                    // inside text it stays the path picker (below).
+                    } else if c == '/' && self.input.is_empty() {
+                        self.open_slash_palette();
                     // In the fleet `/` is just a character: the picker
                     // browses one host (#432).
                     // Nor in a pod tab: the picker reads the local disk (#565).
@@ -14405,13 +14438,17 @@ mod tests {
 
     #[test]
     fn slash_at_path_token_start_queues_file_picker() {
+        // In an empty line `/` opens the command palette (#725); a path
+        // token inside text still opens the picker.
         let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        app.input = "cat ".into();
+        app.cursor_pos = 4;
         app.handle_key(crossterm::event::KeyEvent::new(
             crossterm::event::KeyCode::Char('/'),
             crossterm::event::KeyModifiers::NONE,
         ));
         assert_eq!(
-            app.input, "",
+            app.input, "cat ",
             "slash must not be inserted when picker opens"
         );
         assert_eq!(
@@ -14446,12 +14483,16 @@ mod tests {
 
     #[test]
     fn double_slash_types_a_literal_slash() {
+        // At a path token in text (#725: in an empty line `/` is the command
+        // palette, where `//` is literal too — `slash_palette` tests).
         let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        app.input = "cat ".into();
+        app.cursor_pos = 4;
         press_and_open(&mut app, '/');
         assert!(app.path_picker_visible, "first `/` opens the picker");
         press_and_open(&mut app, '/');
-        assert_eq!(app.input, "/");
-        assert_eq!(app.cursor_pos, 1);
+        assert_eq!(app.input, "cat /");
+        assert_eq!(app.cursor_pos, 5);
         assert!(!app.path_picker_visible, "second `/` closes the picker");
         assert!(app.pending_path_picker.is_none());
     }
@@ -14498,10 +14539,12 @@ mod tests {
     #[test]
     fn slash_while_the_picker_is_loading_is_literal() {
         let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        app.input = "cat ".into();
+        app.cursor_pos = 4;
         press_and_open(&mut app, '/');
         assert!(app.path_picker_loading, "a fresh picker is still loading");
         press_and_open(&mut app, '/');
-        assert_eq!(app.input, "/");
+        assert_eq!(app.input, "cat /");
         assert!(!app.path_picker_visible);
         assert!(!app.path_picker_loading);
         // The runner applies a listing only to a visible picker, so a late

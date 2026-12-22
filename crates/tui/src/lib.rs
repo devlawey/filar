@@ -26,6 +26,7 @@ pub mod path_picker;
 pub mod runbook_picker;
 pub mod runner;
 pub mod side_panel;
+pub mod slash;
 pub mod terminal;
 pub mod ui;
 

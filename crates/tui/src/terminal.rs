@@ -648,7 +648,7 @@ fn ctrl_char_to_bytes(c: char) -> Vec<u8> {
 /// (U+0441): crossterm recovers the character of the key from the layout.
 /// Sent as is, `с` reached the shell as a letter, so Ctrl+C/D/Z/R… did
 /// nothing. Shells expect the control code of the key's Latin letter.
-fn latin_key_for(c: char) -> Option<char> {
+pub(crate) fn latin_key_for(c: char) -> Option<char> {
     const ROWS: [(&str, &str); 3] = [
         ("йцукенгшщзхъ", "qwertyuiop[]"),
         ("фывапролджэ", "asdfghjkl;'"),
