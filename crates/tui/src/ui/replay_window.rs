@@ -110,10 +110,34 @@ pub(crate) fn window_lines(
     let fits = |tail: &[Line<'static>], current_rows: usize| {
         head.len() + tail.len() + current_rows + marks <= room
     };
-    let mut max_cmd = current_command_lines(run);
-    while max_cmd > 2 && !fits(&tail, current_rows) {
-        max_cmd -= 1;
-        tail = wrap(tail_lines(app, run, max_cmd));
+    let mut max_cmd = usize::MAX;
+    if !fits(&tail, current_rows) {
+        // Rows each command line wraps to, counted once (#801 review): the
+        // kept prefix is picked by arithmetic, the tail is rebuilt once.
+        let cmd_rows = current_command_rows(run, width);
+        let n = cmd_rows.len();
+        let all: usize = cmd_rows.iter().sum();
+        let base = tail.len().saturating_sub(all);
+        let mut prefix = 0usize;
+        let prefixes: Vec<usize> = cmd_rows
+            .iter()
+            .map(|r| {
+                prefix += r;
+                prefix
+            })
+            .collect();
+        // `max` rows keep `max - 1` lines and a "… N more lines" mark.
+        for max in (2..n).rev() {
+            max_cmd = max;
+            let keep = max - 1;
+            let mark = wrap_line(&Line::raw(more_lines_mark(n - keep)), width).len();
+            if head.len() + base + prefixes[keep - 1] + mark + current_rows + marks <= room {
+                break;
+            }
+        }
+        if max_cmd != usize::MAX {
+            tail = wrap(tail_lines(app, run, max_cmd));
+        }
     }
     // Still too tall on a narrow screen (#801): the step's notes give up
     // their wrap and the spacer row, then the current title — the keys
@@ -179,7 +203,11 @@ fn compact_tail(mut lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static
 
 /// One row of at most `width` cells: a longer line ends with `…`.
 fn cut_line(line: Line<'static>, width: usize) -> Line<'static> {
-    let mut rows = wrap_line(&line, width.saturating_sub(1).max(1));
+    if width <= 1 {
+        // No room for a mark: the first row alone.
+        return wrap_line(&line, width).into_iter().next().unwrap_or(line);
+    }
+    let mut rows = wrap_line(&line, width - 1);
     if rows.len() <= 1 || line.width() <= width {
         return line;
     }
@@ -189,13 +217,31 @@ fn cut_line(line: Line<'static>, width: usize) -> Line<'static> {
     first
 }
 
-/// Lines of the current step's command as displayed (0 without one).
-fn current_command_lines(run: &ReplayRun) -> usize {
+/// Rows each line of the current step's command wraps to at `width`, as
+/// [`tail_lines`] draws them (empty without a command).
+fn current_command_rows(run: &ReplayRun, width: usize) -> Vec<usize> {
     run.plan
         .steps
         .get(run.current.min(run.plan.steps.len().saturating_sub(1)))
         .and_then(|step| step.command.as_deref())
-        .map_or(0, |cmd| crate::ui::text::display_command(cmd).split('\n').count())
+        .map_or_else(Vec::new, |cmd| {
+            crate::ui::text::display_command(cmd)
+                .split('\n')
+                .enumerate()
+                .map(|(i, l)| wrap_line(&Line::raw(command_row(i, l)), width).len())
+                .collect()
+        })
+}
+
+/// A displayed command line with its prefix: `$` on the first.
+fn command_row(i: usize, line: &str) -> String {
+    let prefix = if i == 0 { "  $ " } else { "    " };
+    format!("{prefix}{line}")
+}
+
+/// The mark under a command cut to fit the window.
+fn more_lines_mark(n: usize) -> String {
+    format!("    … {n} more lines — full command in the runbook")
 }
 
 /// The current step's state and the keys; the command takes at most
@@ -234,15 +280,14 @@ fn tail_lines(app: &App, run: &ReplayRun, max_cmd_rows: usize) -> Vec<Line<'stat
                     lines.len()
                 };
                 for (i, l) in lines.iter().take(keep).enumerate() {
-                    let prefix = if i == 0 { "  $ " } else { "    " };
                     out.push(Line::from(Span::styled(
-                        format!("{prefix}{l}"),
+                        command_row(i, l),
                         app.theme.command_style(),
                     )));
                 }
                 if keep < lines.len() {
                     out.push(Line::from(Span::styled(
-                        format!("    … {} more lines — full command in the runbook", lines.len() - keep),
+                        more_lines_mark(lines.len() - keep),
                         muted,
                     )));
                 }

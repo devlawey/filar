@@ -75,6 +75,7 @@ pub(crate) fn render_replay_preview(f: &mut Frame, app: &App, area: Rect) {
     );
     let body_h = inner.height.saturating_sub(header_h + 4);
     let max_scroll = (body_rows as u16).saturating_sub(body_h);
+    preview.max_scroll.set(max_scroll);
     let scroll = preview.scroll.min(max_scroll);
     f.render_widget(
         Paragraph::new(body).scroll((scroll, 0)),
@@ -331,6 +332,7 @@ mod tests {
             },
             scroll: 0,
             notice: None,
+            max_scroll: std::cell::Cell::new(u16::MAX),
         });
         app
     }
@@ -367,6 +369,11 @@ mod tests {
             .filter_map(|n| n.parse().ok())
             .collect();
         assert_eq!(nums.get(1), nums.get(2), "{status}");
+        // The last page is recorded for the keys (#801 review).
+        let preview = app.replay_preview.as_ref().unwrap();
+        let max = preview.max_scroll.get();
+        assert!(max > 0 && max < u16::MAX, "{max}");
+        assert_eq!(nums.first().copied(), Some(max as usize + 1), "{status}");
     }
 
     #[test]

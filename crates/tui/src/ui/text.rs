@@ -335,14 +335,17 @@ pub(crate) fn wrap_line(line: &Line<'_>, width: usize) -> Vec<Line<'static>> {
             col += sep_w + word_w;
             continue;
         }
-        if word_w <= width && col > 0 {
+        // Trailing spaces (an empty word) never open a row of their own.
+        if word_w > 0 && word_w <= width && col > 0 {
             rows.push(word.clone().collect());
             col = word_w;
             broke = true;
             continue;
         }
         // A word wider than a row (or a too-wide start): cut by graphemes.
-        let mut pending: Vec<usize> = if col > 0 && sep_w > 0 && col + sep_w < width {
+        // The spaces before the word stay when they fit — at the start of
+        // the line they are its indentation (#801 review).
+        let mut pending: Vec<usize> = if sep_w > 0 && col + sep_w < width {
             sep.clone().collect()
         } else {
             Vec::new()
@@ -911,6 +914,14 @@ mod tests {
         );
         assert!(rows.iter().all(|r| r.width() <= 14));
         assert_eq!(rows[1].spans[0].style, red);
+        // The indentation stays when the first word itself has to be cut.
+        assert_eq!(
+            row_texts(&wrap_line(&Line::raw("     abcdefghijklmnopqrstuvwxyz"), 28)),
+            vec!["     abcdefghijklmnopqrstuvw", "xyz"]
+        );
+        // Trailing spaces add no empty row.
+        let rows = row_texts(&wrap_line(&Line::raw("abcd efgh      "), 9));
+        assert!(rows.iter().all(|r| !r.trim().is_empty()), "{rows:#?}");
         // Fits: unchanged, one row.
         assert_eq!(row_texts(&wrap_line(&Line::raw("  short"), 14)), vec!["  short"]);
         // A word wider than the row is cut between graphemes.
