@@ -88,6 +88,10 @@ pub struct ReplayPreview {
     pub scroll: u16,
     /// A one-line note for the footer (why Start did nothing).
     pub notice: Option<String>,
+    /// The last scroll position the renderer could show; keys clamp the
+    /// stored scroll to it, so Up after End moves the view at once (#801
+    /// review). `u16::MAX` until the first draw.
+    pub max_scroll: std::cell::Cell<u16>,
 }
 
 /// Rows PgUp/PgDn move in the preview.
@@ -369,6 +373,7 @@ impl App {
                     plan,
                     scroll: 0,
                     notice: None,
+                    max_scroll: std::cell::Cell::new(u16::MAX),
                 });
             }
             Ok(_) => self.note_for(
@@ -397,6 +402,9 @@ impl App {
         let Some(preview) = self.replay_preview.as_mut() else {
             return;
         };
+        // Never move from a position past the last page: Up after End
+        // (scroll = u16::MAX) would otherwise only lower a hidden value.
+        preview.scroll = preview.scroll.min(preview.max_scroll.get());
         match key.code {
             KeyCode::Esc | KeyCode::Char('q' | 'c' | 'й' | 'с') => {
                 self.replay_preview = None;
@@ -969,6 +977,7 @@ mod tests {
             plan: plan(),
             scroll: 0,
             notice: None,
+            max_scroll: std::cell::Cell::new(u16::MAX),
         });
         app.handle_key(key(KeyCode::PageDown));
         assert_eq!(app.replay_preview.as_ref().unwrap().scroll, PREVIEW_PAGE);
@@ -983,6 +992,26 @@ mod tests {
         assert!(app.input.is_empty(), "the preview takes every key");
         app.handle_key(key(KeyCode::Esc));
         assert!(app.replay_preview.is_none());
+    }
+
+    #[test]
+    fn up_after_end_moves_the_view_at_once() {
+        // #801 review: End stores u16::MAX; the renderer records the last
+        // page it can show (`max_scroll`, set by `render_replay_preview` —
+        // see its test), and the next Up starts from there.
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        app.replay_preview = Some(ReplayPreview {
+            name: "x".into(),
+            plan: plan(),
+            scroll: 0,
+            notice: None,
+            max_scroll: std::cell::Cell::new(u16::MAX),
+        });
+        app.handle_key(key(KeyCode::End));
+        assert_eq!(app.replay_preview.as_ref().unwrap().scroll, u16::MAX);
+        app.replay_preview.as_ref().unwrap().max_scroll.set(7);
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.replay_preview.as_ref().unwrap().scroll, 6);
     }
 
     #[test]
@@ -1029,6 +1058,7 @@ mod tests {
             plan: replay_plan(),
             scroll: 0,
             notice: None,
+            max_scroll: std::cell::Cell::new(u16::MAX),
         });
         app.handle_key(key(KeyCode::Enter));
         app
@@ -1218,6 +1248,7 @@ mod tests {
             plan: replay_plan(),
             scroll: 0,
             notice: None,
+            max_scroll: std::cell::Cell::new(u16::MAX),
         });
         app.handle_key(key(KeyCode::Enter));
         let note = app
@@ -1251,6 +1282,7 @@ mod tests {
             plan,
             scroll: 0,
             notice: None,
+            max_scroll: std::cell::Cell::new(u16::MAX),
         });
         app.handle_key(key(KeyCode::Enter));
         assert!(app.active_replay().is_none());
