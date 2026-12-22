@@ -86,11 +86,6 @@ fn help_items(mode: AppMode) -> Vec<HelpItem> {
                 action: Some(HelpAction::Shell),
             },
             HelpItem {
-                key: "/",
-                desc: "commands",
-                action: None,
-            },
-            HelpItem {
                 key: "^T",
                 desc: "terminal",
                 action: Some(HelpAction::Terminal),
@@ -118,6 +113,13 @@ fn help_items(mode: AppMode) -> Vec<HelpItem> {
             HelpItem {
                 key: "^W",
                 desc: "close",
+                action: None,
+            },
+            // After the existing shortcuts, so a narrow bar keeps them
+            // (#804 review).
+            HelpItem {
+                key: "/",
+                desc: "commands",
                 action: None,
             },
             HelpItem {

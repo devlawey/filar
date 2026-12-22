@@ -17,7 +17,7 @@
 pub enum SlashAction {
     /// The runbook list of the export folder → plan → preview (#668).
     Runbook,
-    /// The plan preview of the newest runbook (the last saved session).
+    /// The plan preview of the newest runbook (latest modification time).
     Replay,
     /// The host overlay (Ctrl+O); with a name, that host at once.
     Host,
@@ -76,7 +76,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "replay",
         usage: "",
-        description: "plan of the newest runbook (the last saved session)",
+        description: "plan of the newest runbook (by file time)",
         action: SlashAction::Replay,
         args: SlashArgs::None,
     },

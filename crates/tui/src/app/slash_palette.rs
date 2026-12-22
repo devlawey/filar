@@ -271,7 +271,7 @@ impl App {
         match action {
             SlashAction::Mode => format!("Режимы: {}.", slash::MODE_NAMES.join(", ")),
             SlashAction::Profile if self.profiles.is_empty() => {
-                "Профили LLM не настроены ([[profiles]] в config.toml).".into()
+                "Профили LLM не настроены ([[llm_profiles]] в config.toml).".into()
             }
             SlashAction::Profile => {
                 let names: Vec<&str> = self.profiles.iter().map(|p| p.name.as_str()).collect();
@@ -338,11 +338,21 @@ impl App {
 
     /// `/profile <name>`: what Ctrl+L does, for the named profile.
     fn slash_profile(&mut self, name: &str) {
-        match self
+        // The exact name first: `ds` and `DS` are different profiles; case
+        // is forgiven only when it names one profile (#804 review).
+        let exact = self.profiles.iter().position(|p| p.name == name);
+        let folded: Vec<usize> = self
             .profiles
             .iter()
-            .position(|p| p.name.eq_ignore_ascii_case(name))
-        {
+            .enumerate()
+            .filter(|(_, p)| p.name.eq_ignore_ascii_case(name))
+            .map(|(i, _)| i)
+            .collect();
+        let found = exact.or(match folded[..] {
+            [only] => Some(only),
+            _ => None,
+        });
+        match found {
             Some(idx) => self.switch_llm_profile(idx),
             None => {
                 let hint = self.slash_arg_hint(SlashAction::Profile);
@@ -853,6 +863,20 @@ mod tests {
         assert!(last_system(&app).contains("glm, ds"));
         run(&mut app, "/profile");
         assert!(last_system(&app).contains("Использование"));
+    }
+
+    #[test]
+    fn profile_prefers_the_exact_name_over_case() {
+        let mut app = app();
+        app.profiles = vec![profile("ds"), profile("DS")];
+        run(&mut app, "/profile DS");
+        assert_eq!(app.llm_profile.as_deref(), Some("DS"));
+        run(&mut app, "/profile ds");
+        assert_eq!(app.llm_profile.as_deref(), Some("ds"));
+        // `Ds` names two profiles by case: refused, not a guess.
+        run(&mut app, "/profile Ds");
+        assert_eq!(app.llm_profile.as_deref(), Some("ds"));
+        assert!(last_system(&app).contains("Нет профиля"));
     }
 
     #[test]
