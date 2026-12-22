@@ -439,6 +439,28 @@ mod tests {
     }
 
     #[test]
+    fn a_pasted_known_command_opens_the_palette_a_pasted_path_does_not() {
+        let mut app = app();
+        app.paste_text("/help");
+        assert!(app.slash_palette_open());
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.help_overlay_visible);
+        assert!(app.input_history.is_empty());
+        for text in ["/etc/hosts", "/zzz", "cat /etc/hosts"] {
+            let mut app = self::app();
+            app.paste_text(text);
+            assert!(app.slash_palette.is_none(), "{text}");
+            assert_eq!(app.input, text);
+        }
+        // Into a line with text: never a command.
+        let mut app = self::app();
+        app.input = "see ".into();
+        app.cursor_pos = 4;
+        app.paste_text("/help");
+        assert!(app.slash_palette.is_none());
+    }
+
+    #[test]
     fn tab_completes_the_highlighted_name() {
         let mut app = app();
         typed(&mut app, "/h");

@@ -4518,6 +4518,10 @@ impl App {
                 if clean.is_empty() {
                     return;
                 }
+                // A known command pasted into an empty line is a command,
+                // as if typed (#803 review); a pasted path (`/etc/hosts`) or
+                // an unknown name stays text for the agent.
+                let was_empty = self.input.is_empty();
                 let char_count = self.input.chars().count();
                 let insert_at = self.cursor_pos.min(char_count);
                 let byte_pos = self
@@ -4528,6 +4532,13 @@ impl App {
                     .unwrap_or(self.input.len());
                 self.input.insert_str(byte_pos, &clean);
                 self.cursor_pos = insert_at + clean.chars().count();
+                if was_empty
+                    && self.mode == AppMode::Normal
+                    && crate::slash::parse(&self.input)
+                        .is_some_and(|(name, _)| crate::slash::find(name).is_some())
+                {
+                    self.slash_palette = Some(slash_palette::SlashPalette::default());
+                }
             }
             AppMode::PasswordInput => {
                 // Same as typing: masked, never logged, never in history.
