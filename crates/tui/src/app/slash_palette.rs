@@ -5,8 +5,25 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use filar_core::ChatBlock;
 
-use super::App;
-use crate::slash::{self, SlashAction, SlashCommand};
+use filar_core::CommandConfirmMode;
+
+use super::{App, AppMode, HostSelectRow};
+use crate::slash::{self, SlashAction, SlashArgs, SlashCommand};
+
+/// What `/runbook` or `/replay` asked the picker for once it opens (#726).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunbookOpen {
+    /// The runbook list (Tab in the picker).
+    List,
+    /// The newest runbook's plan (Tab, then Enter on the first row).
+    Newest,
+}
+
+/// The key event a hotkey path is reached by: the command runs that path
+/// itself, refusals and all, instead of a copy of it.
+fn hotkey(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(code, modifiers)
+}
 
 /// State of the open palette; the query is `App::input`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -211,14 +228,223 @@ impl App {
         }
     }
 
-    /// Run a command: it calls the UI path the keys already take.
-    pub(crate) fn run_slash_command(&mut self, cmd: &SlashCommand, _args: &str) {
-        match cmd.action {
-            SlashAction::Help => {
-                if !self.help_overlay_visible {
-                    self.toggle_help_overlay();
-                }
+    /// Say something about a command in the feed.
+    fn slash_note(&mut self, text: String) {
+        self.push_message(ChatBlock::System(text));
+        self.scroll = 0;
+    }
+
+    /// Run a command: it calls the UI path the keys already take (#726).
+    /// Arguments are checked first; nothing reaches the agent or the target.
+    pub(crate) fn run_slash_command(&mut self, cmd: &SlashCommand, args: &str) {
+        match (cmd.args, args.is_empty()) {
+            (SlashArgs::None, false) => {
+                self.slash_note(format!("/{} не принимает аргументов.", cmd.name));
+                return;
             }
+            (SlashArgs::Required, true) => {
+                let hint = self.slash_arg_hint(cmd.action);
+                self.slash_note(format!("Использование: /{} {}. {hint}", cmd.name, cmd.usage));
+                return;
+            }
+            _ => {}
+        }
+        if self.mode != AppMode::Normal {
+            return;
+        }
+        let ctrl = KeyModifiers::CONTROL;
+        match cmd.action {
+            SlashAction::Help => self.handle_key(hotkey(KeyCode::F(1), KeyModifiers::NONE)),
+            SlashAction::Save => self.handle_key(hotkey(KeyCode::Char('s'), ctrl)),
+            SlashAction::New => self.handle_key(hotkey(KeyCode::Char('n'), ctrl)),
+            SlashAction::Close => self.handle_key(hotkey(KeyCode::Char('w'), ctrl)),
+            SlashAction::Host => self.slash_host(args),
+            SlashAction::Profile => self.slash_profile(args),
+            SlashAction::Mode => self.slash_mode(args),
+            SlashAction::Runbook => self.slash_runbook(RunbookOpen::List),
+            SlashAction::Replay => self.slash_runbook(RunbookOpen::Newest),
+        }
+    }
+
+    /// What a required argument may be, for the usage line.
+    fn slash_arg_hint(&self, action: SlashAction) -> String {
+        match action {
+            SlashAction::Mode => format!("Режимы: {}.", slash::MODE_NAMES.join(", ")),
+            SlashAction::Profile if self.profiles.is_empty() => {
+                "Профили LLM не настроены ([[profiles]] в config.toml).".into()
+            }
+            SlashAction::Profile => {
+                let names: Vec<&str> = self.profiles.iter().map(|p| p.name.as_str()).collect();
+                format!("Профили: {}.", names.join(", "))
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// `/host [name]`: the Ctrl+O overlay; with a name, the overlay's search
+    /// is the name and a single exact match is chosen as Enter would.
+    fn slash_host(&mut self, name: &str) {
+        self.handle_key(hotkey(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        if name.is_empty() || !self.host_select_visible {
+            return;
+        }
+        self.host_select_query = name.to_string();
+        let rows = self.host_select_rows();
+        let exact: Vec<usize> = rows
+            .iter()
+            .filter(|r| {
+                self.host_row_name(r)
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            })
+            .filter_map(HostSelectRow::selection_index)
+            .collect();
+        if let [idx] = exact[..] {
+            self.host_select_index = idx;
+            self.handle_key(hotkey(KeyCode::Enter, KeyModifiers::NONE));
+            return;
+        }
+        // No single exact match: the overlay stays open on the search.
+        self.host_select_ensure_visible();
+        if !rows.iter().any(|r| r.selection_index().is_some()) {
+            self.slash_note(format!(
+                "Нет цели «{name}»: список Ctrl+O открыт, поиск можно поправить."
+            ));
+        }
+    }
+
+    /// The name a host-overlay row stands for, as typed in `/host`.
+    fn host_row_name(&self, row: &HostSelectRow) -> Option<&str> {
+        match *row {
+            HostSelectRow::Local => Some("local"),
+            HostSelectRow::Target(i) => self.ssh_targets.get(i).map(|t| t.name.as_str()),
+            HostSelectRow::Kube { cluster, .. } => {
+                self.kube_clusters.get(cluster).map(|t| t.name.as_str())
+            }
+            HostSelectRow::Group { group, .. } => {
+                self.host_groups.get(group).map(|g| g.name.as_str())
+            }
+            HostSelectRow::Winrm { target, .. } => {
+                self.winrm_targets.get(target).map(|t| t.name.as_str())
+            }
+            HostSelectRow::Net { target, .. } => {
+                self.net_targets.get(target).map(|t| t.name.as_str())
+            }
+            HostSelectRow::Db { target, .. } => {
+                self.db_targets.get(target).map(|t| t.name.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// `/profile <name>`: what Ctrl+L does, for the named profile.
+    fn slash_profile(&mut self, name: &str) {
+        match self
+            .profiles
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(name))
+        {
+            Some(idx) => self.switch_llm_profile(idx),
+            None => {
+                let hint = self.slash_arg_hint(SlashAction::Profile);
+                self.slash_note(format!("Нет профиля «{name}». {hint}"));
+            }
+        }
+    }
+
+    /// `/mode <name>`: the tab's own confirmation mode. `explain` is F2.
+    /// A command may tighten the gate freely but never open it wider than
+    /// the mode filar was started with (config / `--confirm`): with a
+    /// stricter global mode, `/mode never` is refused. The tag-policy floor
+    /// applies on top, as for F2 (#414).
+    fn slash_mode(&mut self, name: &str) {
+        let wanted = match name.to_ascii_lowercase().as_str() {
+            "always" => CommandConfirmMode::Always,
+            "allowlist" => CommandConfirmMode::Allowlist,
+            "explain" => CommandConfirmMode::Explain,
+            "never" => CommandConfirmMode::Never,
+            _ => {
+                self.slash_note(format!(
+                    "Нет режима «{name}». Режимы: {}.",
+                    slash::MODE_NAMES.join(", ")
+                ));
+                return;
+            }
+        };
+        let current = self.sessions[self.active].confirm_mode;
+        if wanted == current {
+            self.slash_note(format!("Режим подтверждения уже {name}."));
+            return;
+        }
+        let ceiling = self.global_confirm_mode;
+        if wanted.strictness() < ceiling.strictness() {
+            self.slash_note(format!(
+                "Режим {} мягче, чем {} из конфигурации: команда не ослабляет гейт                  сверх запуска. Измените confirm_mode в config.toml.",
+                crate::ui::confirm_mode_name(wanted),
+                crate::ui::confirm_mode_name(ceiling)
+            ));
+            return;
+        }
+        // Leaving or entering Explain is F2's path: transcript, pending
+        // confirmation, messages.
+        if current == CommandConfirmMode::Explain || wanted == CommandConfirmMode::Explain {
+            self.toggle_explain_mode();
+        }
+        if wanted != CommandConfirmMode::Explain {
+            self.sessions[self.active].confirm_mode = wanted;
+            self.sync_confirm_mode();
+        }
+        let effective = self.confirm_mode;
+        let mut msg = format!(
+            "Режим подтверждения вкладки: {}.",
+            crate::ui::confirm_mode_name(wanted)
+        );
+        if effective != wanted {
+            msg.push_str(&format!(
+                " Политика тегов цели держит {}.",
+                crate::ui::confirm_mode_name(effective)
+            ));
+        } else if wanted == CommandConfirmMode::Never {
+            msg.push_str(" ⚠️ Команды агента выполняются без подтверждения.");
+        }
+        self.slash_note(msg);
+    }
+
+    /// `/runbook` and `/replay`: the path picker (Ctrl+Shift+F), switched to
+    /// the runbook list once it opens. Refused where runbooks are not
+    /// offered (fleet, cluster and pod tabs, #668).
+    fn slash_runbook(&mut self, open: RunbookOpen) {
+        if !self.runbooks_available() {
+            self.slash_note(
+                "Ранбуки доступны в локальной и SSH-вкладке: во флоте и во вкладках                  кластера и пода их нет."
+                    .into(),
+            );
+            return;
+        }
+        self.pending_runbook_open = Some(open);
+        self.handle_key(hotkey(
+            KeyCode::Char('F'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        if self.pending_path_picker.is_none() {
+            // The picker was refused on the way: nothing to switch.
+            self.pending_runbook_open = None;
+        }
+    }
+
+    /// The picker has opened for `/runbook` or `/replay`: Tab, then for
+    /// `/replay` Enter on the newest runbook.
+    pub(super) fn finish_runbook_open(&mut self, open: RunbookOpen) {
+        self.toggle_picker_source();
+        if open == RunbookOpen::Newest {
+            if self.runbook_picker.entries.is_empty() {
+                if self.runbook_picker.error.is_none() {
+                    self.runbook_picker.error =
+                        Some("ранбуков нет: сохраните сессию (Ctrl+S) с save_runbook".into());
+                }
+                return;
+            }
+            self.runbook_picker.index = 0;
+            self.request_replay_plan();
         }
     }
 }
@@ -438,7 +664,7 @@ mod tests {
     #[test]
     fn tab_keeps_leading_spaces() {
         let mut app = app();
-        typed(&mut app, "/h");
+        typed(&mut app, "/hel");
         app.handle_key(key(KeyCode::Home));
         typed(&mut app, "  ");
         assert!(app.slash_palette_open());
@@ -495,10 +721,240 @@ mod tests {
         assert_eq!(app.input, "/help");
     }
 
+    // ── Built-in commands (#726) ─────────────────────────────────────
+
+    fn run(app: &mut App, line: &str) {
+        typed(app, line);
+        app.handle_key(key(KeyCode::Enter));
+    }
+
+    fn ssh(name: &str) -> filar_core::SshTarget {
+        filar_core::SshTarget {
+            name: name.into(),
+            host: "h".into(),
+            port: 22,
+            user: "u".into(),
+            auth: filar_core::SshAuth::Agent,
+            host_key_policy: filar_core::HostKeyPolicy::Tofu,
+            tags: Vec::new(),
+        }
+    }
+
+    fn profile(name: &str) -> filar_core::LlmProfile {
+        filar_core::LlmProfile {
+            name: name.into(),
+            model: "m".into(),
+            api_base_url: "u".into(),
+            max_tokens: 4096,
+            key_env: "k".into(),
+            temperature: None,
+            top_p: None,
+            extra_body: None,
+            compact_at_tokens: filar_core::DEFAULT_COMPACT_AT_TOKENS,
+        }
+    }
+
+    fn cluster_tab(app: &mut App) {
+        app.kube = Some(crate::app::KubeTabState {
+            target: filar_core::KubeCluster::default(),
+            namespace: None,
+            connection_id: 1,
+            pod: None,
+        });
+    }
+
+    /// An export folder with two runbooks, the newer written last.
+    fn exports(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("filar_slash_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("web-1")).unwrap();
+        std::fs::write(dir.join("web-1/old.runbook.md"), "# Old\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("web-1/new.runbook.md"), "# New\n").unwrap();
+        dir
+    }
+
+    /// What the runner does after a key: open a queued picker.
+    fn runner_opens_picker(app: &mut App) {
+        if let Some(kind) = app.take_pending_path_picker() {
+            app.open_path_picker(kind);
+        }
+    }
+
+    #[test]
+    fn new_and_close_take_the_tab_keys() {
+        let mut app = app();
+        let tabs = app.tab_indices().len();
+        run(&mut app, "/new");
+        assert_eq!(app.tab_indices().len(), tabs + 1);
+        run(&mut app, "/close");
+        assert_eq!(app.tab_indices().len(), tabs);
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn save_and_help_take_their_keys() {
+        let mut app = app();
+        app.save_tx = None;
+        run(&mut app, "/save");
+        assert!(app.save_overlay_visible, "Ctrl+S path");
+        let mut app = self::app();
+        run(&mut app, "/help");
+        assert!(app.help_overlay_visible, "F1 path");
+    }
+
+    #[test]
+    fn a_command_without_arguments_refuses_them() {
+        let mut app = app();
+        let tabs = app.tab_indices().len();
+        run(&mut app, "/new now");
+        assert_eq!(app.tab_indices().len(), tabs);
+        assert!(last_system(&app).contains("не принимает аргументов"));
+    }
+
+    #[test]
+    fn host_opens_the_overlay_and_connects_by_name() {
+        let mut app = app();
+        app.ssh_targets = vec![ssh("web1"), ssh("web10")];
+        run(&mut app, "/host");
+        assert!(app.host_select_visible, "Ctrl+O path");
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.host_select_visible);
+        // `web1` also matches `web10` by substring; the exact name wins.
+        run(&mut app, "/host WEB1");
+        assert!(!app.host_select_visible, "chosen as Enter would");
+        assert_eq!(app.ctrl_o_selection, Some(1));
+    }
+
+    #[test]
+    fn host_with_an_unknown_name_leaves_the_overlay_on_the_search() {
+        let mut app = app();
+        app.ssh_targets = vec![ssh("web1")];
+        run(&mut app, "/host db9");
+        assert!(app.host_select_visible);
+        assert_eq!(app.host_select_query, "db9");
+        assert!(app.ctrl_o_selection.is_none());
+        assert!(last_system(&app).contains("db9"));
+    }
+
+    #[test]
+    fn profile_switches_by_name_and_checks_it() {
+        let mut app = app();
+        run(&mut app, "/profile ds");
+        assert!(last_system(&app).contains("не настроены"), "{}", last_system(&app));
+        app.profiles = vec![profile("glm"), profile("ds")];
+        run(&mut app, "/profile DS");
+        assert_eq!(app.llm_profile.as_deref(), Some("ds"));
+        assert!(last_system(&app).contains("Switched to LLM profile: ds"));
+        run(&mut app, "/profile nope");
+        assert_eq!(app.llm_profile.as_deref(), Some("ds"));
+        assert!(last_system(&app).contains("glm, ds"));
+        run(&mut app, "/profile");
+        assert!(last_system(&app).contains("Использование"));
+    }
+
+    #[test]
+    fn mode_tightens_freely_and_never_opens_wider_than_config() {
+        // Started with allowlist (the global mode).
+        let mut app = App::new("test".into(), CommandConfirmMode::Allowlist);
+        run(&mut app, "/mode always");
+        assert_eq!(app.sessions[app.active].confirm_mode, CommandConfirmMode::Always);
+        assert_eq!(app.confirm_mode, CommandConfirmMode::Always);
+        run(&mut app, "/mode never");
+        assert_eq!(
+            app.sessions[app.active].confirm_mode,
+            CommandConfirmMode::Always,
+            "refused: looser than config"
+        );
+        assert!(last_system(&app).contains("config.toml"), "{}", last_system(&app));
+        // Back to the configured mode is not looser than config.
+        run(&mut app, "/mode allowlist");
+        assert_eq!(app.sessions[app.active].confirm_mode, CommandConfirmMode::Allowlist);
+        run(&mut app, "/mode maybe");
+        assert!(last_system(&app).contains("always, allowlist, explain, never"));
+    }
+
+    #[test]
+    fn mode_explain_is_the_f2_path_both_ways() {
+        let mut app = App::new("test".into(), CommandConfirmMode::Allowlist);
+        run(&mut app, "/mode explain");
+        assert_eq!(app.sessions[app.active].confirm_mode, CommandConfirmMode::Explain);
+        assert!(app.sessions[app.active].transcript_path.is_some(), "F2 starts a transcript");
+        run(&mut app, "/mode always");
+        assert_eq!(app.sessions[app.active].confirm_mode, CommandConfirmMode::Always);
+        assert!(app.sessions[app.active].transcript_path.is_none(), "F2 ends it");
+    }
+
+    #[test]
+    fn mode_never_warns_and_the_tag_floor_still_holds() {
+        let mut app = App::new("test".into(), CommandConfirmMode::Never);
+        app.active_session_mut().confirm_mode = CommandConfirmMode::Always;
+        app.sync_confirm_mode();
+        run(&mut app, "/mode never");
+        assert_eq!(app.confirm_mode, CommandConfirmMode::Never);
+        assert!(last_system(&app).contains("без подтверждения"));
+        // A prod tag policy keeps its floor over `/mode never`.
+        app.tag_policies = vec![filar_core::TagPolicy {
+            tag: "prod".into(),
+            confirm_mode: CommandConfirmMode::Always,
+        }];
+        cluster_tab(&mut app);
+        if let Some(kube) = app.kube.as_mut() {
+            kube.target.tags = vec!["prod".into()];
+        }
+        app.active_session_mut().confirm_mode = CommandConfirmMode::Always;
+        app.sync_confirm_mode();
+        run(&mut app, "/mode never");
+        assert_eq!(app.sessions[app.active].confirm_mode, CommandConfirmMode::Never);
+        assert_eq!(app.confirm_mode, CommandConfirmMode::Always, "tag floor");
+        assert!(last_system(&app).contains("Политика тегов"), "{}", last_system(&app));
+    }
+
+    #[test]
+    fn runbook_opens_the_runbook_list() {
+        let dir = exports("list");
+        let mut app = app();
+        app.save_dir = Some(dir);
+        run(&mut app, "/runbook");
+        assert!(app.pending_path_picker.is_some(), "Ctrl+Shift+F path");
+        runner_opens_picker(&mut app);
+        assert!(app.path_picker_visible);
+        assert_eq!(
+            app.path_picker_source,
+            crate::app::runbook_replay::PickerSource::Runbooks
+        );
+        assert_eq!(app.runbook_picker.entries.len(), 2);
+        assert!(app.take_pending_replay_plan().is_none(), "a list, no plan yet");
+    }
+
+    #[test]
+    fn replay_asks_for_the_newest_runbooks_plan() {
+        let dir = exports("replay");
+        let mut app = app();
+        app.save_dir = Some(dir);
+        app.default_profile_name = "default".into();
+        run(&mut app, "/replay");
+        runner_opens_picker(&mut app);
+        let req = app.take_pending_replay_plan().expect("plan queued");
+        assert_eq!(req.name, "web-1/new.runbook.md");
+    }
+
+    #[test]
+    fn runbook_commands_are_refused_in_a_cluster_tab() {
+        let mut app = app();
+        cluster_tab(&mut app);
+        run(&mut app, "/runbook");
+        assert!(app.pending_path_picker.is_none());
+        assert!(app.pending_runbook_open.is_none());
+        assert!(last_system(&app).contains("Ранбуки доступны"));
+        run(&mut app, "/replay");
+        assert!(app.pending_path_picker.is_none());
+    }
+
     #[test]
     fn tab_completes_the_highlighted_name() {
         let mut app = app();
-        typed(&mut app, "/h");
+        typed(&mut app, "/hel");
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.input, "/help ");
         assert!(app.slash_palette.is_some());

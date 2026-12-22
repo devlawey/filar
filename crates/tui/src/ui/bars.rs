@@ -86,6 +86,11 @@ fn help_items(mode: AppMode) -> Vec<HelpItem> {
                 action: Some(HelpAction::Shell),
             },
             HelpItem {
+                key: "/",
+                desc: "commands",
+                action: None,
+            },
+            HelpItem {
                 key: "^T",
                 desc: "terminal",
                 action: Some(HelpAction::Terminal),

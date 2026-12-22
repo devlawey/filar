@@ -289,7 +289,7 @@ impl App {
     }
 
     /// Enter on a runbook: read it and queue its plan for the runner.
-    fn request_replay_plan(&mut self) {
+    pub(super) fn request_replay_plan(&mut self) {
         let Some(entry) = self
             .runbook_picker
             .entries

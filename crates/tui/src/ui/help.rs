@@ -338,7 +338,13 @@ pub(crate) fn help_registry() -> Vec<HelpEntry> {
         },
         HelpEntry {
             key: "/ (empty line)",
-            desc: "Command palette: type to filter, Enter run, Tab complete, Esc close (/help …); never sent to the agent",
+            desc: "Command palette: type to filter, Enter run, Tab complete, Esc close; never sent to the agent",
+            section: "Input",
+            available: |m| m == AppMode::Normal,
+        },
+        HelpEntry {
+            key: "/commands",
+            desc: "/runbook, /replay (newest runbook's plan), /host [name], /new, /close, /mode <always|allowlist|explain|never> (never looser than config), /profile <name>, /save, /help",
             section: "Input",
             available: |m| m == AppMode::Normal,
         },

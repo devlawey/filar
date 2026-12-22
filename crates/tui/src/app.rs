@@ -1004,6 +1004,10 @@ pub struct App {
     copy_counter: u64,
     /// Work for the runner about copies: start, cancel, overwrite answers.
     pub copy_requests: Vec<crate::file_panels::CopyRequest>,
+    /// `/runbook` or `/replay` asked for the picker (#726): once the runner
+    /// opens it, it switches to the runbook list (and, for `/replay`, asks
+    /// for the newest runbook's plan) — what Tab and Enter do by hand.
+    pub(crate) pending_runbook_open: Option<slash_palette::RunbookOpen>,
     /// In-TUI path picker overlay (#351).
     pub path_picker_visible: bool,
     pub path_picker_kind: crate::path_picker::PathPickerKind,
@@ -1434,6 +1438,7 @@ impl App {
             file_copies: Vec::new(),
             copy_counter: 0,
             copy_requests: Vec::new(),
+            pending_runbook_open: None,
             path_picker_visible: false,
             path_picker_kind: crate::path_picker::PathPickerKind::File,
             path_picker_dir: String::new(),
@@ -1510,6 +1515,25 @@ impl App {
             .unwrap_or(0);
         self.sync_confirm_mode();
         self.closed_ids.push(sid);
+    }
+
+    /// Make `profiles[idx]` this tab's LLM profile and say so, with the key
+    /// check's warning if any — Ctrl+L and `/profile` (#726).
+    pub(crate) fn switch_llm_profile(&mut self, idx: usize) {
+        let Some(profile) = self.profiles.get(idx) else {
+            return;
+        };
+        let switched_name = profile.name.clone();
+        let msg = if let Some(ref checker) = self.key_checker {
+            match checker(profile) {
+                None => format!("Switched to LLM profile: {}", switched_name),
+                Some(err) => format!("Switched to profile: {}. ⚠️ {}", switched_name, err),
+            }
+        } else {
+            format!("Switched to LLM profile: {}", switched_name)
+        };
+        self.llm_profile = Some(switched_name);
+        self.push_message(ChatBlock::System(msg));
     }
 
     /// Toggle Explain (safe mode) for the active tab via F2.
@@ -5467,17 +5491,7 @@ impl App {
                     .position(|p| p.name == self.default_profile_name)
                     .unwrap_or(0),
             };
-            self.llm_profile = Some(self.profiles[idx].name.clone());
-            let switched_name = self.profiles[idx].name.clone();
-            let msg = if let Some(ref checker) = self.key_checker {
-                match checker(&self.profiles[idx]) {
-                    None => format!("Switched to LLM profile: {}", switched_name),
-                    Some(err) => format!("Switched to profile: {}. ⚠️ {}", switched_name, err),
-                }
-            } else {
-                format!("Switched to LLM profile: {}", switched_name)
-            };
-            self.push_message(ChatBlock::System(msg));
+            self.switch_llm_profile(idx);
             return;
         }
 
@@ -8112,6 +8126,9 @@ impl App {
         // Every opening starts on the target's files; Tab switches (#668).
         self.path_picker_source = runbook_replay::PickerSource::Files;
         self.runbook_picker.error = None;
+        if let Some(open) = self.pending_runbook_open.take() {
+            self.finish_runbook_open(open);
+        }
     }
 
     pub fn close_path_picker(&mut self) {
