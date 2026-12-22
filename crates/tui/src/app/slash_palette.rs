@@ -94,14 +94,17 @@ impl App {
             // review).
             KeyCode::Tab => {
                 if let Some(cmd) = self.selected_slash_command() {
-                    let line = self.input.trim_start();
+                    // Leading spaces stay as typed (#803 review).
+                    let lead_len = self.input.len() - self.input.trim_start().len();
+                    let (lead, line) = self.input.split_at(lead_len);
+                    let lead = lead.to_string();
                     let after_slash = line.strip_prefix('/').unwrap_or(line);
                     let name_end = after_slash
                         .find(char::is_whitespace)
                         .unwrap_or(after_slash.len());
                     let rest = &after_slash[name_end..];
                     let rest = if rest.is_empty() { " " } else { rest }.to_string();
-                    let name_part = format!("/{}", cmd.name);
+                    let name_part = format!("{lead}/{}", cmd.name);
                     let cursor = name_part.chars().count() + 1;
                     self.input = format!("{name_part}{rest}");
                     self.cursor_pos = cursor.min(self.input.chars().count());
@@ -421,6 +424,18 @@ mod tests {
         app.switch_to_tab(2);
         assert!(app.slash_palette.is_none());
         assert_eq!(app.input, "/tmp", "the literal draft stays text");
+    }
+
+    #[test]
+    fn tab_keeps_leading_spaces() {
+        let mut app = app();
+        typed(&mut app, "/h");
+        app.handle_key(key(KeyCode::Home));
+        typed(&mut app, "  ");
+        assert!(app.slash_palette_open());
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.input, "  /help ");
+        assert_eq!(app.cursor_pos, 8);
     }
 
     #[test]
