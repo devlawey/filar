@@ -272,6 +272,111 @@ pub(crate) fn sanitize_output(s: &str) -> String {
     out
 }
 
+/// Word-wrap a styled line into rows of at most `width` cells (#801).
+///
+/// The rows are what a widget draws one per screen row, so a caller that
+/// counts them and a `Paragraph` without `Wrap` agree by construction: the
+/// old estimate divided the width while the paragraph broke at words, and
+/// a long line took more rows than counted. Breaks fall at spaces; the run
+/// of spaces at a break is dropped, the line's own indentation is kept; a
+/// word wider than `width` is cut between graphemes. Widths are measured
+/// per extended grapheme, as ratatui's buffer does (#758). Span styles and
+/// the line's own style are kept.
+pub(crate) fn wrap_line(line: &Line<'_>, width: usize) -> Vec<Line<'static>> {
+    let owned = |spans: Vec<Span<'static>>| {
+        let mut l = Line::from(spans).style(line.style);
+        l.alignment = line.alignment;
+        l
+    };
+    let to_owned_spans = || -> Vec<Span<'static>> {
+        line.spans
+            .iter()
+            .map(|s| Span::styled(s.content.to_string(), s.style))
+            .collect()
+    };
+    if width == 0 || line.width() <= width {
+        return vec![owned(to_owned_spans())];
+    }
+    // (grapheme, style, cells), in order.
+    let cells: Vec<(&str, ratatui::style::Style, usize)> = line
+        .spans
+        .iter()
+        .flat_map(|s| {
+            UnicodeSegmentation::graphemes(s.content.as_ref(), true)
+                .map(move |g| (g, s.style, UnicodeWidthStr::width(g)))
+        })
+        .collect();
+    // Tokens: (spaces before, word) as index ranges into `cells`.
+    let mut tokens: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
+    let mut i = 0;
+    while i < cells.len() {
+        let sep_start = i;
+        while i < cells.len() && cells[i].0 == " " {
+            i += 1;
+        }
+        let word_start = i;
+        while i < cells.len() && cells[i].0 != " " {
+            i += 1;
+        }
+        tokens.push((sep_start..word_start, word_start..i));
+    }
+    let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut col = 0usize;
+    let mut broke = false; // the open row started at a break
+    let cells_width = |r: &std::ops::Range<usize>| -> usize { cells[r.clone()].iter().map(|c| c.2).sum() };
+    for (sep, word) in tokens {
+        let sep_w = if broke && col == 0 { 0 } else { cells_width(&sep) };
+        let word_w = cells_width(&word);
+        if col + sep_w + word_w <= width {
+            if sep_w > 0 {
+                rows.last_mut().into_iter().for_each(|r| r.extend(sep.clone()));
+            }
+            rows.last_mut().into_iter().for_each(|r| r.extend(word.clone()));
+            col += sep_w + word_w;
+            continue;
+        }
+        if word_w <= width && col > 0 {
+            rows.push(word.clone().collect());
+            col = word_w;
+            broke = true;
+            continue;
+        }
+        // A word wider than a row (or a too-wide start): cut by graphemes.
+        let mut pending: Vec<usize> = if col > 0 && sep_w > 0 && col + sep_w < width {
+            sep.clone().collect()
+        } else {
+            Vec::new()
+        };
+        pending.extend(word.clone());
+        for idx in pending {
+            let w = cells[idx].2;
+            if w > 0 && col > 0 && col + w > width {
+                rows.push(Vec::new());
+                col = 0;
+                broke = true;
+                if cells[idx].0 == " " {
+                    continue;
+                }
+            }
+            rows.last_mut().into_iter().for_each(|r| r.push(idx));
+            col += w;
+        }
+    }
+    rows.into_iter()
+        .map(|row| {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            for idx in row {
+                let (g, style, _) = cells[idx];
+                match spans.last_mut() {
+                    Some(last) if last.style == style => last.content.to_mut().push_str(g),
+                    _ => spans.push(Span::styled(g.to_string(), style)),
+                }
+            }
+            owned(spans)
+        })
+        .collect()
+}
+
 /// Make the text of a command safe to put on screen (#799).
 ///
 /// A command is not output: it is what the user approves, so nothing in it
@@ -779,6 +884,47 @@ mod tests {
             assert_eq!(wrapped, vec![&text[..text.len() - 1], "a"], "{text:?}");
             assert_eq!(UnicodeWidthStr::width(wrapped[0].as_str()), 2, "{text:?}");
         }
+    }
+
+    fn row_texts(rows: &[Line<'_>]) -> Vec<String> {
+        rows.iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn wrap_line_breaks_at_words_keeps_indent_styles_and_width() {
+        // #801
+        use ratatui::style::{Color, Style};
+        let red = Style::default().fg(Color::Red);
+        let line = Line::from(vec![
+            Span::raw("   $ rsync "),
+            Span::styled("--archive --delete", red),
+            Span::raw(" /srv/a/ host:/srv/b/"),
+        ]);
+        let rows = wrap_line(&line, 14);
+        let texts = row_texts(&rows);
+        assert_eq!(
+            texts,
+            vec!["   $ rsync", "--archive", "--delete", "/srv/a/", "host:/srv/b/"],
+            "{texts:#?}"
+        );
+        assert!(rows.iter().all(|r| r.width() <= 14));
+        assert_eq!(rows[1].spans[0].style, red);
+        // Fits: unchanged, one row.
+        assert_eq!(row_texts(&wrap_line(&Line::raw("  short"), 14)), vec!["  short"]);
+        // A word wider than the row is cut between graphemes.
+        assert_eq!(
+            row_texts(&wrap_line(&Line::raw("ab /very/long/path/x"), 8)),
+            vec!["ab /very", "/long/pa", "th/x"]
+        );
+        // Wide glyphs are measured in cells.
+        let rows = wrap_line(&Line::raw("日本語 テキスト 折り返し"), 8);
+        assert!(rows.iter().all(|r| r.width() <= 8), "{:#?}", row_texts(&rows));
+        assert_eq!(row_texts(&rows), vec!["日本語", "テキスト", "折り返し"]);
+        // More rows than width division would count.
+        let line = Line::raw("aaaa bbbb cccc dddd");
+        assert!(wrap_line(&line, 7).len() > line.width().div_ceil(7));
     }
 
     #[test]

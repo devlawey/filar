@@ -9,11 +9,12 @@ use filar_core::CommandConfirmMode;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::app::runbook_replay::ReplayPreview;
 use crate::app::App;
+use crate::ui::text::wrap_line;
 
 const MAX_WIDTH: u16 = 96;
 
@@ -25,8 +26,13 @@ pub(crate) fn render_replay_preview(f: &mut Frame, app: &App, area: Rect) {
     let width = MAX_WIDTH.min(area.width.saturating_sub(4)).max(20);
     let inner_width = width.saturating_sub(2) as usize;
     let header = header_lines(app);
-    let body = body_lines(app, preview);
-    let body_rows: usize = body.iter().map(|l| wrapped_rows(l, inner_width)).sum();
+    // Wrapped here, drawn without `Wrap`: the row count behind the height
+    // and the scroll limit is the rows on screen (#801).
+    let body: Vec<Line<'static>> = body_lines(app, preview)
+        .iter()
+        .flat_map(|l| wrap_line(l, inner_width))
+        .collect();
+    let body_rows = body.len();
     // header + rule + body + rule + 2 footer rows, inside the frame.
     let chrome = header.len() as u16 + 4 + 2;
     let height = (body_rows as u16)
@@ -71,9 +77,7 @@ pub(crate) fn render_replay_preview(f: &mut Frame, app: &App, area: Rect) {
     let max_scroll = (body_rows as u16).saturating_sub(body_h);
     let scroll = preview.scroll.min(max_scroll);
     f.render_widget(
-        Paragraph::new(body)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
+        Paragraph::new(body).scroll((scroll, 0)),
         Rect::new(inner.x, inner.y + header_h + 1, inner.width, body_h),
     );
     let foot_y = inner.y + header_h + 1 + body_h;
@@ -264,15 +268,6 @@ fn section(out: &mut Vec<Line<'static>>, name: &str, items: &[String], muted: St
 }
 
 /// Rows a line takes when wrapped at `width` (at least one).
-fn wrapped_rows(line: &Line<'_>, width: usize) -> usize {
-    let w = line.width();
-    if width == 0 || w == 0 {
-        1
-    } else {
-        w.div_ceil(width)
-    }
-}
-
 fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() > max {
         s.chars()
@@ -338,6 +333,51 @@ mod tests {
             notice: None,
         });
         app
+    }
+
+    fn draw(app: &App, w: u16, h: u16) -> Vec<String> {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| render_replay_preview(f, app, f.area())).unwrap();
+        let buf = t.backend().buffer().clone();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect())
+            .collect()
+    }
+
+    /// A command whose words wrap into more rows than width division counts.
+    const WORDY: &str = "rsync --archive --delete /srv/releases/current/ backup-host:/srv/mirror/ END_OF_COMMAND";
+
+    #[test]
+    fn the_last_row_is_reachable_on_a_narrow_screen() {
+        // #801: the scroll limit counted width / columns, the paragraph broke
+        // at words, so the end of a long command stayed below the frame.
+        let mut app = app_with_preview(CommandConfirmMode::Always);
+        let preview = app.replay_preview.as_mut().unwrap();
+        for step in &mut preview.plan.steps {
+            step.command = Some(WORDY.into());
+        }
+        preview.plan.exit_criteria = vec!["FINAL_CRITERION".into()];
+        preview.scroll = u16::MAX;
+        let rows = draw(&app, 34, 16);
+        assert!(rows.iter().any(|r| r.contains("FINAL_CRITERION")), "{rows:#?}");
+        // The rows counter agrees with what is drawn: "rows a–b of b".
+        let status = rows.iter().find(|r| r.contains("rows ")).expect("rows status");
+        let nums: Vec<usize> = status
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse().ok())
+            .collect();
+        assert_eq!(nums.get(1), nums.get(2), "{status}");
+    }
+
+    #[test]
+    fn a_tall_screen_fits_the_whole_body_without_scrolling() {
+        // #801: the height comes from the rows as drawn.
+        let mut app = app_with_preview(CommandConfirmMode::Always);
+        app.replay_preview.as_mut().unwrap().plan.steps[3].command = Some(WORDY.into());
+        let rows = draw(&app, 34, 80);
+        assert!(rows.iter().any(|r| r.contains("END_OF_COMMAND")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("Use% below 90%")), "{rows:#?}");
+        assert!(!rows.iter().any(|r| r.contains("rows ")), "{rows:#?}");
     }
 
     #[test]

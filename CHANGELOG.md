@@ -13,6 +13,7 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ### Fixed
 
+- The runbook replay preview can be scrolled to its last row on a narrow screen, and the replay step window no longer cuts its keys: both now wrap rows at words up front and size themselves by the rows actually drawn, instead of estimating rows by dividing the text width while the text was wrapped at words ([#801](https://github.com/devlawey/filar/issues/801)).
 - Scrolling a session that ran a multi-line command (a heredoc, `\r\n` line ends, tabs) no longer leaves fragments of the command at the edges of the chat until a resize: the command block header, the confirmation window and the runbook/replay previews show each line of the command on its own row (the side panel shows the first line with `…`), with tabs expanded and other control characters in caret notation (`^[`, `^M`), instead of passing raw `\n`/`\t` to the terminal; a long multi-line command in the replay step window gives up rows with a "… N more lines" mark so the keys stay visible; the executor, the audit journal, exports and the model still get the original command ([#799](https://github.com/devlawey/filar/issues/799)).
 
 ## [3.6.0] - 2026-12-21

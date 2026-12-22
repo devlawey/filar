@@ -8,11 +8,12 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::app::runbook_replay::{ReplayPhase, ReplayRun, StepStatus};
 use crate::app::App;
+use crate::ui::text::wrap_line;
 
 const MAX_WIDTH: u16 = 90;
 
@@ -24,13 +25,13 @@ pub(crate) fn render_replay_window(f: &mut Frame, app: &App, area: Rect) {
     let width = MAX_WIDTH.min(area.width.saturating_sub(4)).max(24);
     // Inside the frame, with a row to spare above and below it.
     let room = area.height.saturating_sub(4).max(3) as usize;
-    let lines = window_lines(app, run, room);
     let inner_w = width.saturating_sub(2) as usize;
-    let rows: usize = lines
-        .iter()
-        .map(|l| l.width().max(1).div_ceil(inner_w.max(1)))
-        .sum();
-    let height = (rows as u16 + 2).min(area.height.saturating_sub(2)).max(5);
+    // Rows as drawn (wrapped here, no `Wrap` below): the height counts what
+    // is on screen, so the keys at the bottom are never cut (#801).
+    let lines = window_lines(app, run, room, inner_w);
+    let height = (lines.len() as u16 + 2)
+        .min(area.height.saturating_sub(2))
+        .max(5);
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     let frame = Rect::new(x, y, width, height);
@@ -41,7 +42,7 @@ pub(crate) fn render_replay_window(f: &mut Frame, app: &App, area: Rect) {
         run.plan.steps.len()
     );
     f.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+        Paragraph::new(lines).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(app.theme.accent))
@@ -58,31 +59,77 @@ pub(crate) fn render_replay_window(f: &mut Frame, app: &App, area: Rect) {
 }
 
 /// The checklist, the current step's state and the keys, in at most `room`
-/// rows: the current step and the keys always fit, and a checklist longer
-/// than the rest of the room shows the steps around the current one (review).
-pub(crate) fn window_lines(app: &App, run: &ReplayRun, room: usize) -> Vec<Line<'static>> {
+/// rows of `width` cells, already wrapped: the current step and the keys
+/// always fit, and a checklist longer than the rest of the room shows the
+/// steps around the current one (review). Other steps take one row each,
+/// cut with `…`; the current step's title wraps in full (#801).
+pub(crate) fn window_lines(
+    app: &App,
+    run: &ReplayRun,
+    room: usize,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let wrap = |lines: Vec<Line<'static>>| -> Vec<Line<'static>> {
+        lines.iter().flat_map(|l| wrap_line(l, width)).collect()
+    };
     let muted = app.theme.muted();
     let bold = Style::default()
         .fg(app.theme.fg)
         .add_modifier(Modifier::BOLD);
-    let mut tail = tail_lines(app, run, usize::MAX);
-    // A long multi-line command must not push the keys out of the window
-    // (#799 review): it gives up rows first, down to one and a "more" mark.
-    // The checklist needs up to three rows: a step and its two marks.
-    let checklist_min = run.plan.steps.len().min(3);
-    let over = (1 + tail.len() + checklist_min).saturating_sub(room);
-    if over > 0 {
-        let cmd_rows = current_command_lines(run);
-        if cmd_rows > 1 {
-            tail = tail_lines(app, run, cmd_rows.saturating_sub(over).max(2));
-        }
-    }
-    let mut out = vec![Line::from(vec![
+    let total = run.plan.steps.len();
+    let current = run.current.min(total.saturating_sub(1));
+    let step_line = |i: usize, step: &filar_agent::ReplayStep| -> Line<'static> {
+        let status = run.statuses.get(i).copied().unwrap_or(StepStatus::Pending);
+        let style = match status {
+            StepStatus::Passed | StepStatus::Manual => app.theme.success_fg(),
+            StepStatus::Failed => app.theme.danger_fg(),
+            StepStatus::Unclear => app.theme.warning_fg(),
+            _ if i == run.current => bold,
+            _ => muted,
+        };
+        let cursor = if i == run.current { ">" } else { " " };
+        Line::from(Span::styled(
+            format!("{cursor} {} {}. {}", status.mark(), step.index, step.title),
+            style,
+        ))
+    };
+    let mut current_rows = run
+        .plan
+        .steps
+        .get(current)
+        .map_or(1, |s| wrap_line(&step_line(current, s), width).len());
+    let head = wrap(vec![Line::from(vec![
         Span::styled(run.name.clone(), bold),
         Span::styled(format!("  · {}", run.target), muted),
-    ])];
-    let total = run.plan.steps.len();
-    let avail = room.saturating_sub(1 + tail.len()).max(1);
+    ])]);
+    let mut tail = wrap(tail_lines(app, run, usize::MAX));
+    // A long multi-line command must not push the keys out of the window
+    // (#799 review): it gives up rows first, down to one and a "more" mark.
+    // The checklist needs the current step and up to two marks.
+    let marks = total.saturating_sub(1).min(2);
+    let fits = |tail: &[Line<'static>], current_rows: usize| {
+        head.len() + tail.len() + current_rows + marks <= room
+    };
+    let mut max_cmd = current_command_lines(run);
+    while max_cmd > 2 && !fits(&tail, current_rows) {
+        max_cmd -= 1;
+        tail = wrap(tail_lines(app, run, max_cmd));
+    }
+    // Still too tall on a narrow screen (#801): the step's notes give up
+    // their wrap and the spacer row, then the current title — the keys
+    // keep every row they need.
+    if !fits(&tail, current_rows) {
+        tail = compact_tail(tail_lines(app, run, max_cmd), width);
+    }
+    let cut_current = !fits(&tail, current_rows);
+    if cut_current {
+        current_rows = 1;
+    }
+    let mut out = head;
+    // Rows for the checklist, counting the current step as one entry.
+    let avail = room
+        .saturating_sub(out.len() + tail.len() + current_rows.saturating_sub(1))
+        .max(1);
     let (from, to) = if total <= avail {
         (0, total)
     } else {
@@ -98,19 +145,12 @@ pub(crate) fn window_lines(app: &App, run: &ReplayRun, room: usize) -> Vec<Line<
         )));
     }
     for (i, step) in run.plan.steps.iter().enumerate().take(to).skip(from) {
-        let status = run.statuses.get(i).copied().unwrap_or(StepStatus::Pending);
-        let style = match status {
-            StepStatus::Passed | StepStatus::Manual => app.theme.success_fg(),
-            StepStatus::Failed => app.theme.danger_fg(),
-            StepStatus::Unclear => app.theme.warning_fg(),
-            _ if i == run.current => bold,
-            _ => muted,
-        };
-        let cursor = if i == run.current { ">" } else { " " };
-        out.push(Line::from(Span::styled(
-            format!("{cursor} {} {}. {}", status.mark(), step.index, step.title),
-            style,
-        )));
+        let line = step_line(i, step);
+        if i == current && !cut_current {
+            out.extend(wrap_line(&line, width));
+        } else {
+            out.push(cut_line(line, width));
+        }
     }
     if to < total {
         out.push(Line::from(Span::styled(
@@ -120,6 +160,33 @@ pub(crate) fn window_lines(app: &App, run: &ReplayRun, room: usize) -> Vec<Line<
     }
     out.append(&mut tail);
     out
+}
+
+/// The tail in as few rows as it can take: no spacer, every line but the
+/// keys cut to one row; the keys (the last line) still wrap in full.
+fn compact_tail(mut lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    let keys = lines.pop();
+    let mut out: Vec<Line<'static>> = lines
+        .into_iter()
+        .filter(|l| l.width() > 0)
+        .map(|l| cut_line(l, width))
+        .collect();
+    if let Some(keys) = keys {
+        out.extend(wrap_line(&keys, width));
+    }
+    out
+}
+
+/// One row of at most `width` cells: a longer line ends with `…`.
+fn cut_line(line: Line<'static>, width: usize) -> Line<'static> {
+    let mut rows = wrap_line(&line, width.saturating_sub(1).max(1));
+    if rows.len() <= 1 || line.width() <= width {
+        return line;
+    }
+    let mut first = rows.swap_remove(0);
+    let style = first.spans.last().map(|s| s.style).unwrap_or_default();
+    first.spans.push(Span::styled("…", style));
+    first
 }
 
 /// Lines of the current step's command as displayed (0 without one).
@@ -308,7 +375,7 @@ mod tests {
         let body: String = (1..=40).map(|i| format!("\tkey{i} = v;\n")).collect();
         r.plan.steps[1].command = Some(format!("tee /etc/x << EOF\r\n{body}EOF"));
         let app = app_with(r.clone());
-        let lines = window_lines(&app, &r, 60);
+        let lines = window_lines(&app, &r, 60, 78);
         let texts: Vec<String> = lines
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
@@ -317,7 +384,7 @@ mod tests {
         assert!(texts.iter().any(|t| t == "  $ tee /etc/x << EOF"), "{texts:#?}");
         assert!(texts.iter().any(|t| t.starts_with("            key2 = v;")), "{texts:#?}");
         // A short screen: the command is cut with a mark, the keys stay.
-        let lines = window_lines(&app, &r, 15);
+        let lines = window_lines(&app, &r, 15, 78);
         assert!(lines.len() <= 15, "{} rows", lines.len());
         let texts: Vec<String> = lines
             .iter()
@@ -327,6 +394,34 @@ mod tests {
         assert!(texts.last().is_some_and(|t| t.contains("Enter/m done by hand")), "{texts:#?}");
         let s = screen(&app);
         assert!(s.contains("Enter/m done by hand"), "{s}");
+    }
+
+    #[test]
+    fn wrapped_rows_never_push_the_keys_out_on_a_narrow_screen() {
+        // #801: the height divided the width while the paragraph broke at
+        // words; the keys at the bottom were cut. Rows are now wrapped up
+        // front and counted as drawn.
+        let mut r = run(ReplayPhase::Paused);
+        r.plan.steps[0].expect = "Filesystem Size Used Avail Use% Mounted-on /dev/mapper/vg0-root".into();
+        r.plan.steps[0].title = "check the root filesystem usage before cleaning anything".into();
+        r.verdict = Some((StepVerdict::Passed, "usage of / is 41% which is below the 90% threshold".into()));
+        let app = app_with(r.clone());
+        for h in [14u16, 16, 30] {
+            let mut t = Terminal::new(TestBackend::new(34, h)).unwrap();
+            t.draw(|f| render_replay_window(f, &app, f.area())).unwrap();
+            let buf = t.backend().buffer().clone();
+            let s: String = (0..h)
+                .map(|y| (0..34).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n")
+                .collect();
+            assert!(s.contains("Esc talk"), "height {h}:\n{s}");
+        }
+        let lines = window_lines(&app, &r, 40, 30);
+        assert!(lines.iter().all(|l| l.width() <= 30), "{lines:#?}");
+        let text: String = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>() + "\n")
+            .collect();
+        assert!(text.contains("anything"), "current step title wraps in full:\n{text}");
     }
 
     #[test]
