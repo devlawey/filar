@@ -966,6 +966,19 @@ max_bytes = 1048576             # default 1 MiB
 - Configuration only: the DB tab that connects these targets is #724.
   `CommandExecutor` and `LlmClient` are unchanged.
 
+## Slash-command aliases (`[[slash_aliases]]`, #727)
+
+`Config::slash_aliases: Vec<filar_core::SlashAlias>` holds aliases for the
+TUI's slash commands: `name` (lowercase Latin letters, digits, `-`, `_`,
+starting with a letter, at most 32 characters) and `command` (one slash
+command with its arguments, such as `"/host web1"`). `Config::load`
+checks only the shape and that names are unique (`SlashAlias::validate`).
+Whether `command` names a built-in command is checked by the front end
+that owns the command list (the TUI). The field defaults to empty, and
+embedders that build `Config` with `..Default::default()` need no change.
+An alias is data for a UI: the engine gives it no meaning of its own and
+it never reaches the agent.
+
 ## SSH credentials (password auth)
 
 For `SshAuth::Password`, the SSH password is resolved in this order:

@@ -1004,6 +1004,9 @@ pub struct App {
     copy_counter: u64,
     /// Work for the runner about copies: start, cancel, overwrite answers.
     pub copy_requests: Vec<crate::file_panels::CopyRequest>,
+    /// Aliases from `[[slash_aliases]]` that name a built-in command (#727),
+    /// as palette rows; see [`App::set_slash_aliases`].
+    pub slash_aliases: Vec<crate::slash::SlashItem>,
     /// `/runbook` or `/replay` asked for the picker (#726): once the runner
     /// opens it, it switches to the runbook list (and, for `/replay`, asks
     /// for the newest runbook's plan) — what Tab and Enter do by hand.
@@ -1439,6 +1442,7 @@ impl App {
             copy_counter: 0,
             copy_requests: Vec::new(),
             pending_runbook_open: None,
+            slash_aliases: Vec::new(),
             path_picker_visible: false,
             path_picker_kind: crate::path_picker::PathPickerKind::File,
             path_picker_dir: String::new(),
@@ -4563,8 +4567,9 @@ impl App {
                 self.cursor_pos = insert_at + clean.chars().count();
                 if was_empty
                     && self.mode == AppMode::Normal
-                    && crate::slash::parse(&self.input)
-                        .is_some_and(|(name, _)| crate::slash::find(name).is_some())
+                    && crate::slash::parse(&self.input).is_some_and(|(name, _)| {
+                        crate::slash::find(name, &self.slash_aliases).is_some()
+                    })
                 {
                     self.slash_palette = Some(slash_palette::SlashPalette::default());
                 }

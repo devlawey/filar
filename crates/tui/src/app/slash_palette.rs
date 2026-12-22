@@ -8,7 +8,7 @@ use filar_core::ChatBlock;
 use filar_core::CommandConfirmMode;
 
 use super::{App, AppMode, HostSelectRow};
-use crate::slash::{self, SlashAction, SlashArgs, SlashCommand};
+use crate::slash::{self, SlashAction, SlashArgs, SlashCommand, SlashItem};
 
 /// What `/runbook` or `/replay` asked the picker for once it opens (#726).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,9 +57,22 @@ impl App {
         self.slash_palette.is_some() && self.input.trim_start().starts_with('/')
     }
 
-    /// The commands the palette lists for the current input.
-    pub(crate) fn slash_matches(&self) -> Vec<&'static SlashCommand> {
-        slash::filter(&self.input)
+    /// The rows the palette lists for the current input: built-in
+    /// commands and aliases.
+    pub(crate) fn slash_matches(&self) -> Vec<SlashItem> {
+        slash::filter(&self.input, &self.slash_aliases)
+    }
+
+    /// Load `[[slash_aliases]]` (#727): each alias must name one built-in
+    /// command; the others are left out, and the reasons are returned for
+    /// the feed. Replaces any aliases loaded before.
+    pub fn set_slash_aliases(&mut self, aliases: &[filar_core::SlashAlias]) -> Vec<String> {
+        let mut problems = Vec::new();
+        self.slash_aliases = aliases
+            .iter()
+            .filter_map(|a| slash::alias_item(a).map_err(|e| problems.push(e)).ok())
+            .collect();
+        problems
     }
 
     /// Keys while the palette is open. `true` when the key was taken; keys
@@ -191,11 +204,14 @@ impl App {
         self.cursor_pos == lead || self.cursor_pos == lead + 1
     }
 
-    /// The highlighted command, if the filter left any.
-    fn selected_slash_command(&self) -> Option<&'static SlashCommand> {
-        let matches = self.slash_matches();
+    /// The highlighted row, if the filter left any.
+    fn selected_slash_command(&self) -> Option<SlashItem> {
+        let mut matches = self.slash_matches();
         let selected = self.slash_palette.as_ref().map_or(0, |p| p.selected);
-        matches.get(selected.min(matches.len().saturating_sub(1))).copied()
+        if matches.is_empty() {
+            return None;
+        }
+        Some(matches.swap_remove(selected.min(matches.len() - 1)))
     }
 
     fn reset_slash_selection(&mut self) {
@@ -213,16 +229,22 @@ impl App {
             Some((name, args)) => (Some(name.to_string()), args.to_string()),
             None => (None, String::new()),
         };
-        let cmd = typed
+        let item = typed
             .as_deref()
-            .and_then(slash::find)
+            .and_then(|name| slash::find(name, &self.slash_aliases))
             .or_else(|| self.selected_slash_command());
         self.close_slash_palette(true);
-        match cmd {
-            Some(cmd) => self.run_slash_command(cmd, &args),
+        match item {
+            // An alias runs the built-in command it names, through the same
+            // checks (#727): it adds no path of its own.
+            Some(item) => {
+                let (cmd, args) = item.resolve(&args);
+                self.run_slash_command(cmd, &args);
+            }
             None => {
                 let name = typed.unwrap_or_default();
-                self.push_message(ChatBlock::System(slash::unknown_hint(&name)));
+                let hint = slash::unknown_hint(&name, &self.slash_aliases);
+                self.push_message(ChatBlock::System(hint));
                 self.scroll = 0;
             }
         }
@@ -363,8 +385,8 @@ impl App {
 
     /// `/mode <name>`: the tab's own confirmation mode. `explain` is F2.
     /// A command may tighten the gate freely but never open it wider than
-    /// the mode filar was started with (config / `--confirm`): with a
-    /// stricter global mode, `/mode never` is refused. The tag-policy floor
+    /// `confirm_mode` in config.toml (`global_confirm_mode`): with a
+    /// stricter global mode, `/mode never` is refused — an alias too. The tag-policy floor
     /// applies on top, as for F2 (#414).
     fn slash_mode(&mut self, name: &str) {
         let wanted = match name.to_ascii_lowercase().as_str() {
@@ -535,7 +557,7 @@ mod tests {
     fn enter_on_a_partial_name_runs_the_highlighted_command() {
         let mut app = app();
         typed(&mut app, "/he");
-        assert_eq!(app.slash_matches().first().map(|c| c.name), Some("help"));
+        assert_eq!(app.slash_matches().first().map(|c| c.name.as_str()), Some("help"));
         app.handle_key(key(KeyCode::Enter));
         assert!(app.help_overlay_visible);
     }
@@ -995,6 +1017,72 @@ mod tests {
         assert!(last_system(&app).contains("Ранбуки доступны"));
         run(&mut app, "/replay");
         assert!(app.pending_path_picker.is_none());
+    }
+
+    // ── Aliases (#727) ───────────────────────────────────────────────
+
+    fn alias(name: &str, command: &str) -> filar_core::SlashAlias {
+        filar_core::SlashAlias {
+            name: name.into(),
+            command: command.into(),
+        }
+    }
+
+    #[test]
+    fn an_alias_runs_its_builtin_command() {
+        let mut app = app();
+        app.ssh_targets = vec![ssh("web1")];
+        let problems = app.set_slash_aliases(&[alias("web", "/host web1"), alias("rb", "/runbook")]);
+        assert!(problems.is_empty(), "{problems:?}");
+        typed(&mut app, "/we");
+        let rows = app.slash_matches();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].description, "→ /host web1");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.ctrl_o_selection, Some(1), "as /host web1");
+        assert!(!app.messages.iter().any(|m| matches!(m, ChatBlock::User(_))));
+    }
+
+    #[test]
+    fn an_alias_cannot_open_the_gate_wider_than_config() {
+        // Started with allowlist: an alias for `/mode never` meets the same
+        // refusal as the command typed by hand.
+        let mut app = App::new("test".into(), CommandConfirmMode::Allowlist);
+        assert!(app.set_slash_aliases(&[alias("yolo", "/mode never")]).is_empty());
+        run(&mut app, "/yolo");
+        assert_eq!(app.sessions[app.active].confirm_mode, CommandConfirmMode::Allowlist);
+        assert_eq!(app.confirm_mode, CommandConfirmMode::Allowlist);
+        assert!(last_system(&app).contains("config.toml"), "{}", last_system(&app));
+        // Typed arguments cannot smuggle another mode in either.
+        assert!(app.set_slash_aliases(&[alias("m", "/mode")]).is_empty());
+        run(&mut app, "/m never");
+        assert_eq!(app.confirm_mode, CommandConfirmMode::Allowlist);
+    }
+
+    #[test]
+    fn aliases_that_name_no_builtin_are_left_out_with_a_reason() {
+        let mut app = app();
+        let problems = app.set_slash_aliases(&[
+            alias("host", "/help"),
+            alias("web", "/host web1"),
+            alias("again", "/web"),
+            alias("loud", "/new now"),
+        ]);
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert_eq!(app.slash_aliases.len(), 1);
+        assert_eq!(app.slash_aliases[0].name, "web");
+        // The built-in /host is still the built-in.
+        typed(&mut app, "/host");
+        let host = crate::slash::find_builtin("host").map(|c| c.description);
+        assert_eq!(app.slash_matches().first().map(|r| r.description.as_str()), host);
+    }
+
+    #[test]
+    fn a_pasted_alias_opens_the_palette() {
+        let mut app = app();
+        app.set_slash_aliases(&[alias("rb", "/runbook")]);
+        app.paste_text("/rb");
+        assert!(app.slash_palette_open());
     }
 
     #[test]

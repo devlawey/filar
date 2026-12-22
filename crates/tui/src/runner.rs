@@ -786,6 +786,8 @@ pub struct TuiConfig {
     pub global_confirm_mode: CommandConfirmMode,
     /// Tag-bound confirmation policies from `[[tag_policies]]` (#414).
     pub tag_policies: Vec<filar_core::TagPolicy>,
+    /// Slash-command aliases from `[[slash_aliases]]` (#727).
+    pub slash_aliases: Vec<filar_core::SlashAlias>,
     /// Host groups from `[[host_groups]]` (#418). Targets that are members
     /// of a read-only group get a [`filar_transport::ReadOnlyExecutor`]
     /// around every SSH executor swapped in for their session (#419).
@@ -2309,6 +2311,13 @@ async fn run_app(
     // come from config only — the GUI has no editor for them.
     app.global_confirm_mode = config.global_confirm_mode;
     app.tag_policies = config.tag_policies.clone();
+    // Slash aliases (#727): one that names no built-in command is left out
+    // and said so in the feed, not a reason to refuse to start.
+    for problem in app.set_slash_aliases(&config.slash_aliases) {
+        app.push_message(filar_core::ChatBlock::System(format!(
+            "[[slash_aliases]]: {problem}"
+        )));
+    }
     // Load available LLM profiles and default profile name.
     app.key_checker = Some(config.key_checker.clone());
     // Wire the App to the same StaticSecretProvider instance used by the
@@ -7876,6 +7885,7 @@ mod tests {
             confirm_mode: CommandConfirmMode::Always,
             global_confirm_mode: CommandConfirmMode::Always,
             tag_policies: Vec::new(),
+            slash_aliases: Vec::new(),
             host_groups: Vec::new(),
             initial_group: None,
             initial_fleet: None,

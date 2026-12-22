@@ -344,7 +344,7 @@ pub(crate) fn help_registry() -> Vec<HelpEntry> {
         },
         HelpEntry {
             key: "/ + name",
-            desc: "Commands: /runbook, /replay (plan of the newest runbook by file time), /host [name], /new, /close, /mode <always|allowlist|explain|never> (never looser than config), /profile <name>, /save, /help",
+            desc: "Commands: /runbook, /replay (plan of the newest runbook by file time), /host [name], /new, /close, /mode <always|allowlist|explain|never> (never looser than config), /profile <name>, /save, /help; plus your [[slash_aliases]] (shown with their expansion)",
             section: "Input",
             available: |m| m == AppMode::Normal,
         },
