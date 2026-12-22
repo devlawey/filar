@@ -46,6 +46,13 @@ pub struct Config {
     #[serde(default)]
     pub tag_policies: Vec<TagPolicy>,
 
+    /// Slash-command aliases from `[[slash_aliases]]` (#727): a short name
+    /// for one built-in TUI command with its arguments (`/web` →
+    /// `/host web1`). Data only: an alias calls the same UI path as the
+    /// command it names and nothing more.
+    #[serde(default)]
+    pub slash_aliases: Vec<SlashAlias>,
+
     /// Named host groups from `[[host_groups]]` (#418): a tag-intersection
     /// selection plus the policy, limits and LLM profile its members share.
     #[serde(default)]
@@ -155,6 +162,7 @@ impl Default for Config {
             timeouts: TimeoutConfig::default(),
             confirm_mode: CommandConfirmMode::Allowlist,
             tag_policies: Vec::new(),
+            slash_aliases: Vec::new(),
             host_groups: Vec::new(),
             save_dir: None,
             save_runbook: default_save_runbook(),
@@ -1612,6 +1620,70 @@ impl CommandConfirmMode {
     }
 }
 
+/// A slash-command alias (#727), from `[[slash_aliases]]`.
+///
+/// `command` is one built-in TUI command with its arguments, written as
+/// typed in the palette (`/host web1`). Here only its shape is checked;
+/// that it names a built-in command is checked by the TUI, which owns the
+/// command list. An alias can never be text for the agent, a shell escape
+/// or another alias.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SlashAlias {
+    /// Name typed after `/`: lowercase Latin letters, digits, `-` and `_`,
+    /// starting with a letter, at most 32 characters.
+    pub name: String,
+    /// The command it stands for, e.g. `/host web1`.
+    pub command: String,
+}
+
+impl SlashAlias {
+    /// Check the name and the shape of the command.
+    pub fn validate(&self) -> Result<()> {
+        let name = &self.name;
+        let name_ok = !name.is_empty()
+            && name.len() <= 32
+            && name.starts_with(|c: char| c.is_ascii_lowercase())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+        if !name_ok {
+            return Err(CoreError::Config(format!(
+                "[[slash_aliases]] name {name:?}: use lowercase Latin letters, digits, - and _, \
+                 starting with a letter, at most 32 characters"
+            )));
+        }
+        let command = self.command.trim();
+        let rest = command.strip_prefix('/').unwrap_or("");
+        let shape_ok = !rest.is_empty()
+            && !rest.starts_with('/')
+            && !rest.starts_with(char::is_whitespace)
+            && !command.chars().any(char::is_control);
+        if !shape_ok {
+            return Err(CoreError::Config(format!(
+                "[[slash_aliases]] {name}: command must be one slash command such as \
+                 \"/host web1\", got {:?}",
+                self.command
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Every alias valid on its own, and no name twice.
+fn validate_slash_aliases(aliases: &[SlashAlias]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for alias in aliases {
+        alias.validate()?;
+        if !seen.insert(alias.name.as_str()) {
+            return Err(CoreError::Config(format!(
+                "[[slash_aliases]] name {:?} is used twice",
+                alias.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// A tag-bound confirmation policy (#414), from `[[tag_policies]]`.
 ///
 /// A policy may only **tighten** `confirm_mode` for targets whose SSH,
@@ -2873,6 +2945,7 @@ impl Config {
             LlmConfig::from(p).validate()?;
         }
         cfg.timeouts.validate()?;
+        validate_slash_aliases(&cfg.slash_aliases)?;
         for group in &cfg.host_groups {
             group.validate()?;
         }
@@ -3267,6 +3340,38 @@ api_base_url = "https://open.bigmodel.cn/api/paas/v4"
         assert!(Explain.strictness() > Always.strictness());
         assert!(Always.strictness() > Allowlist.strictness());
         assert!(Allowlist.strictness() > Never.strictness());
+    }
+
+    #[test]
+    fn slash_aliases_parse_and_validate() {
+        let cfg: Config = toml::from_str(
+            r#"
+[[slash_aliases]]
+name = "web"
+command = "/host web1"
+
+[[slash_aliases]]
+name = "rb"
+command = "/runbook"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.slash_aliases.len(), 2);
+        assert_eq!(cfg.slash_aliases[0].command, "/host web1");
+        assert!(validate_slash_aliases(&cfg.slash_aliases).is_ok());
+        let alias = |name: &str, command: &str| SlashAlias {
+            name: name.into(),
+            command: command.into(),
+        };
+        for bad in ["", "Web", "1web", "we b", "web/x", "ве"] {
+            assert!(alias(bad, "/help").validate().is_err(), "name {bad:?}");
+        }
+        for bad in ["help", "!rm -rf /", "//etc", "/", "/ help", "/host\nweb", "rm"] {
+            assert!(alias("x", bad).validate().is_err(), "command {bad:?}");
+        }
+        assert!(alias("web-1_a", " /host web1 ").validate().is_ok());
+        let dup = [alias("a", "/help"), alias("a", "/new")];
+        assert!(validate_slash_aliases(&dup).is_err());
     }
 
     #[test]

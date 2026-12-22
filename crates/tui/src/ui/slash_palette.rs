@@ -48,6 +48,7 @@ pub(crate) fn render_slash_palette(f: &mut Frame, app: &App, chat: Rect) {
             Style::default().fg(app.theme.fg)
         };
         let mut spans = vec![Span::styled(format!("{mark} /{}", cmd.name), name_style)];
+        // An alias shows what it expands to (`→ /host web1`).
         if !cmd.usage.is_empty() {
             spans.push(Span::styled(format!(" {}", cmd.usage), muted));
         }

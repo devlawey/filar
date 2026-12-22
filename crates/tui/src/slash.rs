@@ -159,40 +159,152 @@ pub fn fold_name(name: &str) -> String {
         .collect()
 }
 
-/// The command named exactly `name` (either layout).
-pub fn find(name: &str) -> Option<&'static SlashCommand> {
+/// The built-in command named exactly `name` (either layout).
+pub fn find_builtin(name: &str) -> Option<&'static SlashCommand> {
     let folded = fold_name(name);
     COMMANDS.iter().find(|c| c.name == folded)
 }
 
-/// Commands for the palette, given the input line: those whose name starts
+/// What a palette row runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlashTarget {
+    /// A built-in command.
+    Builtin(&'static SlashCommand),
+    /// An alias from `[[slash_aliases]]` (#727): the built-in command it
+    /// names and that command's arguments.
+    Alias {
+        /// The built-in command.
+        command: &'static SlashCommand,
+        /// Its arguments as written in the config.
+        args: String,
+    },
+}
+
+/// One row of the palette: a built-in command or an alias.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashItem {
+    /// Name typed after `/`.
+    pub name: String,
+    /// Arguments as shown (`<имя>`), empty if none.
+    pub usage: String,
+    /// One line: the command's description, or what an alias expands to.
+    pub description: String,
+    /// What it runs.
+    pub target: SlashTarget,
+}
+
+impl SlashItem {
+    fn builtin(cmd: &'static SlashCommand) -> Self {
+        Self {
+            name: cmd.name.to_string(),
+            usage: cmd.usage.to_string(),
+            description: cmd.description.to_string(),
+            target: SlashTarget::Builtin(cmd),
+        }
+    }
+
+    /// The built-in command to run and its arguments: an alias's own
+    /// arguments first, then those typed after the alias.
+    pub fn resolve(&self, typed_args: &str) -> (&'static SlashCommand, String) {
+        match &self.target {
+            SlashTarget::Builtin(cmd) => (cmd, typed_args.to_string()),
+            SlashTarget::Alias { command, args } => {
+                let joined = [args.as_str(), typed_args]
+                    .iter()
+                    .filter(|a| !a.is_empty())
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                (command, joined)
+            }
+        }
+    }
+}
+
+/// An alias from the config as a palette row, or why it cannot be one: its
+/// name is a built-in command's, or its command is no built-in command (an
+/// alias of an alias included), or the arguments do not fit that command.
+/// The config already checked the shape (`SlashAlias::validate`).
+pub fn alias_item(alias: &filar_core::SlashAlias) -> Result<SlashItem, String> {
+    if find_builtin(&alias.name).is_some() {
+        return Err(format!(
+            "алиас /{} совпадает со встроенной командой и не загружен",
+            alias.name
+        ));
+    }
+    let Some((name, args)) = parse(alias.command.trim()) else {
+        return Err(format!("алиас /{}: «{}» — не slash-команда", alias.name, alias.command));
+    };
+    let Some(command) = find_builtin(name) else {
+        return Err(format!(
+            "алиас /{}: «/{name}» — не встроенная команда (алиас может вызывать только \
+             встроенную команду)",
+            alias.name
+        ));
+    };
+    if command.args == SlashArgs::None && !args.is_empty() {
+        return Err(format!(
+            "алиас /{}: /{} не принимает аргументов",
+            alias.name, command.name
+        ));
+    }
+    let shown = if args.is_empty() {
+        format!("/{}", command.name)
+    } else {
+        format!("/{} {args}", command.name)
+    };
+    Ok(SlashItem {
+        name: alias.name.clone(),
+        usage: String::new(),
+        description: format!("→ {shown}"),
+        target: SlashTarget::Alias {
+            command,
+            args: args.to_string(),
+        },
+    })
+}
+
+/// Every palette row: the built-in commands, then the aliases.
+pub fn all_items(aliases: &[SlashItem]) -> Vec<SlashItem> {
+    COMMANDS
+        .iter()
+        .map(SlashItem::builtin)
+        .chain(aliases.iter().cloned())
+        .collect()
+}
+
+/// The row named exactly `name` (either layout): a built-in command or an
+/// alias.
+pub fn find(name: &str, aliases: &[SlashItem]) -> Option<SlashItem> {
+    let folded = fold_name(name);
+    all_items(aliases).into_iter().find(|i| i.name == folded)
+}
+
+/// Rows for the palette, given the input line: those whose name starts
 /// with the typed name, then those that contain it; everything for `/`
-/// alone. Once arguments are typed only the exact command stays.
-pub fn filter(input: &str) -> Vec<&'static SlashCommand> {
+/// alone. Once arguments are typed only the exact row stays.
+pub fn filter(input: &str, aliases: &[SlashItem]) -> Vec<SlashItem> {
     let Some((name, _)) = parse(input) else {
-        return COMMANDS.iter().collect();
+        return all_items(aliases);
     };
     let typed_args = input
         .trim_start()
         .strip_prefix('/')
         .is_some_and(|rest| rest.contains(char::is_whitespace));
     if typed_args {
-        return find(name).into_iter().collect();
+        return find(name, aliases).into_iter().collect();
     }
     let folded = fold_name(name);
-    let mut out: Vec<&'static SlashCommand> =
-        COMMANDS.iter().filter(|c| c.name.starts_with(&folded)).collect();
-    out.extend(
-        COMMANDS
-            .iter()
-            .filter(|c| !c.name.starts_with(&folded) && c.name.contains(&folded)),
-    );
+    let items = all_items(aliases);
+    let (mut out, rest): (Vec<SlashItem>, Vec<SlashItem>) =
+        items.into_iter().partition(|i| i.name.starts_with(&folded));
+    out.extend(rest.into_iter().filter(|i| i.name.contains(&folded)));
     out
 }
 
 /// The hint for a name that is no command: what is there instead.
-pub fn unknown_hint(name: &str) -> String {
-    let list: Vec<String> = COMMANDS.iter().map(|c| format!("/{}", c.name)).collect();
+pub fn unknown_hint(name: &str, aliases: &[SlashItem]) -> String {
+    let list: Vec<String> = all_items(aliases).iter().map(|c| format!("/{}", c.name)).collect();
     format!(
         "Нет команды /{name}. Доступны: {}. Текст агенту не отправлен; \
          путь, начинающийся со слэша, вводится как //путь.",
@@ -219,28 +331,71 @@ mod tests {
     fn names_match_on_the_russian_layout() {
         assert_eq!(fold_name("HELP"), "help");
         assert_eq!(fold_name("рудз"), "help");
-        assert_eq!(find("рудз").map(|c| c.action), Some(SlashAction::Help));
-        assert!(find("nope").is_none());
+        assert_eq!(find_builtin("рудз").map(|c| c.action), Some(SlashAction::Help));
+        assert!(find_builtin("nope").is_none());
+    }
+
+    fn names(items: &[SlashItem]) -> Vec<&str> {
+        items.iter().map(|i| i.name.as_str()).collect()
     }
 
     #[test]
     fn the_palette_filters_as_the_name_is_typed() {
-        assert_eq!(filter("/").len(), COMMANDS.len());
-        assert_eq!(filter("/he").first().map(|c| c.name), Some("help"));
-        assert_eq!(filter("/elp").first().map(|c| c.name), Some("help"), "contains");
+        let f = |q: &str| filter(q, &[]);
+        assert_eq!(f("/").len(), COMMANDS.len());
+        assert_eq!(names(&f("/he")).first(), Some(&"help"));
+        assert_eq!(names(&f("/elp")).first(), Some(&"help"), "contains");
         // Prefix matches come before those that only contain the name.
-        let names: Vec<&str> = filter("/r").iter().map(|c| c.name).collect();
-        assert_eq!(&names[..2], ["runbook", "replay"], "{names:?}");
-        assert!(names.contains(&"profile"), "{names:?}");
-        assert_eq!(filter("/ру").first().map(|c| c.name), Some("help"), "ЙЦУКЕН");
-        assert!(filter("/zzz").is_empty());
-        assert_eq!(filter("/help x").len(), 1, "args: the exact command only");
-        assert!(filter("/he x").is_empty(), "args after a partial name: nothing");
+        let r = f("/r");
+        assert_eq!(&names(&r)[..2], ["runbook", "replay"]);
+        assert!(names(&r).contains(&"profile"));
+        assert_eq!(names(&f("/ру")).first(), Some(&"help"), "ЙЦУКЕН");
+        assert!(f("/zzz").is_empty());
+        assert_eq!(f("/help x").len(), 1, "args: the exact command only");
+        assert!(f("/he x").is_empty(), "args after a partial name: nothing");
+    }
+
+    fn alias(name: &str, command: &str) -> filar_core::SlashAlias {
+        filar_core::SlashAlias {
+            name: name.into(),
+            command: command.into(),
+        }
+    }
+
+    #[test]
+    fn aliases_name_one_builtin_command() {
+        // #727
+        let web = alias_item(&alias("web", "/host web1")).unwrap();
+        assert_eq!(web.description, "→ /host web1");
+        let (cmd, args) = web.resolve("");
+        assert_eq!((cmd.action, args.as_str()), (SlashAction::Host, "web1"));
+        let rb = alias_item(&alias("rb", " /RUNBOOK ")).unwrap();
+        assert_eq!(rb.resolve("").0.action, SlashAction::Runbook);
+        // Typed arguments follow the alias's own.
+        let h = alias_item(&alias("h", "/host")).unwrap();
+        assert_eq!(h.resolve("db1").1, "db1");
+        // Refused: a built-in's name, no built-in, an alias of an alias,
+        // arguments a command does not take.
+        assert!(alias_item(&alias("host", "/help")).is_err());
+        assert!(alias_item(&alias("x", "/nope")).is_err());
+        assert!(alias_item(&alias("y", "/web")).is_err(), "alias of an alias");
+        assert!(alias_item(&alias("z", "/new now")).is_err());
+    }
+
+    #[test]
+    fn the_palette_lists_aliases_after_the_builtins() {
+        let aliases = vec![alias_item(&alias("web", "/host web1")).unwrap()];
+        let all = filter("/", &aliases);
+        assert_eq!(all.len(), COMMANDS.len() + 1);
+        assert_eq!(all.last().map(|i| i.name.as_str()), Some("web"));
+        assert_eq!(names(&filter("/we", &aliases)), ["web"]);
+        assert_eq!(find("цуи", &aliases).map(|i| i.name), Some("web".into()), "ЙЦУКЕН");
+        assert!(unknown_hint("x", &aliases).contains("/web"));
     }
 
     #[test]
     fn the_unknown_hint_lists_the_commands() {
-        let hint = unknown_hint("foo");
+        let hint = unknown_hint("foo", &[]);
         assert!(hint.contains("/foo") && hint.contains("/help"), "{hint}");
     }
 }

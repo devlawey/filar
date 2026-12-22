@@ -40,7 +40,7 @@ pub use config::{
     KeePassXcProviderConfig, KubeCluster, KubeGroup, LlmConfig, LlmProfile, NetAuth,
     NetPasswordSource, NetTarget, NetVendor, ProviderItemsConfig,
     RiskScorerConfig, RiskScorerKind, SecretProviderConfig, SecretProviderKind, SshAuth, SshTarget,
-    TagPolicy, TimeoutConfig, WinrmAuth, WinrmPasswordSource, WinrmTarget, WinrmTransport,
+    SlashAlias, TagPolicy, TimeoutConfig, WinrmAuth, WinrmPasswordSource, WinrmTarget, WinrmTransport,
     DEFAULT_AUDIT_MAX_FILE_MB, DEFAULT_AUDIT_RETENTION_DAYS,
     DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_COMPACT_AT_TOKENS, DEFAULT_DB_MAX_BYTES, DEFAULT_DB_MAX_ROWS,
     DEFAULT_DB_TIMEOUT_SECS, DEFAULT_MYSQL_PORT, DEFAULT_POSTGRES_PORT, DEFAULT_KUBE_REQUEST_TIMEOUT_SECS,

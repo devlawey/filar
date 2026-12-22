@@ -1377,6 +1377,7 @@ async fn run() -> anyhow::Result<()> {
         // (#414).
         global_confirm_mode: config.confirm_mode,
         tag_policies: config.tag_policies.clone(),
+        slash_aliases: config.slash_aliases.clone(),
         host_groups,
         initial_group: cli_group,
         initial_fleet: loaded.fleet,

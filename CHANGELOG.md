@@ -13,6 +13,7 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ### Added
 
+- Slash-command aliases from `[[slash_aliases]]` in `config.toml` (`name`, `command` = one built-in command with arguments, e.g. `/web` → `/host web1`): shown in the palette with their expansion, they call the built-in command's path and nothing more, so an alias for `/mode never` meets the same refusal as the typed command; an alias that shadows a built-in, names another alias or no command is left out with a note in the feed, a malformed one fails the config load. `USER_GUIDE.md` gets a section on slash commands and aliases ([#727](https://github.com/devlawey/filar/issues/727)).
 - Built-in slash commands: `/runbook`, `/replay` (plan of the newest runbook), `/host [name]`, `/new`, `/close`, `/mode <always|allowlist|explain|never>`, `/profile <name>`, `/save`, `/help`; each takes the path its key already takes, with the same refusals. `/mode` tightens freely but never sets a mode looser than the one filar was started with, and tag policies still apply ([#726](https://github.com/devlawey/filar/issues/726)).
 - Slash-command palette in the input line: `/` at the start of an empty line opens a filtered list of commands (Enter runs, Tab completes, Esc closes, names also typed on the Russian layout); a command drives the UI and is never sent to the agent, an unknown one gets a hint with the list, `//` still types a literal slash and `/` inside text still opens the path picker. First command: `/help` ([#725](https://github.com/devlawey/filar/issues/725)).
 
