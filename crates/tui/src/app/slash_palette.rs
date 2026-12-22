@@ -1,0 +1,294 @@
+//! The slash-command palette in the input line (#725): `/` at the start of
+//! an empty line opens it, the line itself is the query, Enter runs the
+//! command. Pure parsing and the registry live in [`crate::slash`].
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use filar_core::ChatBlock;
+
+use super::App;
+use crate::slash::{self, SlashAction, SlashCommand};
+
+/// State of the open palette; the query is `App::input`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlashPalette {
+    /// Highlighted row among the filtered commands.
+    pub selected: usize,
+}
+
+impl App {
+    /// Open the palette with `/` in the empty input line.
+    pub(super) fn open_slash_palette(&mut self) {
+        self.input = "/".into();
+        self.cursor_pos = 1;
+        self.slash_palette = Some(SlashPalette::default());
+    }
+
+    /// Close the palette; `clear` also empties the input line.
+    pub(crate) fn close_slash_palette(&mut self, clear: bool) {
+        self.slash_palette = None;
+        if clear {
+            self.input.clear();
+            self.cursor_pos = 0;
+        }
+    }
+
+    /// The commands the palette lists for the current input.
+    pub(crate) fn slash_matches(&self) -> Vec<&'static SlashCommand> {
+        slash::filter(&self.input)
+    }
+
+    /// Keys while the palette is open. `true` when the key was taken; keys
+    /// it leaves (cursor moves, Ctrl combinations) go on as usual.
+    pub(super) fn handle_slash_palette_key(&mut self, key: &KeyEvent) -> bool {
+        if self.slash_palette.is_none() {
+            return false;
+        }
+        // The line stopped being a command (a tab switch, a recalled line):
+        // the palette has nothing to show.
+        if !self.input.trim_start().starts_with('/') {
+            self.slash_palette = None;
+            return false;
+        }
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => {
+                self.close_slash_palette(true);
+                true
+            }
+            KeyCode::Up => {
+                if let Some(p) = self.slash_palette.as_mut() {
+                    p.selected = p.selected.saturating_sub(1);
+                }
+                true
+            }
+            KeyCode::Down => {
+                let n = self.slash_matches().len();
+                if let Some(p) = self.slash_palette.as_mut() {
+                    if p.selected + 1 < n {
+                        p.selected += 1;
+                    }
+                }
+                true
+            }
+            KeyCode::Tab => {
+                if let Some(cmd) = self.selected_slash_command() {
+                    self.input = format!("/{} ", cmd.name);
+                    self.cursor_pos = self.input.chars().count();
+                    self.reset_slash_selection();
+                }
+                true
+            }
+            KeyCode::Enter => {
+                self.submit_slash_line();
+                true
+            }
+            // A second `/` right after the first is a literal slash, as in
+            // the path picker (#670): `//etc/hosts` goes to the agent as
+            // `/etc/hosts`.
+            KeyCode::Char('/') if plain && self.input == "/" => {
+                self.close_slash_palette(false);
+                self.history_pos = None;
+                true
+            }
+            KeyCode::Char(c) if plain => {
+                self.history_pos = None;
+                self.insert_char(c);
+                self.reset_slash_selection();
+                true
+            }
+            KeyCode::Backspace => {
+                self.history_pos = None;
+                self.backspace_at_cursor();
+                if !self.input.trim_start().starts_with('/') {
+                    // The slash itself is gone: plain input again.
+                    self.close_slash_palette(false);
+                } else {
+                    self.reset_slash_selection();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The highlighted command, if the filter left any.
+    fn selected_slash_command(&self) -> Option<&'static SlashCommand> {
+        let matches = self.slash_matches();
+        let selected = self.slash_palette.as_ref().map_or(0, |p| p.selected);
+        matches.get(selected.min(matches.len().saturating_sub(1))).copied()
+    }
+
+    fn reset_slash_selection(&mut self) {
+        if let Some(p) = self.slash_palette.as_mut() {
+            p.selected = 0;
+        }
+    }
+
+    /// Enter in the palette: run the command typed exactly, else the
+    /// highlighted one; a name that is no command gets a hint. Never sent
+    /// to the agent.
+    fn submit_slash_line(&mut self) {
+        let line = self.input.clone();
+        let (typed, args) = match slash::parse(&line) {
+            Some((name, args)) => (Some(name.to_string()), args.to_string()),
+            None => (None, String::new()),
+        };
+        let cmd = typed
+            .as_deref()
+            .and_then(slash::find)
+            .or_else(|| self.selected_slash_command());
+        self.close_slash_palette(true);
+        match cmd {
+            Some(cmd) => self.run_slash_command(cmd, &args),
+            None => {
+                let name = typed.unwrap_or_default();
+                self.push_message(ChatBlock::System(slash::unknown_hint(&name)));
+                self.scroll = 0;
+            }
+        }
+    }
+
+    /// Run a command: it calls the UI path the keys already take.
+    pub(crate) fn run_slash_command(&mut self, cmd: &SlashCommand, _args: &str) {
+        match cmd.action {
+            SlashAction::Help => {
+                if !self.help_overlay_visible {
+                    self.toggle_help_overlay();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::AppMode;
+    use filar_core::CommandConfirmMode;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn typed(app: &mut App, s: &str) {
+        for c in s.chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    fn app() -> App {
+        App::new("test".into(), CommandConfirmMode::Always)
+    }
+
+    fn last_system(app: &App) -> String {
+        app.messages
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                ChatBlock::System(s) => Some(s.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn slash_in_an_empty_line_opens_the_palette_not_the_picker() {
+        let mut app = app();
+        typed(&mut app, "/");
+        assert!(app.slash_palette.is_some());
+        assert_eq!(app.input, "/");
+        assert!(app.pending_path_picker.is_none());
+    }
+
+    #[test]
+    fn slash_at_a_path_token_in_text_still_opens_the_picker() {
+        let mut app = app();
+        typed(&mut app, "cat ");
+        typed(&mut app, "/");
+        assert!(app.slash_palette.is_none());
+        assert_eq!(app.pending_path_picker, Some(crate::path_picker::PathPickerKind::File));
+    }
+
+    #[test]
+    fn a_second_slash_types_a_literal_one() {
+        let mut app = app();
+        typed(&mut app, "//etc/hosts");
+        assert!(app.slash_palette.is_none());
+        assert_eq!(app.input, "/etc/hosts");
+    }
+
+    #[test]
+    fn enter_runs_the_command_and_sends_nothing() {
+        let mut app = app();
+        typed(&mut app, "/help");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.help_overlay_visible);
+        assert!(app.slash_palette.is_none());
+        assert!(app.input.is_empty());
+        assert!(app.input_history.is_empty(), "not a message");
+        assert!(!app.messages.iter().any(|m| matches!(m, ChatBlock::User(_))));
+        assert_eq!(app.mode, AppMode::Normal);
+    }
+
+    #[test]
+    fn enter_on_a_partial_name_runs_the_highlighted_command() {
+        let mut app = app();
+        typed(&mut app, "/he");
+        assert_eq!(app.slash_matches().first().map(|c| c.name), Some("help"));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.help_overlay_visible);
+    }
+
+    #[test]
+    fn the_russian_layout_runs_the_same_command() {
+        let mut app = app();
+        typed(&mut app, "/рудз");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.help_overlay_visible);
+    }
+
+    #[test]
+    fn esc_closes_the_palette_and_clears_the_line() {
+        let mut app = app();
+        typed(&mut app, "/he");
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.slash_palette.is_none());
+        assert!(app.input.is_empty());
+        assert!(!app.help_overlay_visible);
+    }
+
+    #[test]
+    fn an_unknown_command_gets_a_hint_and_is_not_sent() {
+        let mut app = app();
+        typed(&mut app, "/zzz");
+        assert!(app.slash_matches().is_empty());
+        app.handle_key(key(KeyCode::Enter));
+        let hint = last_system(&app);
+        assert!(hint.contains("/zzz") && hint.contains("/help"), "{hint}");
+        assert!(app.input.is_empty());
+        assert!(!app.messages.iter().any(|m| matches!(m, ChatBlock::User(_))));
+        assert_eq!(app.mode, AppMode::Normal);
+    }
+
+    #[test]
+    fn backspacing_the_slash_leaves_the_palette() {
+        let mut app = app();
+        typed(&mut app, "/h");
+        app.handle_key(key(KeyCode::Backspace));
+        assert!(app.slash_palette.is_some());
+        app.handle_key(key(KeyCode::Backspace));
+        assert!(app.slash_palette.is_none());
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn tab_completes_the_highlighted_name() {
+        let mut app = app();
+        typed(&mut app, "/h");
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.input, "/help ");
+        assert!(app.slash_palette.is_some());
+    }
+}

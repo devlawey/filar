@@ -11,6 +11,10 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ## [Unreleased]
 
+### Added
+
+- Slash-command palette in the input line: `/` at the start of an empty line opens a filtered list of commands (Enter runs, Tab completes, Esc closes, names also typed on the Russian layout); a command drives the UI and is never sent to the agent, an unknown one gets a hint with the list, `//` still types a literal slash and `/` inside text still opens the path picker. First command: `/help` ([#725](https://github.com/devlawey/filar/issues/725)).
+
 ### Fixed
 
 - The runbook replay preview can be scrolled to its last row on a narrow screen, and the replay step window no longer cuts its keys: both now wrap rows at words up front and size themselves by the rows actually drawn, instead of estimating rows by dividing the text width while the text was wrapped at words ([#801](https://github.com/devlawey/filar/issues/801)).

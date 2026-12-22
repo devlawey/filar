@@ -610,6 +610,7 @@ impl HostSelectRow {
 
 pub mod pod_tab;
 pub mod runbook_replay;
+pub mod slash_palette;
 pub mod winrm_tab;
 pub use winrm_tab::WinrmTabState;
 pub mod net_tab;
@@ -1003,6 +1004,9 @@ pub struct App {
     copy_counter: u64,
     /// Work for the runner about copies: start, cancel, overwrite answers.
     pub copy_requests: Vec<crate::file_panels::CopyRequest>,
+    /// The slash-command palette (#725), open while the input line is a
+    /// `/command`; the input line is its query.
+    pub slash_palette: Option<slash_palette::SlashPalette>,
     /// In-TUI path picker overlay (#351).
     pub path_picker_visible: bool,
     pub path_picker_kind: crate::path_picker::PathPickerKind,
@@ -1428,6 +1432,7 @@ impl App {
             file_copies: Vec::new(),
             copy_counter: 0,
             copy_requests: Vec::new(),
+            slash_palette: None,
             path_picker_visible: false,
             path_picker_kind: crate::path_picker::PathPickerKind::File,
             path_picker_dir: String::new(),
@@ -5569,6 +5574,12 @@ impl App {
             return;
         }
 
+        // The slash palette (#725) takes its keys before the side panel and
+        // the Normal-mode editing; anything it leaves goes on as usual.
+        if self.mode == AppMode::Normal && self.handle_slash_palette_key(&key) {
+            return;
+        }
+
         // Side panel (#431): ^J, and Esc/Up/Down while it is open. After
         // the overlays, so an overlay's Esc stays the overlay's. A canary
         // stage window's host picker comes first (#705 review).
@@ -5845,6 +5856,10 @@ impl App {
                     // in one batch) is the same `//` as in the overlay (#670).
                     if c == '/' && self.pending_path_picker.take().is_some() {
                         self.insert_char('/');
+                    // `/` in an empty line opens the command palette (#725);
+                    // inside text it stays the path picker (below).
+                    } else if c == '/' && self.input.is_empty() {
+                        self.open_slash_palette();
                     // In the fleet `/` is just a character: the picker
                     // browses one host (#432).
                     // Nor in a pod tab: the picker reads the local disk (#565).
@@ -14405,13 +14420,17 @@ mod tests {
 
     #[test]
     fn slash_at_path_token_start_queues_file_picker() {
+        // In an empty line `/` opens the command palette (#725); a path
+        // token inside text still opens the picker.
         let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        app.input = "cat ".into();
+        app.cursor_pos = 4;
         app.handle_key(crossterm::event::KeyEvent::new(
             crossterm::event::KeyCode::Char('/'),
             crossterm::event::KeyModifiers::NONE,
         ));
         assert_eq!(
-            app.input, "",
+            app.input, "cat ",
             "slash must not be inserted when picker opens"
         );
         assert_eq!(
@@ -14446,12 +14465,16 @@ mod tests {
 
     #[test]
     fn double_slash_types_a_literal_slash() {
+        // At a path token in text (#725: in an empty line `/` is the command
+        // palette, where `//` is literal too — `slash_palette` tests).
         let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        app.input = "cat ".into();
+        app.cursor_pos = 4;
         press_and_open(&mut app, '/');
         assert!(app.path_picker_visible, "first `/` opens the picker");
         press_and_open(&mut app, '/');
-        assert_eq!(app.input, "/");
-        assert_eq!(app.cursor_pos, 1);
+        assert_eq!(app.input, "cat /");
+        assert_eq!(app.cursor_pos, 5);
         assert!(!app.path_picker_visible, "second `/` closes the picker");
         assert!(app.pending_path_picker.is_none());
     }
@@ -14498,10 +14521,12 @@ mod tests {
     #[test]
     fn slash_while_the_picker_is_loading_is_literal() {
         let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        app.input = "cat ".into();
+        app.cursor_pos = 4;
         press_and_open(&mut app, '/');
         assert!(app.path_picker_loading, "a fresh picker is still loading");
         press_and_open(&mut app, '/');
-        assert_eq!(app.input, "/");
+        assert_eq!(app.input, "cat /");
         assert!(!app.path_picker_visible);
         assert!(!app.path_picker_loading);
         // The runner applies a listing only to a visible picker, so a late

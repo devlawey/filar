@@ -47,6 +47,7 @@ pub(crate) use replay_preview::mode_name as confirm_mode_name;
 mod save_overlay;
 mod session_select;
 mod side_panel;
+mod slash_palette;
 #[allow(unused_imports)]
 pub(crate) use chat::scrollbar_content_len;
 pub mod layout_cache;
@@ -135,6 +136,11 @@ pub fn render(f: &mut Frame, app: &mut App) {
     // Render confirmation modal on top of chat if in Confirming mode.
     if app.mode == AppMode::Confirming {
         confirm::render_confirm_modal(f, app, app.chat_area);
+    }
+
+    // The slash-command palette (#725), right above its input line.
+    if app.mode == AppMode::Normal && app.slash_palette.is_some() {
+        slash_palette::render_slash_palette(f, app, chat_rect);
     }
 
     // File panels (Ctrl+G, #535) cover the chat; overlays below draw on top.
