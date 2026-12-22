@@ -32,6 +32,14 @@ impl App {
         }
     }
 
+    /// The palette is open and its line is still a command: what the
+    /// renderer and the keys go by, so an edit that took the `/` away (a
+    /// cursor move, Delete) never leaves it drawn over plain text (#803
+    /// review).
+    pub(crate) fn slash_palette_open(&self) -> bool {
+        self.slash_palette.is_some() && self.input.trim_start().starts_with('/')
+    }
+
     /// The commands the palette lists for the current input.
     pub(crate) fn slash_matches(&self) -> Vec<&'static SlashCommand> {
         slash::filter(&self.input)
@@ -52,6 +60,16 @@ impl App {
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        // A Ctrl/Alt key (another overlay, a tab switch, quit) ends the
+        // palette and its `/…` line before it goes on, so two input states
+        // never coexist and the line is not sent as text later (#803
+        // review). Ctrl+V pastes into the query.
+        let paste = matches!(key.code, KeyCode::Char('v' | 'V' | 'м' | 'М'))
+            && key.modifiers.contains(KeyModifiers::CONTROL);
+        if !plain && !paste {
+            self.close_slash_palette(true);
+            return false;
+        }
         match key.code {
             KeyCode::Esc => {
                 self.close_slash_palette(true);
@@ -72,22 +90,41 @@ impl App {
                 }
                 true
             }
+            // Completes the name only: arguments typed after it stay (#803
+            // review).
             KeyCode::Tab => {
                 if let Some(cmd) = self.selected_slash_command() {
-                    self.input = format!("/{} ", cmd.name);
-                    self.cursor_pos = self.input.chars().count();
+                    let line = self.input.trim_start();
+                    let after_slash = line.strip_prefix('/').unwrap_or(line);
+                    let name_end = after_slash
+                        .find(char::is_whitespace)
+                        .unwrap_or(after_slash.len());
+                    let rest = &after_slash[name_end..];
+                    let rest = if rest.is_empty() { " " } else { rest }.to_string();
+                    let name_part = format!("/{}", cmd.name);
+                    let cursor = name_part.chars().count() + 1;
+                    self.input = format!("{name_part}{rest}");
+                    self.cursor_pos = cursor.min(self.input.chars().count());
                     self.reset_slash_selection();
                 }
                 true
             }
             KeyCode::Enter => {
+                if self.input.trim_start().starts_with("//") {
+                    // A literal-slash line that got here by editing: plain
+                    // text for the usual Enter, never the highlighted command.
+                    self.close_slash_palette(false);
+                    return false;
+                }
                 self.submit_slash_line();
                 true
             }
-            // A second `/` right after the first is a literal slash, as in
-            // the path picker (#670): `//etc/hosts` goes to the agent as
-            // `/etc/hosts`.
-            KeyCode::Char('/') if plain && self.input == "/" => {
+            // A second `/` at the opening slash (right before or after it,
+            // also with text after it) is a literal slash, as in the path
+            // picker (#670): the keystroke is the escape, the palette closes
+            // and the line stays as typed — `//etc/hosts` goes to the agent
+            // as `/etc/hosts` (#803 review).
+            KeyCode::Char('/') if plain && self.at_opening_slash() => {
                 self.close_slash_palette(false);
                 self.history_pos = None;
                 true
@@ -95,7 +132,13 @@ impl App {
             KeyCode::Char(c) if plain => {
                 self.history_pos = None;
                 self.insert_char(c);
-                self.reset_slash_selection();
+                if !self.input.trim_start().starts_with('/') {
+                    // Typed in front of the `/` (after Left/Home): plain
+                    // text now (#803 review).
+                    self.slash_palette = None;
+                } else {
+                    self.reset_slash_selection();
+                }
                 true
             }
             KeyCode::Backspace => {
@@ -111,6 +154,12 @@ impl App {
             }
             _ => false,
         }
+    }
+
+    /// The cursor is right before or after the line's opening `/`.
+    fn at_opening_slash(&self) -> bool {
+        let lead = self.input.chars().take_while(|c| c.is_whitespace()).count();
+        self.cursor_pos == lead || self.cursor_pos == lead + 1
     }
 
     /// The highlighted command, if the filter left any.
@@ -281,6 +330,97 @@ mod tests {
         app.handle_key(key(KeyCode::Backspace));
         assert!(app.slash_palette.is_none());
         assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn typing_in_front_of_the_slash_ends_the_palette() {
+        let mut app = app();
+        typed(&mut app, "/he");
+        app.handle_key(key(KeyCode::Home));
+        assert!(app.slash_palette_open(), "a cursor move alone keeps it");
+        typed(&mut app, "x");
+        assert_eq!(app.input, "x/he");
+        assert!(app.slash_palette.is_none());
+        // Delete of the slash: not drawn even before the next key.
+        let mut app = self::app();
+        typed(&mut app, "/he");
+        app.handle_key(key(KeyCode::Home));
+        app.handle_key(key(KeyCode::Delete));
+        assert!(!app.slash_palette_open());
+    }
+
+    #[test]
+    fn tab_keeps_the_arguments() {
+        let mut app = app();
+        typed(&mut app, "/h foo");
+        // Arguments after a partial name: nothing matches, Tab does nothing.
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.input, "/h foo");
+        let mut app = self::app();
+        typed(&mut app, "/help foo");
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.input, "/help foo");
+    }
+
+    #[test]
+    fn a_ctrl_key_ends_the_palette_before_another_overlay() {
+        let mut app = app();
+        typed(&mut app, "/he");
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('F'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert!(app.slash_palette.is_none());
+        assert!(app.input.is_empty(), "the /… line does not stay as text");
+        assert_eq!(app.pending_path_picker, Some(crate::path_picker::PathPickerKind::File));
+    }
+
+    #[test]
+    fn a_slash_at_the_opening_slash_is_literal_even_with_text_after_it() {
+        // `/etc/hosts`, Home, Right, `/`: the escape, not `//etc/hosts`
+        // run as the highlighted command.
+        let mut app = app();
+        typed(&mut app, "/etc/hosts");
+        app.handle_key(key(KeyCode::Home));
+        app.handle_key(key(KeyCode::Right));
+        typed(&mut app, "/");
+        assert!(app.slash_palette.is_none());
+        assert_eq!(app.input, "/etc/hosts");
+        // `/he`, Home, `/`: the same.
+        let mut app = self::app();
+        typed(&mut app, "/he");
+        app.handle_key(key(KeyCode::Home));
+        typed(&mut app, "/");
+        assert!(app.slash_palette.is_none());
+        assert_eq!(app.input, "/he");
+    }
+
+    #[test]
+    fn enter_on_a_double_slash_line_is_never_a_command() {
+        let mut app = app();
+        typed(&mut app, "/he");
+        // A `//` line that got into the palette by an edit.
+        app.input = "//he".into();
+        app.cursor_pos = 4;
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.help_overlay_visible);
+        assert!(app.slash_palette.is_none());
+    }
+
+    #[test]
+    fn the_palette_belongs_to_its_tab() {
+        let mut app = app();
+        typed(&mut app, "/he");
+        app.new_tab();
+        assert!(app.slash_palette.is_none(), "the new tab has its own draft");
+        typed(&mut app, "//tmp");
+        assert_eq!(app.input, "/tmp");
+        app.switch_to_tab(1);
+        assert!(app.slash_palette_open(), "back to the tab with the command");
+        assert_eq!(app.input, "/he");
+        app.switch_to_tab(2);
+        assert!(app.slash_palette.is_none());
+        assert_eq!(app.input, "/tmp", "the literal draft stays text");
     }
 
     #[test]

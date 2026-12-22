@@ -18,7 +18,7 @@ pub(crate) const PALETTE_KEYS: &str = "Enter run · Tab complete · ↑↓ choos
 
 /// Draw the palette over the bottom of `chat`.
 pub(crate) fn render_slash_palette(f: &mut Frame, app: &App, chat: Rect) {
-    let Some(palette) = app.slash_palette.as_ref() else {
+    let Some(palette) = app.slash_palette.as_ref().filter(|_| app.slash_palette_open()) else {
         return;
     };
     if chat.width < 12 || chat.height < 4 {

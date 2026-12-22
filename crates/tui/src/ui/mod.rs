@@ -139,7 +139,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
     }
 
     // The slash-command palette (#725), right above its input line.
-    if app.mode == AppMode::Normal && app.slash_palette.is_some() {
+    if app.mode == AppMode::Normal && app.slash_palette_open() {
         slash_palette::render_slash_palette(f, app, chat_rect);
     }
 

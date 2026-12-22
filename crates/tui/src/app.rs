@@ -1004,9 +1004,6 @@ pub struct App {
     copy_counter: u64,
     /// Work for the runner about copies: start, cancel, overwrite answers.
     pub copy_requests: Vec<crate::file_panels::CopyRequest>,
-    /// The slash-command palette (#725), open while the input line is a
-    /// `/command`; the input line is its query.
-    pub slash_palette: Option<slash_palette::SlashPalette>,
     /// In-TUI path picker overlay (#351).
     pub path_picker_visible: bool,
     pub path_picker_kind: crate::path_picker::PathPickerKind,
@@ -1109,6 +1106,11 @@ pub struct Session {
     pub folded_history: Vec<ChatBlock>,
     /// Current input text.
     pub input: String,
+    /// The slash-command palette (#725), open while this tab's input line
+    /// is a `/command` (the line is its query). Kept with the draft it
+    /// belongs to, so a tab switch never turns another tab's draft into a
+    /// command or the reverse (#803 review).
+    pub slash_palette: Option<slash_palette::SlashPalette>,
     /// Cursor position in the input (char index, 0 = before first char).
     pub cursor_pos: usize,
     /// Current interaction mode.
@@ -1432,7 +1434,6 @@ impl App {
             file_copies: Vec::new(),
             copy_counter: 0,
             copy_requests: Vec::new(),
-            slash_palette: None,
             path_picker_visible: false,
             path_picker_kind: crate::path_picker::PathPickerKind::File,
             path_picker_dir: String::new(),
@@ -1695,6 +1696,7 @@ impl Session {
             folded_history: Vec::new(),
             messages: vec![ChatBlock::System(format!("Connected to: {name}"))],
             input: String::new(),
+            slash_palette: None,
             cursor_pos: 0,
             mode: AppMode::Normal,
             scroll: 0,
