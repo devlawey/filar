@@ -11,6 +11,8 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ## [Unreleased]
 
+## [3.7.0] - 2026-12-23
+
 ### Added
 
 - Slash-command aliases from `[[slash_aliases]]` in `config.toml` (`name`, `command` = one built-in command with arguments, e.g. `/web` → `/host web1`): shown in the palette with their expansion, they call the built-in command's path and nothing more, so an alias for `/mode never` meets the same refusal as the typed command; an alias that shadows a built-in, names another alias or no command is left out with a note in the feed, a malformed one fails the config load. `USER_GUIDE.md` gets a section on slash commands and aliases ([#727](https://github.com/devlawey/filar/issues/727)).
@@ -1662,7 +1664,8 @@ TUI modernization: the mouse becomes a first-class input alongside the keyboard.
 - Layout stability: no flicker or artifacts on mode change, and graceful
   degradation when mouse capture is unavailable (#23).
 
-[Unreleased]: https://github.com/devlawey/filar/compare/v3.6.0...HEAD
+[Unreleased]: https://github.com/devlawey/filar/compare/v3.7.0...HEAD
+[3.7.0]: https://github.com/devlawey/filar/compare/v3.6.0...v3.7.0
 [3.6.0]: https://github.com/devlawey/filar/compare/v3.5.0...v3.6.0
 [3.5.0]: https://github.com/devlawey/filar/compare/v3.4.0...v3.5.0
 [3.4.0]: https://github.com/devlawey/filar/compare/v3.2.1...v3.4.0

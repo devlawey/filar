@@ -31,25 +31,25 @@ working example.
 Bots and mobile apps that only need SSH should disable default features:
 
 ```toml
-filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.6.0", default-features = false }
+filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.7.0", default-features = false }
 ```
 
 Consumers that need WinRM opt in explicitly:
 
 ```toml
-filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.6.0", default-features = false, features = ["winrm"] }
+filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.7.0", default-features = false, features = ["winrm"] }
 ```
 
 Bots and mobile apps that only need SSH should disable default features:
 
 ```toml
-filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.6.0", default-features = false }
+filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.7.0", default-features = false }
 ```
 
 Desktop apps (TUI/GUI) should keep `local` enabled:
 
 ```toml
-filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.6.0" }
+filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.7.0" }
 ```
 
 Consumers that need Kubernetes but not a local terminal can enable only `kube`:
@@ -617,9 +617,9 @@ application — and the arbiter/`RiskInput` target
 
 ```toml
 [dependencies]
-filar-core      = { git = "https://github.com/devlawey/filar", tag = "engine-v3.6.0" }
-filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.6.0", default-features = false }
-filar-agent     = { git = "https://github.com/devlawey/filar", tag = "engine-v3.6.0" }
+filar-core      = { git = "https://github.com/devlawey/filar", tag = "engine-v3.7.0" }
+filar-transport = { git = "https://github.com/devlawey/filar", tag = "engine-v3.7.0", default-features = false }
+filar-agent     = { git = "https://github.com/devlawey/filar", tag = "engine-v3.7.0" }
 
 tokio       = { version = "1", features = ["full"] }
 async-trait = "0.1"
@@ -1623,6 +1623,13 @@ let _agent = builder.log_sources(sources);
   connection. Whether the store then stops the query depends on the backend
   and any proxy in front of it (VictoriaLogs documents that it does). Kinds without an adapter in the
   build are reported by `build_log_sources` and not offered.
+
+## Upgrading to `engine-v3.7.0`
+
+`Config` has a new `slash_aliases: Vec<SlashAlias>` field (#727).
+Struct literals without `..Config::default()` need `slash_aliases: Vec::new()`.
+See [Slash-command aliases](#slash-command-aliases-slash_aliases-727) for
+validation and how the TUI resolves aliases.
 
 ## Upgrading to `engine-v3.6.0`
 
