@@ -45,7 +45,7 @@ fn render_host_select_with_glyphs(f: &mut Frame, app: &App, area: Rect, glyphs: 
     // Height: border (2) + search line (1) + rows + footer (1). An empty
     // view still shows the "(no matches)" line, so it reserves one row —
     // otherwise the footer hints are squeezed out entirely (#415 live run).
-    let cap = area.height.saturating_sub(2 * OVERLAY_V_MARGIN);
+    let cap = area.height.saturating_sub(2 * super::overlay_v_margin(area, OVERLAY_V_MARGIN));
     let height = (rows.len().max(1) as u16).saturating_add(4).min(cap);
     let x = area.x + (area.width.saturating_sub(width)) / 2;
     let y = area.y + (area.height.saturating_sub(height)) / 2;

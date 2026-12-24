@@ -14,7 +14,7 @@
 //! waits in [`App::pending_split_executors`] (#729). A session without an
 //! executor refuses to run anything, so nothing can go to a wrong host.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use filar_core::ChatBlock;
 
 use super::{App, AppMode, KubePodTabState, KubeTabState, NetTabState, Session, SessionId};
@@ -189,6 +189,7 @@ impl App {
     pub fn toggle_split(&mut self, orientation: SplitOrientation) {
         match self.active_split().map(|s| s.orientation) {
             Some(current) if current == orientation => self.close_split(),
+            Some(_) if self.refuse_small_terminal(orientation, self.tab_bar_visible()) => {}
             Some(_) => {
                 if let Some(split) = self.split.as_mut() {
                     split.orientation = orientation;
@@ -204,6 +205,9 @@ impl App {
         if let Some(refusal) = self.split_refusal() {
             self.push_message(ChatBlock::System(refusal));
             self.scroll = 0;
+            return;
+        }
+        if self.refuse_small_terminal(orientation, self.tab_bar_visible()) {
             return;
         }
         let kube_id = if self.kube.is_some() {
@@ -259,6 +263,75 @@ impl App {
             return Some("Вкладка ещё подключается: разделите её после подключения.".into());
         }
         None
+    }
+
+    /// Say that two panes do not fit the terminal, if they do not (#730).
+    fn refuse_small_terminal(&mut self, orientation: SplitOrientation, tab_bar: bool) -> bool {
+        use crate::ui::split::{min_split_size, split_fits};
+        // Before the first frame the size is unknown; the renderer checks it.
+        if self.frame_area.is_empty() || split_fits(orientation, tab_bar, self.frame_area) {
+            return false;
+        }
+        let (w, h) = min_split_size(orientation, tab_bar);
+        self.push_message(ChatBlock::System(format!(
+            "Терминал мал для двух панелей: нужно {w}×{h}, сейчас {}×{}.",
+            self.frame_area.width, self.frame_area.height
+        )));
+        self.scroll = 0;
+        true
+    }
+
+    /// A window that belongs to the app, not to a session, is open: it is
+    /// drawn in the focused pane and keeps the focus there.
+    fn app_window_open(&self) -> bool {
+        self.help_overlay_visible
+            || self.host_select_visible
+            || self.session_select_visible
+            || self.path_picker_visible
+            || self.save_overlay_visible
+            || self.audit_view.is_some()
+            || self.file_panels.is_some()
+            || self.replay_preview.is_some()
+            || self.kube_namespace_select.is_some()
+            || self.kube_pod_select.is_some()
+            || self.debug_proposal.is_some()
+            || self.file_copies.iter().any(|c| c.asking.is_some())
+    }
+
+    /// A mouse event over the pane without the focus (#730): a click moves
+    /// the focus there and goes on as usual, the wheel scrolls that pane
+    /// where it is. Returns `true` when the event is used up.
+    pub(super) fn route_mouse_to_pane(&mut self, m: &MouseEvent) -> bool {
+        let Some(split) = self.active_split().copied() else {
+            return false;
+        };
+        // A drag stays with the pane it began in.
+        if self.mouse_drag.is_some() {
+            return false;
+        }
+        let pane = crate::ui::split::pane_at(self, m.column, m.row);
+        let Some(pane) = pane.filter(|pane| *pane != split.focus) else {
+            return false;
+        };
+        if self.app_window_open() {
+            return true;
+        }
+        match m.kind {
+            MouseEventKind::Down(_) => {
+                self.focus_split_pane(pane);
+                false
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.focus_split_pane(pane);
+                self.handle_mouse(*m);
+                self.focus_split_pane(split.focus);
+                true
+            }
+            _ => {
+                self.hovered_button = None;
+                true
+            }
+        }
     }
 
     /// Close the second pane wherever it is, cancelling its agent; its tab

@@ -464,6 +464,8 @@ fn header_rows_within(text: &str, width: usize, max: usize) -> Vec<String> {
 /// The least body rows worth scrolling: a window of one row plus the
 /// position line.
 const MIN_SCROLL_ROWS: usize = 2;
+/// Rows for the parts around the command when all of it scrolls: no cutting.
+const SCROLL_ALL_ROWS: usize = 10_000;
 
 /// [`build_modal_lines`], but a body that does not fit scrolls (#658)
 /// instead of being cut: the explanation — for a cluster write, the dry-run
@@ -475,7 +477,9 @@ const MIN_SCROLL_ROWS: usize = 2;
 ///
 /// Returns the lines, the rows they take and, when scrolling, the clamped
 /// offset, the largest offset and the window height (one page). With too
-/// few rows for a window it falls back to cutting, as before.
+/// few rows for a window beside the fixed parts — a small pane of a split
+/// (#730) — everything scrolls together, the command first: what is about to
+/// be approved can always be read whole.
 #[allow(clippy::too_many_arguments)]
 fn build_scrolled_lines(
     scroll: usize,
@@ -600,6 +604,7 @@ fn build_scrolled_lines(
         remaining,
     );
     let command_rows = wrapped_rows(command_text, inner_width);
+    let command_rows_all = command_rows.clone();
     // What the fixed part takes with the whole command.
     let natural_need = fixed_used.saturating_sub(1) + command_rows.len();
     if explanation_rows.len() + natural_need <= remaining {
@@ -631,9 +636,81 @@ fn build_scrolled_lines(
         body_styles.extend(std::iter::repeat_n(warning, command_rows.len()));
         body.extend(command_rows);
     }
-    if body.len() <= body_room || body_room < MIN_SCROLL_ROWS {
-        // Fits as it is, or no room for a window: the cut layout decides.
+    if body.len() <= body_room || max_rows < MIN_SCROLL_ROWS + 1 {
+        // Fits as it is, or no room for any window: the cut layout decides.
         return whole();
+    }
+    // A host list is picked from with the same arrows: there the fixed layout
+    // stays unless it would hide a part of the command.
+    let picks_hosts = radius.as_ref().is_some_and(|(_, list)| list.is_some());
+    if body_room < MIN_SCROLL_ROWS && picks_hosts {
+        let fixed = whole();
+        let texts: Vec<String> = fixed.0.iter().map(line_text).collect();
+        if texts
+            .windows(command_rows_all.len())
+            .any(|window| window == command_rows_all.as_slice())
+        {
+            return fixed;
+        }
+    }
+    if body_room < MIN_SCROLL_ROWS {
+        let mut all: Vec<Line<'static>> = Vec::new();
+        push_header(
+            &mut all,
+            &mut 0,
+            radius.clone(),
+            fg,
+            warning,
+            inner_width,
+            usize::MAX,
+        );
+        let mut texts: Vec<(&str, Style)> = Vec::new();
+        if destructive {
+            texts.push(("WARNING: This command may be destructive!", danger));
+        }
+        if chat_password {
+            texts.push((CHAT_PASSWORD_WARNING, danger));
+        }
+        texts.push((command_text, warning));
+        for (text, style) in texts {
+            all.extend(
+                wrapped_rows(text, inner_width)
+                    .into_iter()
+                    .map(|row| Line::from(Span::styled(row, style))),
+            );
+        }
+        // The rest: explanation, audit, rating.
+        let (rest, _) = build_modal_lines(
+            None,
+            explanation,
+            "",
+            false,
+            false,
+            audit_unavailable,
+            audit_verdict,
+            audit_reason,
+            audit_model,
+            same_as_session,
+            session_name,
+            safety.clone(),
+            fg,
+            danger,
+            warning,
+            muted,
+            success,
+            accent,
+            inner_width,
+            SCROLL_ALL_ROWS,
+        );
+        all.extend(rest);
+        let window = max_rows - 1;
+        let max = all.len().saturating_sub(window);
+        let offset = scroll.min(max);
+        let position = position_line(offset, window.min(all.len()), all.len(), inner_width, accent);
+        let mut lines: Vec<Line<'static>> = all.into_iter().skip(offset).take(window).collect();
+        lines.push(position);
+        let used = lines.len();
+        return (lines, used, Some((offset, max, window)));
     }
     let window = body_room - 1;
     let max = body.len() - window;
@@ -646,19 +723,30 @@ fn build_scrolled_lines(
             .take(window)
             .map(|(row, style)| Line::from(Span::styled(row.clone(), *style))),
     );
-    let last = offset + window;
-    let mut position = format!("rows {}–{last} of {}", offset + 1, body.len());
-    if last < body.len() {
-        position.push_str(&format!(" · ↓ {} more", body.len() - last));
-    }
-    position.push_str(" · ↑↓ PgUp PgDn Home End");
-    lines.push(Line::from(Span::styled(
-        truncate_to_rows(&position, inner_width, 1),
-        Style::default().fg(accent).add_modifier(Modifier::BOLD),
-    )));
+    lines.push(position_line(offset, window, body.len(), inner_width, accent));
     lines.extend(tail);
     let used = lines.len();
     (lines, used, Some((offset, max, window)))
+}
+
+/// `rows 1–3 of 9 · ↓ 6 more · keys` under a scrolling window.
+fn position_line(
+    offset: usize,
+    window: usize,
+    total: usize,
+    inner_width: usize,
+    accent: ratatui::style::Color,
+) -> Line<'static> {
+    let last = offset + window;
+    let mut position = format!("rows {}–{last} of {total}", offset + 1);
+    if last < total {
+        position.push_str(&format!(" · ↓ {} more", total - last));
+    }
+    position.push_str(" · ↑↓ PgUp PgDn Home End");
+    Line::from(Span::styled(
+        truncate_to_rows(&position, inner_width, 1),
+        Style::default().fg(accent).add_modifier(Modifier::BOLD),
+    ))
 }
 
 /// The text of a drawn row.
@@ -967,7 +1055,7 @@ fn push_line(
 
 /// `text` split on `\n` and hard-wrapped to `width` display columns: the
 /// rows exactly as the dialog draws them (#608). Never empty.
-fn wrapped_rows(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrapped_rows(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let rows: Vec<String> = text
         .split('\n')
@@ -1780,6 +1868,31 @@ mod tests {
         assert!(screen.contains("› web-151"), "{screen}");
         assert!(screen.contains("$ systemctl restart nginx"), "{screen}");
         assert!(screen.contains("[ Approve (a) ]"), "{screen}");
+    }
+
+    #[test]
+    fn a_long_stage_command_scrolls_when_the_host_list_leaves_no_room() {
+        let command = format!("systemctl restart {}", "nginx-extra.service ".repeat(8));
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        let mut p = pending(command.trim(), false);
+        p.radius = (1..=200).map(|i| format!("web-{i:03}")).collect();
+        p.radius_expanded = true;
+        p.stage = Some(crate::app::StagePick::new(200));
+        app.pending_confirm = Some(p);
+        app.mode = AppMode::Confirming;
+        let mut seen = String::new();
+        for _ in 0..12 {
+            let screen = render_confirm(&mut app, 60, 12);
+            assert!(!screen.contains("truncated"), "{screen}");
+            seen.push_str(&screen);
+            app.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::PageDown,
+                crossterm::event::KeyModifiers::NONE,
+            ));
+        }
+        for row in wrapped_rows(&format!("$ {}", command.trim()), 50) {
+            assert!(seen.contains(row.trim_end()), "{row} was never on screen");
+        }
     }
 
     #[test]

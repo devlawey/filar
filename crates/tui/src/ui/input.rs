@@ -8,19 +8,20 @@ use ratatui::Frame;
 use crate::app::{App, AppMode};
 use super::text::wrap_text;
 
-/// Render the input area or confirmation dialog.
-pub(crate) fn render_input_area(f: &mut Frame, app: &mut App, area: Rect) {
+/// Render the input area or confirmation dialog. `cursor` is off for the
+/// pane without the keys (#730).
+pub(crate) fn render_input_area(f: &mut Frame, app: &mut App, area: Rect, cursor: bool) {
     // Record the input area for future hit-testing.
     app.input_area = area;
 
     match app.mode {
-        AppMode::Normal => render_normal_input(f, app, area),
+        AppMode::Normal => render_normal_input(f, app, area, cursor),
         AppMode::Thinking => render_thinking(f, app, area),
         AppMode::Confirming => render_confirm(f, app, area),
         AppMode::Interactive => {
             // Not used — interactive mode renders the terminal grid directly.
         }
-        AppMode::PasswordInput => render_password_input(f, app, area),
+        AppMode::PasswordInput => render_password_input(f, app, area, cursor),
     }
 }
 
@@ -28,7 +29,7 @@ pub(crate) fn render_input_area(f: &mut Frame, app: &mut App, area: Rect) {
 ///
 /// Supports multi-line growth: the input area grows up to 5 lines as the user
 /// types, with internal scrolling to keep the cursor visible.
-fn render_normal_input(f: &mut Frame, app: &mut App, area: Rect) {
+fn render_normal_input(f: &mut Frame, app: &mut App, area: Rect, cursor: bool) {
     let glyphs = app.theme.glyphs();
 
     // Shell-escape: input starts with `!` -> `$` prompt in warning.
@@ -93,7 +94,9 @@ fn render_normal_input(f: &mut Frame, app: &mut App, area: Rect) {
     }
 
     // Place cursor after prompt + current position.
-    place_cursor(f, app, area, 2, app.input_scroll_offset); // 2 = prompt char + space
+    if cursor {
+        place_cursor(f, app, area, 2, app.input_scroll_offset);
+    } // 2 = prompt char + space
 }
 
 /// Thinking mode: spinner + muted label.
@@ -120,7 +123,7 @@ fn render_confirm(f: &mut Frame, app: &App, area: Rect) {
 }
 
 /// Password input mode: masked input with prompt.
-fn render_password_input(f: &mut Frame, app: &mut App, area: Rect) {
+fn render_password_input(f: &mut Frame, app: &mut App, area: Rect, cursor: bool) {
     let glyphs = app.theme.glyphs();
     let prompt = format!("{} ", glyphs.prompt);
 
@@ -142,7 +145,9 @@ fn render_password_input(f: &mut Frame, app: &mut App, area: Rect) {
 
     // Place cursor after prompt.
     app.input_scroll_offset = 0;
-    place_cursor(f, app, area, 2, 0);
+    if cursor {
+        place_cursor(f, app, area, 2, 0);
+    }
 }
 
 /// Place the cursor at the correct position within the input area.
@@ -174,7 +179,7 @@ mod tests {
         terminal
             .draw(|f| {
                 let area = Rect::new(0, 0, width, height);
-                render_input_area(f, app, area);
+                render_input_area(f, app, area, true);
             })
             .map_err(|e| format!("draw input: {e}"))?;
         let pos = terminal

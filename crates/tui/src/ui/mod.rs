@@ -48,6 +48,7 @@ mod save_overlay;
 mod session_select;
 mod side_panel;
 mod slash_palette;
+pub mod split;
 #[allow(unused_imports)]
 pub(crate) use chat::scrollbar_content_len;
 pub mod layout_cache;
@@ -66,14 +67,14 @@ use ratatui::widgets::{
 use ratatui::Frame;
 
 use self::text::wrap_text;
+use crate::app::split::{SplitOrientation, SplitPane};
 use crate::app::{App, AppMode};
 
 /// Compute the input area height based on wrapped input text.
 ///
 /// Grows from 1 to `max_lines` (5) as the user types multi-line input.
 /// Only applies in Normal mode with non-empty input.
-fn input_height(app: &App, term_width: u16) -> u16 {
-    const MAX_INPUT_LINES: u16 = 5;
+fn input_height(app: &App, term_width: u16, max_lines: u16) -> u16 {
     const PROMPT_WIDTH: u16 = 2; // "❯ " or "$ "
 
     if app.mode != AppMode::Normal || app.input.is_empty() {
@@ -81,18 +82,108 @@ fn input_height(app: &App, term_width: u16) -> u16 {
     }
     let inner_width = term_width.saturating_sub(PROMPT_WIDTH).max(1) as usize;
     let wrapped = wrap_text(&app.input, inner_width);
-    wrapped.len().min(MAX_INPUT_LINES as usize) as u16
+    wrapped.len().min(max_lines as usize) as u16
+}
+
+/// Vertical margin of a centred window: `wanted`, less in a low pane (#730),
+/// so that at least 8 rows are left — borders, a search line, a footer and
+/// some rows to choose from.
+fn overlay_v_margin(area: Rect, wanted: u16) -> u16 {
+    wanted.min(area.height.saturating_sub(8) / 2)
+}
+
+/// Most rows the input line grows to.
+const MAX_INPUT_LINES: u16 = 5;
+
+/// How a session is drawn into its area.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    /// The whole terminal, tab bar included.
+    Full,
+    /// The pane of a split with the keys (#730).
+    Focused,
+    /// The other pane: no app-wide overlays, side panel or cursor.
+    Unfocused,
 }
 
 /// Render the entire UI.
 pub fn render(f: &mut Frame, app: &mut App) {
+    let area = f.area();
+    app.frame_area = area;
+    let Some(split) = app.active_split().copied() else {
+        render_session(f, app, area, View::Full);
+        return;
+    };
+    let tab_bar = app.tab_bar_visible();
+    if tab_bar && area.height > 0 {
+        render_tab_bar(f, app, Rect::new(area.x, area.y, area.width, 1));
+    }
+    match split::layout_of(app, &split, area) {
+        split::SplitLayout::Panes {
+            first,
+            divider,
+            second,
+        } => {
+            render_divider(f, app, divider, split.orientation);
+            let (own, other, other_sid) = match split.focus {
+                SplitPane::First => (first, second, split.second),
+                SplitPane::Second => (second, first, split.first),
+            };
+            // The focused pane last: its cursor and overlays are on top.
+            if let Some(idx) = app.find_session_idx(other_sid) {
+                let active = std::mem::replace(&mut app.active, idx);
+                app.sync_confirm_mode();
+                render_session(f, app, other, View::Unfocused);
+                app.active = active;
+                app.sync_confirm_mode();
+            }
+            render_session(f, app, own, View::Focused);
+        }
+        split::SplitLayout::TooSmall { notice, pane } => {
+            let (w, h) = split::min_split_size(split.orientation, tab_bar);
+            let line = Line::styled(
+                format!("Вторая панель скрыта: нужен терминал {w}×{h}"),
+                app.theme.warning_fg(),
+            );
+            f.render_widget(Paragraph::new(line), notice);
+            render_session(f, app, pane, View::Focused);
+        }
+    }
+}
+
+/// The line between two panes.
+fn render_divider(f: &mut Frame, app: &App, area: Rect, orientation: SplitOrientation) {
+    let ascii = app.theme.glyphs().is_ascii();
+    let symbol = match orientation {
+        SplitOrientation::Vertical if ascii => "|",
+        SplitOrientation::Vertical => "│",
+        SplitOrientation::Horizontal if ascii => "-",
+        SplitOrientation::Horizontal => "─",
+    };
+    let style = app.theme.dim();
+    let buf = f.buffer_mut();
+    for at in area.positions() {
+        buf[at].set_symbol(symbol).set_style(style);
+    }
+}
+
+/// Draw the active session into `area`.
+fn render_session(f: &mut Frame, app: &mut App, area: Rect, view: View) {
     if app.mode == AppMode::Interactive {
-        render_interactive(f, app);
+        render_interactive(f, app, area, view);
         return;
     }
 
-    let in_height = input_height(app, f.area().width);
-    let has_tabs = app.tab_bar_visible();
+    let split = view != View::Full;
+    let (min_feed, max_input) = if split {
+        let min_feed = split::PANE_MIN_FEED_ROWS;
+        let room = area.height.saturating_sub(split::PANE_CHROME_ROWS + min_feed);
+        (min_feed, MAX_INPUT_LINES.min(room).max(1))
+    } else {
+        (8, MAX_INPUT_LINES)
+    };
+    let in_height = input_height(app, area.width, max_input);
+    let has_tabs = !split && app.tab_bar_visible();
 
     // Layout: optional tab bar (1 line) above the status bar.
     let mut constraints = vec![];
@@ -102,7 +193,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
     constraints.extend_from_slice(&[
         Constraint::Length(1),         // status bar
         Constraint::Length(1),         // separator
-        Constraint::Min(8),            // chat history
+        Constraint::Min(min_feed),     // chat history
         Constraint::Length(1),         // separator
         Constraint::Length(in_height), // input
         Constraint::Length(1),         // separator
@@ -112,7 +203,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints(constraints)
-        .split(f.area());
+        .split(area);
 
     let mut idx = 0usize;
     if has_tabs {
@@ -121,10 +212,16 @@ pub fn render(f: &mut Frame, app: &mut App) {
     }
     bars::render_status_bar(f, app, chunks[idx]);
     bars::render_separator(f, app, chunks[idx + 1]);
-    let (chat_rect, panel_rect) = side_panel_layout(app, chunks[idx + 2], f.area().width);
+    // The side panel is one for the app: it stays with the focused pane.
+    let (chat_rect, panel_rect) = if view == View::Unfocused {
+        (chunks[idx + 2], None)
+    } else {
+        side_panel_layout(app, chunks[idx + 2], area.width)
+    };
     chat::render_chat_history(f, app, chat_rect);
     bars::render_separator(f, app, chunks[idx + 3]);
-    input::render_input_area(f, app, chunks[idx + 4]);
+    let cursor = view != View::Unfocused;
+    input::render_input_area(f, app, chunks[idx + 4], cursor);
     bars::render_separator(f, app, chunks[idx + 5]);
     bars::render_help_bar(f, app, chunks[idx + 6]);
 
@@ -133,9 +230,16 @@ pub fn render(f: &mut Frame, app: &mut App) {
         side_panel::render_side_panel(f, app, rect);
     }
 
-    // Render confirmation modal on top of chat if in Confirming mode.
+    // Render confirmation modal on top of chat if in Confirming mode. A pane
+    // may be low: there it gets everything between the status and help bars'
+    // separators, the idle input line included.
     if app.mode == AppMode::Confirming {
-        confirm::render_confirm_modal(f, app, app.chat_area);
+        let modal = if split {
+            app.chat_area.union(chunks[idx + 5])
+        } else {
+            app.chat_area
+        };
+        confirm::render_confirm_modal(f, app, modal);
     }
 
     // The slash-command palette (#725), right above its input line.
@@ -143,78 +247,90 @@ pub fn render(f: &mut Frame, app: &mut App) {
         slash_palette::render_slash_palette(f, app, chat_rect);
     }
 
-    // File panels (Ctrl+G, #535) cover the chat; overlays below draw on top.
-    if app.file_panels.is_some() {
-        let full = f.area();
-        file_panels::render_file_panels(f, app, full);
-    }
+    if view != View::Unfocused {
+        // File panels (Ctrl+G, #535) cover the chat; overlays below draw on top.
+        if app.file_panels.is_some() {
+            file_panels::render_file_panels(f, app, area);
+        }
 
-    // A copy's "file exists" question (#536), panels open or not.
-    if app.file_copies.iter().any(|c| c.asking.is_some()) {
-        let full = f.area();
-        file_panels::render_overwrite(f, app, full);
+        // A copy's "file exists" question (#536), panels open or not.
+        if app.file_copies.iter().any(|c| c.asking.is_some()) {
+            file_panels::render_overwrite(f, app, area);
+        }
+    }
+    render_overlays(f, app, area, view);
+}
+
+/// Windows over a session, inside its `area`. Those that belong to the app
+/// go with the keys, so only the focused pane draws them.
+fn render_overlays(f: &mut Frame, app: &mut App, area: Rect, view: View) {
+    // The "password in the chat" window (#752) and the replay step window
+    // (#669) belong to the session.
+    if view == View::Unfocused {
+        if app.pending_chat_password.is_some() {
+            chat_password::render_chat_password(f, app, area);
+        }
+        if app.replay_window_active() {
+            replay_window::render_replay_window(f, app, area);
+        }
+        return;
     }
 
     // Render help overlay on top of everything if active.
     if app.help_overlay_visible {
-        let full = f.area();
-        help::render_help_overlay(f, app, full);
+        help::render_help_overlay(f, app, area);
     }
 
     // The read-only audit-journal viewer (#700), opened from help (F1, A).
     if app.audit_view.is_some() {
-        audit_view::render_audit_view(f, app, f.area());
+        audit_view::render_audit_view(f, app, area);
     }
 
     // Render host-selection overlay on top of everything if active.
     if app.host_select_visible {
-        let full = f.area();
-        host_select::render_host_select(f, app, full);
+        host_select::render_host_select(f, app, area);
     }
 
     // Namespace selection follows cluster selection and stays above the feed.
     if app.kube_namespace_select.is_some() {
-        namespace_select::render_namespace_select(f, app, f.area());
+        namespace_select::render_namespace_select(f, app, area);
     }
     // The pod chooser of a cluster tab (#565).
     if app.kube_pod_select.is_some() {
-        pod_select::render_pod_select(f, app, f.area());
+        pod_select::render_pod_select(f, app, area);
     }
     // The debug-container confirmation (#576) — above everything.
     if app.debug_proposal.is_some() {
-        debug_confirm::render_debug_confirm(f, app, f.area());
+        debug_confirm::render_debug_confirm(f, app, area);
     }
     // The "password in the chat" window (#752) — above everything.
     if app.pending_chat_password.is_some() {
-        chat_password::render_chat_password(f, app, f.area());
+        chat_password::render_chat_password(f, app, area);
     }
 
     // Render session-selection overlay on top of everything if active.
     if app.session_select_visible {
-        let full = f.area();
-        session_select::render_session_select(f, app, full);
+        session_select::render_session_select(f, app, area);
     }
 
     // Render in-TUI path picker (#351).
     if app.path_picker_visible {
-        let full = f.area();
-        path_picker_overlay::render_path_picker(f, app, full);
+        path_picker_overlay::render_path_picker(f, app, area);
     }
 
     // The replay-plan preview (#668).
     if app.replay_preview.is_some() {
-        replay_preview::render_replay_preview(f, app, f.area());
+        replay_preview::render_replay_preview(f, app, area);
     }
 
     // The step window of a runbook replay (#669).
     if app.replay_window_active() {
-        replay_window::render_replay_window(f, app, f.area());
+        replay_window::render_replay_window(f, app, area);
     }
 
     // Render session-save progress overlay on top of everything if active.
     if app.save_overlay_visible {
-        let full = f.area();
-        save_overlay::render_save_overlay(f, app, full);
+        save_overlay::render_save_overlay(f, app, area);
     }
 }
 
@@ -254,7 +370,7 @@ fn side_panel_layout(app: &App, feed: Rect, term_width: u16) -> (Rect, Option<Re
 }
 
 /// Render the interactive terminal mode.
-fn render_interactive(f: &mut Frame, app: &mut App) {
+fn render_interactive(f: &mut Frame, app: &mut App, area: Rect, view: View) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -264,7 +380,7 @@ fn render_interactive(f: &mut Frame, app: &mut App) {
             Constraint::Length(1), // separator
             Constraint::Length(1), // help bar
         ])
-        .split(f.area());
+        .split(area);
 
     bars::render_status_bar(f, app, chunks[0]);
     bars::render_separator(f, app, chunks[1]);
@@ -281,6 +397,7 @@ fn render_interactive(f: &mut Frame, app: &mut App) {
                 .filter(|s| !s.is_empty())
                 .map(|s| s.normalised()),
             app.theme.selection_bg,
+            view != View::Unfocused,
         );
 
         // Scrollbar for scrollback — shown on the right edge of the
@@ -314,67 +431,7 @@ fn render_interactive(f: &mut Frame, app: &mut App) {
     bars::render_separator(f, app, chunks[3]);
     bars::render_help_bar(f, app, chunks[4]);
 
-    // Render help overlay on top of everything if active.
-    if app.help_overlay_visible {
-        let full = f.area();
-        help::render_help_overlay(f, app, full);
-    }
-
-    // The read-only audit-journal viewer (#700), opened from help (F1, A).
-    if app.audit_view.is_some() {
-        audit_view::render_audit_view(f, app, f.area());
-    }
-
-    // Render host-selection overlay on top of everything if active.
-    if app.host_select_visible {
-        let full = f.area();
-        host_select::render_host_select(f, app, full);
-    }
-
-    // Namespace selection follows cluster selection and stays above the feed.
-    if app.kube_namespace_select.is_some() {
-        namespace_select::render_namespace_select(f, app, f.area());
-    }
-    // The pod chooser of a cluster tab (#565).
-    if app.kube_pod_select.is_some() {
-        pod_select::render_pod_select(f, app, f.area());
-    }
-    // The debug-container confirmation (#576) — above everything.
-    if app.debug_proposal.is_some() {
-        debug_confirm::render_debug_confirm(f, app, f.area());
-    }
-    // The "password in the chat" window (#752) — above everything.
-    if app.pending_chat_password.is_some() {
-        chat_password::render_chat_password(f, app, f.area());
-    }
-
-    // Render session-selection overlay on top of everything if active.
-    if app.session_select_visible {
-        let full = f.area();
-        session_select::render_session_select(f, app, full);
-    }
-
-    // Render in-TUI path picker (#351).
-    if app.path_picker_visible {
-        let full = f.area();
-        path_picker_overlay::render_path_picker(f, app, full);
-    }
-
-    // The replay-plan preview (#668).
-    if app.replay_preview.is_some() {
-        replay_preview::render_replay_preview(f, app, f.area());
-    }
-
-    // The step window of a runbook replay (#669).
-    if app.replay_window_active() {
-        replay_window::render_replay_window(f, app, f.area());
-    }
-
-    // Render session-save progress overlay on top of everything if active.
-    if app.save_overlay_visible {
-        let full = f.area();
-        save_overlay::render_save_overlay(f, app, full);
-    }
+    render_overlays(f, app, area, view);
 }
 
 /// Render the tab bar — thin strip above the status bar showing each

@@ -2741,6 +2741,7 @@ async fn run_app(
 
             // Terminal keyboard / resize event.
             maybe_event = events.next() => {
+                let resized = matches!(maybe_event, Some(Ok(Event::Resize(..))));
                 match maybe_event {
                     Some(Ok(Event::Key(key))) if key.kind == crossterm::event::KeyEventKind::Press => {
                         // Note: Ctrl+= / Ctrl+- (terminal font zoom) are NOT
@@ -2754,16 +2755,7 @@ async fn run_app(
                         needs_redraw = true;
                     }
                     Some(Ok(Event::Resize(cols, rows))) => {
-                        let term_cols = cols;
-                        let term_rows = ui::interactive_grid_rows(rows);
-                        // Resize all session models — even background tabs.
-                        resize_all_models(&mut app, term_cols, term_rows);
-                        // Resize all live backends.
-                        for (sid, (ref term, _)) in interactive_backends.iter() {
-                            if let Err(e) = term.resize(term_cols, term_rows).await {
-                                warn!(error = %e, sid = ?sid, "terminal resize failed");
-                            }
-                        }
+                        app.frame_area = ratatui::layout::Rect::new(0, 0, cols, rows);
                         needs_redraw = true;
                     }
                     Some(Ok(Event::Mouse(m))) => {
@@ -2787,6 +2779,18 @@ async fn run_app(
                         error!(error = %e, "terminal event error");
                     }
                     None => {} // stream ended
+                }
+
+                // The event may have resized the terminal or a pane (a split
+                // opened, turned or closed, #730): every PTY follows its own.
+                // A resize event goes to every backend, changed or not, so one
+                // that failed before is tried again.
+                for (sid, cols, rows) in resize_all_models(&mut app, resized) {
+                    if let Some((term, _)) = interactive_backends.get(&sid) {
+                        if let Err(e) = term.resize(cols, rows).await {
+                            warn!(error = %e, sid = ?sid, "terminal resize failed");
+                        }
+                    }
                 }
 
                 // In-TUI path picker (#351): open overlay instead of native dialog.
@@ -2851,11 +2855,20 @@ async fn run_app(
                     } else if interactive_backends.contains_key(&toggle_sid) {
                         // Session already has a live backend — just show its view.
                         app.show_interactive_view();
+                    } else if !executors.contains_key(&toggle_sid) {
+                        // Without an executor the session's host is unknown
+                        // here: a local terminal would open under its name
+                        // (a second pane before #729).
+                        app.push_error("Tab executor not ready yet".into());
                     } else if !app.agent_running {
                         // Enter interactive mode.
-                        let size = terminal.size().unwrap_or_default();
-                        let cols = size.width;
-                        let rows = ui::interactive_grid_rows(size.height);
+                        // The last frame's size if the terminal does not say:
+                        // a PTY of no size would be useless.
+                        let area = terminal.size().map_or(app.frame_area, |size| {
+                            ratatui::layout::Rect::new(0, 0, size.width, size.height)
+                        });
+                        let (cols, rows) =
+                            ui::split::terminal_grid_size(&app, toggle_sid, area);
                         // Use the tab's own SSH target, not the global config.
                         let ssh_guard = executors.get(&toggle_sid)
                             .map(|e| e.ssh_target.clone());
@@ -2971,8 +2984,9 @@ async fn run_app(
                 }
 
                 // Forward terminal input bytes to the backend.
-                if let Some(bytes) = app.take_term_input() {
-                    let write_sid = app.sessions[app.active].id;
+                // Each session's own: the wheel may have been over the pane
+                // without the focus (#730).
+                for (write_sid, bytes) in app.take_all_term_input() {
                     note_pty_input(&mut app, write_sid, &bytes);
                     if let Some((ref term, _)) = interactive_backends.get(&write_sid) {
                         let _ = term.write_input(&bytes).await;
@@ -5006,13 +5020,29 @@ async fn recv_term_chunk(
     chunk
 }
 
-/// Resize every session's terminal model — both active and background tabs.
-pub fn resize_all_models(app: &mut App, cols: u16, rows: u16) {
-    for session in app.sessions.iter_mut() {
-        if let Some(ref mut model) = session.terminal {
-            model.resize(cols, rows);
+/// Bring every session's terminal model, background tabs too, to the size
+/// of the area it is drawn in. Returns the sessions whose size changed — or
+/// `all` with a terminal — with the size, for their backends.
+pub fn resize_all_models(app: &mut App, all: bool) -> Vec<(SessionId, u16, u16)> {
+    let area = app.frame_area;
+    if area.is_empty() {
+        return Vec::new();
+    }
+    let sizes: Vec<_> = app
+        .sessions
+        .iter()
+        .map(|s| ui::split::terminal_grid_size(app, s.id, area))
+        .collect();
+    let mut changed = Vec::new();
+    for (session, (cols, rows)) in app.sessions.iter_mut().zip(sizes) {
+        if let Some(model) = session.terminal.as_mut() {
+            if all || (model.cols(), model.rows()) != (cols, rows) {
+                model.resize(cols, rows);
+                changed.push((session.id, cols, rows));
+            }
         }
     }
+    changed
 }
 
 /// Flatten the chat history into the messages sent to the model.
@@ -7066,12 +7096,33 @@ mod tests {
         for s in app.sessions.iter_mut() {
             s.terminal = Some(crate::terminal::TerminalModel::new(80, 24));
         }
-        resize_all_models(&mut app, 100, 30);
+        assert!(resize_all_models(&mut app, false).is_empty(), "no frame yet");
+        app.frame_area = ratatui::layout::Rect::new(0, 0, 100, 34);
+        assert_eq!(resize_all_models(&mut app, false).len(), 2);
         for s in &app.sessions {
             let t = s.terminal.as_ref().expect("terminal model must be set");
             assert_eq!(t.rows(), 30);
             assert_eq!(t.cols(), 100);
         }
+        assert!(resize_all_models(&mut app, false).is_empty(), "nothing changed");
+        assert_eq!(resize_all_models(&mut app, true).len(), 2, "a resize event retries");
+    }
+
+    #[test]
+    fn a_split_resizes_the_terminals_of_its_panes_only() {
+        use crate::app::split::SplitOrientation;
+        let mut app = App::new("t0".into(), filar_core::CommandConfirmMode::Always);
+        app.new_tab();
+        app.frame_area = ratatui::layout::Rect::new(0, 0, 121, 40);
+        for s in app.sessions.iter_mut() {
+            s.terminal = Some(crate::terminal::TerminalModel::new(121, 36));
+        }
+        let own = app.sessions[app.active].id;
+        app.toggle_split(SplitOrientation::Vertical);
+        // 39 rows under the tab bar, less the chrome.
+        assert_eq!(resize_all_models(&mut app, false), vec![(own, 60, 35)]);
+        app.close_split();
+        assert_eq!(resize_all_models(&mut app, false), vec![(own, 121, 36)]);
     }
 
     #[test]

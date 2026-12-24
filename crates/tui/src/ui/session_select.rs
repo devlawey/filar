@@ -22,7 +22,7 @@ pub(crate) fn render_session_select(f: &mut Frame, app: &App, area: Rect) {
     let list_size = app.session_select_metas.len() as u16;
     // Height: border (2) + title (1) + items + footer (1) + padding.
     let content_height = list_size.saturating_add(4);
-    let height = content_height.min(area.height.saturating_sub(2 * OVERLAY_V_MARGIN));
+    let height = content_height.min(area.height.saturating_sub(2 * super::overlay_v_margin(area, OVERLAY_V_MARGIN)));
     let x = area.x + (area.width.saturating_sub(width)) / 2;
     let y = area.y + (area.height.saturating_sub(height)) / 2;
 
