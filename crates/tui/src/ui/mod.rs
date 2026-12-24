@@ -92,7 +92,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
     }
 
     let in_height = input_height(app, f.area().width);
-    let has_tabs = app.sessions.len() > 1;
+    let has_tabs = app.tab_bar_visible();
 
     // Layout: optional tab bar (1 line) above the status bar.
     let mut constraints = vec![];
@@ -378,9 +378,9 @@ fn render_interactive(f: &mut Frame, app: &mut App) {
 }
 
 /// Render the tab bar — thin strip above the status bar showing each
-/// open session. Only called when `sessions.len() > 1`.
+/// open tab. Only called when [`App::tab_bar_visible`].
 fn render_tab_bar(f: &mut Frame, app: &App, area: Rect) {
-    let active = app.active;
+    let active = app.active_tab_index();
     let mut spans: Vec<Span> = Vec::with_capacity(app.sessions.len() * 4);
     // The fleet layer (#432) is not a numbered tab: it leads the row as its
     // own chip, and tab numbers count ordinary tabs only.
@@ -401,7 +401,8 @@ fn render_tab_bar(f: &mut Frame, app: &App, area: Rect) {
     let mut number = 0usize;
     let labels = app.tab_labels();
     for (i, s) in app.sessions.iter().enumerate() {
-        if s.fleet.is_some() {
+        // The second pane of a split is not a tab (#728).
+        if s.fleet.is_some() || app.is_split_pane(s.id) {
             continue;
         }
         number += 1;
