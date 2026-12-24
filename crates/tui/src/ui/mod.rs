@@ -224,7 +224,8 @@ fn render_session(f: &mut Frame, app: &mut App, area: Rect, view: View) {
     }
 
     // Render confirmation modal on top of chat if in Confirming mode. A pane
-    // may be low: there it may also cover the input line, which is idle.
+    // may be low: there it gets everything between the status and help bars'
+    // separators, the idle input line included.
     if app.mode == AppMode::Confirming {
         let modal = if split {
             app.chat_area.union(chunks[idx + 5])

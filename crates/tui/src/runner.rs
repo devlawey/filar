@@ -2854,8 +2854,11 @@ async fn run_app(
                         app.show_interactive_view();
                     } else if !app.agent_running {
                         // Enter interactive mode.
-                        let size = terminal.size().unwrap_or_default();
-                        let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+                        // The last frame's size if the terminal does not say:
+                        // a PTY of no size would be useless.
+                        let area = terminal.size().map_or(app.frame_area, |size| {
+                            ratatui::layout::Rect::new(0, 0, size.width, size.height)
+                        });
                         let (cols, rows) =
                             ui::split::terminal_grid_size(&app, toggle_sid, area);
                         // Use the tab's own SSH target, not the global config.

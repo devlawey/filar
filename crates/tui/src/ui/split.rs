@@ -225,7 +225,13 @@ mod tests {
             for pane in [&one, &two] {
                 assert!(pane.contains("filar") && pane.contains("F1"), "{pane}");
             }
-            let bar = if orientation == SplitOrientation::Vertical { "│" } else { "─" };
+            // Plain consoles get ASCII lines.
+            let bar = match (orientation, app.theme.glyphs().is_ascii()) {
+                (SplitOrientation::Vertical, false) => "│",
+                (SplitOrientation::Vertical, true) => "|",
+                (SplitOrientation::Horizontal, false) => "─",
+                (SplitOrientation::Horizontal, true) => "-",
+            };
             assert!(text(&buf, divider).lines().all(|l| l.chars().all(|c| c.to_string() == bar)));
         }
     }
