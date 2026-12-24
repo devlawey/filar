@@ -869,6 +869,8 @@ pub struct App {
     /// The second pane whose first connection is still being made (#729).
     /// Ctrl+O in another tab neither supersedes nor settles it.
     split_connecting: Option<SessionId>,
+    /// The second pane whose first connection is over but may still report.
+    split_connected: Option<SessionId>,
     /// Panes whose first connection was superseded; the runner stops it.
     abandoned_panes: Vec<SessionId>,
     /// Whether the help overlay is currently visible.
@@ -1390,6 +1392,7 @@ impl App {
             split: None,
             pending_split_executors: Vec::new(),
             split_connecting: None,
+            split_connected: None,
             abandoned_panes: Vec::new(),
             help_overlay_visible: false,
             help_scroll: 0,
@@ -7446,23 +7449,9 @@ impl App {
             &event,
             TuiEvent::ConfirmationRequest { .. } | TuiEvent::StageConfirmationRequest { .. }
         );
-        let sid = match &event {
-            TuiEvent::Agent { session_id, .. } => *session_id,
-            TuiEvent::Shell { session_id, .. } => *session_id,
-            TuiEvent::Thinking => self.sessions[self.active].id,
-            TuiEvent::ConfirmationRequest { session_id, .. } => *session_id,
-            TuiEvent::StageConfirmationRequest { session_id, .. } => *session_id,
-            TuiEvent::TransportChanged { session_id, .. } => *session_id,
-            TuiEvent::TransportSwapFailed { session_id } => *session_id,
-            TuiEvent::NetPrivileged { session_id } => *session_id,
-            TuiEvent::CwdChanged { session_id, .. } => *session_id,
-            TuiEvent::PasswordNeeded { session_id, .. } => *session_id,
-            TuiEvent::HistoryCompacted { session_id, .. } => *session_id,
-            TuiEvent::Notice { session_id, .. } => *session_id,
-            TuiEvent::FleetSummary { session_id, .. } => *session_id,
-            TuiEvent::FleetStatus { session_id, .. } => *session_id,
-            TuiEvent::CompactionStarted { session_id, .. } => *session_id,
-        };
+        let sid = event
+            .session_id()
+            .unwrap_or(self.sessions[self.active].id);
 
         // Dispatch to the originating session. Save the active index so we can
         // restore it after applying the event to a non-active tab.
@@ -7975,10 +7964,6 @@ impl App {
                         target.name
                     )));
                 }
-                // From here on it is an ordinary Ctrl+O password entry.
-                if self.split_connecting == Some(session_id) {
-                    self.split_connecting = None;
-                }
                 self.ctrl_o_pending_target = Some(target);
                 self.ctrl_o_pending_session_id = Some(session_id);
                 self.mode = AppMode::PasswordInput;
@@ -8402,6 +8387,9 @@ impl App {
     /// new choice in that pane ends it.
     fn abandon_pending_connects(&mut self) {
         let active = self.sessions[self.active].id;
+        if self.split_connected == Some(active) {
+            self.split_connected = None;
+        }
         if self.split_connecting == Some(active) {
             self.split_connecting = None;
             self.abandoned_panes.push(active);

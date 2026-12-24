@@ -1685,10 +1685,12 @@ async fn connect_ssh_pane(request: SshPaneRequest) {
             // The same read-only catalog as the tab's (#419).
             let exec = wrap_if_read_only(exec, &target, &host_groups);
             // Applied with the first command, as after Ctrl+T.
-            let cwd = match cwd {
-                Some(cwd) if ssh_exec.set_cwd(&cwd).await.is_ok() => Some(cwd),
-                _ => None,
-            };
+            if let Some(cwd) = cwd {
+                if let Err(e) = ssh_exec.set_cwd(&cwd).await {
+                    warn!(error = %e, "tab directory not carried over to the pane");
+                }
+            }
+            let ssh_cwd = ssh_exec.current_cwd().await;
             executor.swap_executor(sid, exec).await;
             *ssh_target.write().await = Some(target);
             *ssh_slot.write().await = Some(ssh_exec);
@@ -1701,7 +1703,8 @@ async fn connect_ssh_pane(request: SshPaneRequest) {
                 net: None,
                 db: None,
             });
-            if let Some(cwd) = cwd {
+            // The directory set above, as the executor reports it.
+            if let Some(cwd) = ssh_cwd {
                 let _ = tx.send(TuiEvent::CwdChanged { session_id: sid, cwd });
             }
             let _ = tx.send(TuiEvent::Notice {
@@ -1797,11 +1800,13 @@ fn start_pending_kube_debug_creates(
 /// Open every queued pod shell in the background, like an SSH connect (#565).
 fn start_pending_kube_pod_connects(
     app: &mut App,
+    connects: &mut HashMap<SessionId, tokio::task::JoinHandle<()>>,
     pod_tx: &mpsc::UnboundedSender<PodRunnerEvent>,
 ) {
     for request in app.take_pending_kube_pod_connects() {
         let tx = pod_tx.clone();
-        tokio::spawn(async move {
+        let sid = request.session_id;
+        let task = tokio::spawn(async move {
             let event =
                 match filar_transport::KubeExecutor::connect(&request.cluster, &request.pod_ref)
                     .await
@@ -1819,6 +1824,7 @@ fn start_pending_kube_pod_connects(
                 };
             let _ = tx.send(event);
         });
+        connects.insert(sid, task);
     }
 }
 
@@ -1858,12 +1864,14 @@ fn forward_pod_events(
 fn start_pending_kube_connects(
     app: &mut App,
     kube_apis: &mut HashMap<SessionId, Arc<dyn ClusterApi>>,
+    connects: &mut HashMap<SessionId, tokio::task::JoinHandle<()>>,
     kube_tx: &mpsc::UnboundedSender<KubeConnectionResult>,
 ) {
     for request in app.take_pending_kube_connects() {
         kube_apis.remove(&request.session_id);
         let tx = kube_tx.clone();
-        tokio::spawn(async move {
+        let sid = request.session_id;
+        let task = tokio::spawn(async move {
             let session_id = request.session_id;
             let connection_id = request.connection_id;
             let result = match KubeClusterApi::connect(&request.target).await {
@@ -1895,6 +1903,7 @@ fn start_pending_kube_connects(
                 result,
             });
         });
+        connects.insert(sid, task);
     }
 }
 
@@ -3102,7 +3111,13 @@ async fn run_app(
     }
 
     // Channel for agent → UI events.
-    let (agent_tx, mut agent_rx) = mpsc::unbounded_channel::<TuiEvent>();
+    let (agent_tx, agent_rx) = mpsc::unbounded_channel::<TuiEvent>();
+    // First connections of second panes report here (#729): their events are
+    // checked for being current when they are taken, not when sent.
+    let (pane_tx, pane_rx) = mpsc::unbounded_channel::<TuiEvent>();
+    let mut agent_events = AgentEvents::new(agent_rx, pane_rx);
+    // Cluster and pod connections being made, stopped when their tab closes.
+    let mut kube_connects: HashMap<SessionId, tokio::task::JoinHandle<()>> = HashMap::new();
     // Live typed Kubernetes APIs stay in the runner, never in persisted state.
     let (kube_tx, mut kube_rx) = mpsc::unbounded_channel::<KubeConnectionResult>();
     let mut kube_apis: HashMap<SessionId, Arc<dyn ClusterApi>> = HashMap::new();
@@ -3212,9 +3227,9 @@ async fn run_app(
     if let Some(name) = config.initial_db.take() {
         app.connect_db_by_name(&name);
     }
-    start_pending_kube_connects(&mut app, &mut kube_apis, &kube_tx);
+    start_pending_kube_connects(&mut app, &mut kube_apis, &mut kube_connects, &kube_tx);
     start_pending_kube_fleets(&mut app, &mut kube_fleets, &kube_fleet_tx);
-    start_pending_kube_pod_connects(&mut app, &pod_tx);
+    start_pending_kube_pod_connects(&mut app, &mut kube_connects, &pod_tx);
     start_pending_kube_debug_creates(&mut app, &pod_tx);
     // The startup target may carry policy tags — tighten before the first
     // render so the bar and the confirm gate agree from the start (#414).
@@ -3675,10 +3690,10 @@ async fn run_app(
                 }
 
                 // Start cluster or fleet work selected by this key before consuming input.
-                start_pending_kube_connects(&mut app, &mut kube_apis, &kube_tx);
+                start_pending_kube_connects(&mut app, &mut kube_apis, &mut kube_connects, &kube_tx);
                 start_pending_kube_fleets(&mut app, &mut kube_fleets, &kube_fleet_tx);
                 start_pending_kube_pod_lists(&mut app, &kube_apis, &pod_tx);
-                start_pending_kube_pod_connects(&mut app, &pod_tx);
+                start_pending_kube_pod_connects(&mut app, &mut kube_connects, &pod_tx);
                 start_pending_kube_debug_creates(&mut app, &pod_tx);
 
                 // Check if user sent input — spawn agent or execute shell escape.
@@ -4235,7 +4250,7 @@ async fn run_app(
             &mut app,
             &mut executors,
             &mut pane_connects,
-            &agent_tx,
+            &pane_tx,
             &host_groups,
             &secret_chain,
             command_timeout,
@@ -4419,6 +4434,9 @@ async fn run_app(
         // App only signals the SessionId; runner executes the async close.
         for sid in app.take_closed_ids() {
             if let Some(task) = pane_connects.remove(&sid) {
+                task.abort();
+            }
+            if let Some(task) = kube_connects.remove(&sid) {
                 task.abort();
             }
             if let Some((term, handle)) = interactive_backends.remove(&sid) {
@@ -4641,14 +4659,13 @@ async fn run_app(
                 }
             }
 
-            // Agent event (only when not in interactive mode).
-            maybe_agent_event = async {
-                if in_interactive {
-                    std::future::pending::<Option<TuiEvent>>().await
-                } else {
-                    agent_rx.recv().await
-                }
-            } => {
+            // Agent event. In interactive mode only those of a split's panes.
+            maybe_agent_event = agent_events.next(in_interactive, app.visible_panes()) => {
+                let maybe_agent_event = match maybe_agent_event {
+                    Some((true, event)) => app.admit_pane_event(event),
+                    Some((false, event)) => Some(event),
+                    None => None,
+                };
                 if let Some(event) = maybe_agent_event {
                     // Intercept TransportChanged to update per-session info.
                     if let TuiEvent::TransportChanged { session_id, is_local, ref ssh_info, ref alias, ref winrm, ref net, ref db } = &event {
@@ -4953,7 +4970,7 @@ async fn run_app(
         }
 
         // Non-terminal events can also queue a restored or selected target.
-        start_pending_kube_connects(&mut app, &mut kube_apis, &kube_tx);
+        start_pending_kube_connects(&mut app, &mut kube_apis, &mut kube_connects, &kube_tx);
         start_pending_kube_fleets(&mut app, &mut kube_fleets, &kube_fleet_tx);
         start_pending_kube_pod_lists(&mut app, &kube_apis, &pod_tx);
         // A runner event (a created debug container) can open a tab too.
@@ -4962,13 +4979,13 @@ async fn run_app(
             &mut app,
             &mut executors,
             &mut pane_connects,
-            &agent_tx,
+            &pane_tx,
             &host_groups,
             &secret_chain,
             command_timeout,
         )
         .await;
-        start_pending_kube_pod_connects(&mut app, &pod_tx);
+        start_pending_kube_pod_connects(&mut app, &mut kube_connects, &pod_tx);
         start_pending_kube_debug_creates(&mut app, &pod_tx);
 
         if app.should_quit {
@@ -5017,7 +5034,7 @@ async fn run_app(
     // outcome already queued in the agent channel (a finish that raced the
     // quit) still reaches the collector instead of dying with the loop.
     if let Some(audit) = &audit_handle {
-        while let Ok(event) = agent_rx.try_recv() {
+        for event in agent_events.drain() {
             if let Some(input) = crate::audit::input_from_event(&app, &event) {
                 audit.send(input);
             }
@@ -5280,6 +5297,73 @@ async fn recv_log_line(log_rx: &mut Option<mpsc::UnboundedReceiver<String>>) -> 
         *log_rx = None;
     }
     line
+}
+
+/// Agent events on their way to the event loop.
+///
+/// While the keys are in an interactive terminal they wait, so nothing of
+/// another tab changes the screen or asks for a confirmation there. The
+/// panes of a split are both on screen: theirs are delivered (#729), the
+/// rest is kept in order until the terminal is left.
+struct AgentEvents {
+    agent: mpsc::UnboundedReceiver<TuiEvent>,
+    /// First connections of second panes.
+    panes: mpsc::UnboundedReceiver<TuiEvent>,
+    /// Held back; `true` marks one from `panes`.
+    held: std::collections::VecDeque<(bool, TuiEvent)>,
+}
+
+impl AgentEvents {
+    fn new(
+        agent: mpsc::UnboundedReceiver<TuiEvent>,
+        panes: mpsc::UnboundedReceiver<TuiEvent>,
+    ) -> Self {
+        Self {
+            agent,
+            panes,
+            held: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// The next event to handle and whether it is a pane connection's.
+    /// Cancel-safe: an event taken off a channel is returned or held.
+    async fn next(
+        &mut self,
+        in_interactive: bool,
+        panes: Option<[SessionId; 2]>,
+    ) -> Option<(bool, TuiEvent)> {
+        if in_interactive && panes.is_none() {
+            return std::future::pending().await;
+        }
+        let deliver = |event: &TuiEvent| {
+            !in_interactive
+                || event
+                    .session_id()
+                    .is_some_and(|sid| panes.is_some_and(|p| p.contains(&sid)))
+        };
+        if let Some(at) = self.held.iter().position(|(_, event)| deliver(event)) {
+            return self.held.remove(at);
+        }
+        loop {
+            let (from_pane, event) = tokio::select! {
+                event = self.agent.recv() => (false, event?),
+                Some(event) = self.panes.recv() => (true, event),
+            };
+            if deliver(&event) {
+                return Some((from_pane, event));
+            }
+            self.held.push_back((from_pane, event));
+        }
+    }
+
+    /// Everything not handled yet, when the loop is over.
+    fn drain(&mut self) -> Vec<TuiEvent> {
+        let mut events: Vec<TuiEvent> = self.held.drain(..).map(|(_, event)| event).collect();
+        while let Ok(event) = self.agent.try_recv() {
+            events.push(event);
+        }
+        events
+    }
 }
 
 /// Receive a terminal chunk from the tagged channel, disabling polling
@@ -7386,6 +7470,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_terminal_holds_back_other_tabs_but_not_its_own_split() {
+        let notice = |id: u64, text: &str| TuiEvent::Notice {
+            session_id: SessionId(id),
+            text: text.into(),
+        };
+        let text = |event: Option<(bool, TuiEvent)>| match event {
+            Some((_, TuiEvent::Notice { text, .. })) => text,
+            other => panic!("{other:?}"),
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (_pane_tx, pane_rx) = mpsc::unbounded_channel();
+        let mut events = AgentEvents::new(rx, pane_rx);
+        let panes = Some([SessionId(1), SessionId(2)]);
+        for (id, t) in [(3, "a"), (2, "b"), (3, "c"), (1, "d")] {
+            tx.send(notice(id, t)).unwrap();
+        }
+        let wait = Duration::from_millis(20);
+        assert!(tokio::time::timeout(wait, events.next(true, None)).await.is_err());
+        assert_eq!(text(events.next(true, panes).await), "b");
+        assert_eq!(text(events.next(true, panes).await), "d");
+        assert!(tokio::time::timeout(wait, events.next(true, panes)).await.is_err());
+        // The terminal is left: the rest, in order.
+        assert_eq!(text(events.next(false, panes).await), "a");
+        assert_eq!(text(events.next(false, panes).await), "c");
+    }
+
+    #[tokio::test]
     async fn a_second_pane_runs_on_its_own_executor() {
         use crate::app::split::SplitOrientation;
         let timeout = Duration::from_secs(10);
@@ -7649,7 +7760,7 @@ mod tests {
         let (kube_tx, mut kube_rx) = mpsc::unbounded_channel();
         let mut kube_apis: HashMap<SessionId, Arc<dyn ClusterApi>> = HashMap::new();
 
-        start_pending_kube_connects(&mut app, &mut kube_apis, &kube_tx);
+        start_pending_kube_connects(&mut app, &mut kube_apis, &mut HashMap::new(), &kube_tx);
 
         assert!(app.take_pending_kube_connects().is_empty());
         let completed = tokio::time::timeout(Duration::from_secs(2), kube_rx.recv())
