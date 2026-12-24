@@ -8083,6 +8083,15 @@ impl App {
     }
 
     /// Take pending terminal input bytes (called by the runner to write to PTY/SSH).
+    pub fn take_all_term_input(&mut self) -> Vec<(SessionId, Vec<u8>)> {
+        self.sessions
+            .iter_mut()
+            .filter_map(|s| s.pending_term_input.take().map(|bytes| (s.id, bytes)))
+            .collect()
+    }
+
+    /// Take the active session's pending terminal input.
+    #[cfg(test)]
     pub fn take_term_input(&mut self) -> Option<Vec<u8>> {
         self.pending_term_input.take()
     }

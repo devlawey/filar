@@ -364,6 +364,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_long_command_can_be_read_whole_in_the_smallest_pane() {
+        let args: Vec<String> = (0..30).map(|i| format!("/srv/data-{i:02}")).collect();
+        for orientation in [SplitOrientation::Vertical, SplitOrientation::Horizontal] {
+            let mut app = split_app(orientation);
+            let command = format!("rm -rf {}", args.join(" "));
+            app.pending_confirm = Some(pending(&command));
+            app.mode = AppMode::Confirming;
+            let (w, h) = min_split_size(orientation, false);
+            let mut seen = String::new();
+            for _ in 0..80 {
+                let buf = draw(&mut app, w, h);
+                let one = text(&buf, panes(&app, w, h).0);
+                assert!(!one.contains("truncated"), "{one}");
+                assert_eq!(app.confirm_button_areas.len(), 2);
+                seen.push_str(&one);
+                app.handle_key(crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Down,
+                    KeyModifiers::NONE,
+                ));
+            }
+            assert!(seen.contains("WARNING"));
+            // 32 columns of window, less the borders.
+            for row in crate::ui::confirm::wrapped_rows(&format!("$ {command}"), 30) {
+                assert!(seen.contains(row.trim_end()), "{row} was never on screen");
+            }
+        }
+    }
+
+    #[test]
+    fn the_host_list_has_rows_to_choose_from_in_the_smallest_pane() {
+        let mut app = split_app(SplitOrientation::Horizontal);
+        app.host_select_visible = true;
+        let (w, h) = min_split_size(SplitOrientation::Horizontal, false);
+        let buf = draw(&mut app, w, h);
+        let one = text(&buf, panes(&app, w, h).0);
+        assert!(one.contains("Select host") && one.contains("Local machine"), "{one}");
+    }
+
+    #[test]
+    fn the_wheel_feeds_the_terminal_under_the_pointer() {
+        let mut app = split_app(SplitOrientation::Vertical);
+        let split = app.split.unwrap();
+        app.focus_split_pane(SplitPane::Second);
+        let mut model = crate::terminal::TerminalModel::new(60, 26);
+        model.feed(b"\x1b[?1049h"); // a full-screen program
+        app.enter_interactive(model);
+        app.focus_split_pane(SplitPane::First);
+        draw(&mut app, 121, 30);
+        let two = app.find_session_idx(split.second).unwrap();
+        let area = app.sessions[two].terminal_area;
+        mouse(&mut app, MouseEventKind::ScrollUp, area);
+        assert_eq!(app.active, 0);
+        assert_eq!(app.take_all_term_input(), vec![(split.second, b"\x1b[A".repeat(3))]);
+    }
+
     fn mouse(app: &mut App, kind: MouseEventKind, at: Rect) {
         app.handle_mouse(MouseEvent {
             kind,

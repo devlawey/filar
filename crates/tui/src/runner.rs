@@ -2741,6 +2741,7 @@ async fn run_app(
 
             // Terminal keyboard / resize event.
             maybe_event = events.next() => {
+                let resized = matches!(maybe_event, Some(Ok(Event::Resize(..))));
                 match maybe_event {
                     Some(Ok(Event::Key(key))) if key.kind == crossterm::event::KeyEventKind::Press => {
                         // Note: Ctrl+= / Ctrl+- (terminal font zoom) are NOT
@@ -2782,7 +2783,9 @@ async fn run_app(
 
                 // The event may have resized the terminal or a pane (a split
                 // opened, turned or closed, #730): every PTY follows its own.
-                for (sid, cols, rows) in resize_all_models(&mut app) {
+                // A resize event goes to every backend, changed or not, so one
+                // that failed before is tried again.
+                for (sid, cols, rows) in resize_all_models(&mut app, resized) {
                     if let Some((term, _)) = interactive_backends.get(&sid) {
                         if let Err(e) = term.resize(cols, rows).await {
                             warn!(error = %e, sid = ?sid, "terminal resize failed");
@@ -2852,6 +2855,11 @@ async fn run_app(
                     } else if interactive_backends.contains_key(&toggle_sid) {
                         // Session already has a live backend — just show its view.
                         app.show_interactive_view();
+                    } else if !executors.contains_key(&toggle_sid) {
+                        // Without an executor the session's host is unknown
+                        // here: a local terminal would open under its name
+                        // (a second pane before #729).
+                        app.push_error("Tab executor not ready yet".into());
                     } else if !app.agent_running {
                         // Enter interactive mode.
                         // The last frame's size if the terminal does not say:
@@ -2976,8 +2984,9 @@ async fn run_app(
                 }
 
                 // Forward terminal input bytes to the backend.
-                if let Some(bytes) = app.take_term_input() {
-                    let write_sid = app.sessions[app.active].id;
+                // Each session's own: the wheel may have been over the pane
+                // without the focus (#730).
+                for (write_sid, bytes) in app.take_all_term_input() {
                     note_pty_input(&mut app, write_sid, &bytes);
                     if let Some((ref term, _)) = interactive_backends.get(&write_sid) {
                         let _ = term.write_input(&bytes).await;
@@ -5012,9 +5021,9 @@ async fn recv_term_chunk(
 }
 
 /// Bring every session's terminal model, background tabs too, to the size
-/// of the area it is drawn in. Returns the sessions whose size changed, with
-/// the new size, for their backends.
-pub fn resize_all_models(app: &mut App) -> Vec<(SessionId, u16, u16)> {
+/// of the area it is drawn in. Returns the sessions whose size changed — or
+/// `all` with a terminal — with the size, for their backends.
+pub fn resize_all_models(app: &mut App, all: bool) -> Vec<(SessionId, u16, u16)> {
     let area = app.frame_area;
     if area.is_empty() {
         return Vec::new();
@@ -5027,7 +5036,7 @@ pub fn resize_all_models(app: &mut App) -> Vec<(SessionId, u16, u16)> {
     let mut changed = Vec::new();
     for (session, (cols, rows)) in app.sessions.iter_mut().zip(sizes) {
         if let Some(model) = session.terminal.as_mut() {
-            if (model.cols(), model.rows()) != (cols, rows) {
+            if all || (model.cols(), model.rows()) != (cols, rows) {
                 model.resize(cols, rows);
                 changed.push((session.id, cols, rows));
             }
@@ -7087,15 +7096,16 @@ mod tests {
         for s in app.sessions.iter_mut() {
             s.terminal = Some(crate::terminal::TerminalModel::new(80, 24));
         }
-        assert!(resize_all_models(&mut app).is_empty(), "no frame yet");
+        assert!(resize_all_models(&mut app, false).is_empty(), "no frame yet");
         app.frame_area = ratatui::layout::Rect::new(0, 0, 100, 34);
-        assert_eq!(resize_all_models(&mut app).len(), 2);
+        assert_eq!(resize_all_models(&mut app, false).len(), 2);
         for s in &app.sessions {
             let t = s.terminal.as_ref().expect("terminal model must be set");
             assert_eq!(t.rows(), 30);
             assert_eq!(t.cols(), 100);
         }
-        assert!(resize_all_models(&mut app).is_empty(), "nothing changed");
+        assert!(resize_all_models(&mut app, false).is_empty(), "nothing changed");
+        assert_eq!(resize_all_models(&mut app, true).len(), 2, "a resize event retries");
     }
 
     #[test]
@@ -7110,9 +7120,9 @@ mod tests {
         let own = app.sessions[app.active].id;
         app.toggle_split(SplitOrientation::Vertical);
         // 39 rows under the tab bar, less the chrome.
-        assert_eq!(resize_all_models(&mut app), vec![(own, 60, 35)]);
+        assert_eq!(resize_all_models(&mut app, false), vec![(own, 60, 35)]);
         app.close_split();
-        assert_eq!(resize_all_models(&mut app), vec![(own, 121, 36)]);
+        assert_eq!(resize_all_models(&mut app, false), vec![(own, 121, 36)]);
     }
 
     #[test]

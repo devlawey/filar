@@ -85,6 +85,13 @@ fn input_height(app: &App, term_width: u16, max_lines: u16) -> u16 {
     wrapped.len().min(max_lines as usize) as u16
 }
 
+/// Vertical margin of a centred window: `wanted`, less in a low pane (#730),
+/// so that at least 8 rows are left — borders, a search line, a footer and
+/// some rows to choose from.
+fn overlay_v_margin(area: Rect, wanted: u16) -> u16 {
+    wanted.min(area.height.saturating_sub(8) / 2)
+}
+
 /// Most rows the input line grows to.
 const MAX_INPUT_LINES: u16 = 5;
 

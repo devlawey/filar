@@ -417,9 +417,9 @@ const OVERLAY_V_MARGIN: u16 = 2;
 /// Unavailable entries are dimmed.
 pub(crate) fn render_help_overlay(f: &mut Frame, app: &App, area: Rect) {
     let width = OVERLAY_MAX_WIDTH.min(area.width.saturating_sub(2 * OVERLAY_H_MARGIN));
-    let height = area.height.saturating_sub(2 * OVERLAY_V_MARGIN);
+    let height = area.height.saturating_sub(2 * super::overlay_v_margin(area, OVERLAY_V_MARGIN));
     let x = area.x + (area.width.saturating_sub(width)) / 2;
-    let y = area.y + OVERLAY_V_MARGIN;
+    let y = area.y + super::overlay_v_margin(area, OVERLAY_V_MARGIN);
 
     let overlay_area = Rect::new(x, y, width, height);
 

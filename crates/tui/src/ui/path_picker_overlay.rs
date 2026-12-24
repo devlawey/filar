@@ -30,7 +30,7 @@ pub(crate) fn render_path_picker(f: &mut Frame, app: &App, area: Rect) {
     let width = OVERLAY_MAX_WIDTH.min(area.width.saturating_sub(2 * OVERLAY_H_MARGIN));
     let list_size = app.path_picker_entries.len().max(1) as u16;
     let content_height = list_size.saturating_add(5);
-    let height = content_height.min(area.height.saturating_sub(2 * OVERLAY_V_MARGIN));
+    let height = content_height.min(area.height.saturating_sub(2 * super::overlay_v_margin(area, OVERLAY_V_MARGIN)));
     let x = area.x + (area.width.saturating_sub(width)) / 2;
     let y = area.y + (area.height.saturating_sub(height)) / 2;
     let overlay_area = Rect::new(x, y, width, height);
@@ -172,7 +172,7 @@ fn render_runbook_list(f: &mut Frame, app: &App, area: Rect) {
     let height = rows
         .saturating_add(notes)
         .saturating_add(4)
-        .min(area.height.saturating_sub(2 * OVERLAY_V_MARGIN));
+        .min(area.height.saturating_sub(2 * super::overlay_v_margin(area, OVERLAY_V_MARGIN)));
     let x = area.x + (area.width.saturating_sub(width)) / 2;
     let y = area.y + (area.height.saturating_sub(height)) / 2;
     let overlay_area = Rect::new(x, y, width, height);
