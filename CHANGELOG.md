@@ -11,6 +11,8 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ## [Unreleased]
 
+## [3.8.0] - 2026-12-25
+
 ### Added
 
 - Alt+arrows move the keys between the panes of a split, in every mode and out of an open terminal too; the focused pane is marked by a heavy accent line under its status bar, typing, slash commands and hotkeys act on it alone, and Ctrl+W in the second pane closes just that pane, denying a command that waits for an answer. New `USER_GUIDE.md` section and F1 entries ([#731](https://github.com/devlawey/filar/issues/731)).
@@ -1676,7 +1678,8 @@ TUI modernization: the mouse becomes a first-class input alongside the keyboard.
 - Layout stability: no flicker or artifacts on mode change, and graceful
   degradation when mouse capture is unavailable (#23).
 
-[Unreleased]: https://github.com/devlawey/filar/compare/v3.7.0...HEAD
+[Unreleased]: https://github.com/devlawey/filar/compare/v3.8.0...HEAD
+[3.8.0]: https://github.com/devlawey/filar/compare/v3.7.0...v3.8.0
 [3.7.0]: https://github.com/devlawey/filar/compare/v3.6.0...v3.7.0
 [3.6.0]: https://github.com/devlawey/filar/compare/v3.5.0...v3.6.0
 [3.5.0]: https://github.com/devlawey/filar/compare/v3.4.0...v3.5.0
