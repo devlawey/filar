@@ -10,14 +10,18 @@
 //! focused pane's session; the confirmation gate and the tag-policy floor
 //! (#414) are computed from that session and are the same in both panes.
 //!
-//! The second pane has no executor until the runner gives it one: its id
-//! waits in [`App::pending_split_executors`] (#729). A session without an
-//! executor refuses to run anything, so nothing can go to a wrong host.
+//! The second pane gets an executor and a connection of its own (#729): a
+//! request waits in [`App::pending_split_executors`] for the runner. Until
+//! the connection is there the pane is detached and refuses to run anything,
+//! so nothing can go to a wrong host.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use filar_core::ChatBlock;
 
-use super::{App, AppMode, KubePodTabState, KubeTabState, NetTabState, Session, SessionId};
+use super::pod_tab::KubePodConnectRequest;
+use super::{
+    App, AppMode, KubeConnectRequest, KubePodTabState, KubeTabState, NetTabState, Session, SessionId,
+};
 
 /// How the working area is divided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +83,36 @@ pub struct SplitState {
     pub second: SessionId,
     /// The pane that has, or gets back when its tab is shown, the keys.
     pub focus: SplitPane,
+}
+
+/// What a second pane connects to (#729).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneTarget {
+    /// The tab's SSH host, with the credentials the tab connected with;
+    /// `configured` is its Ctrl+O index for a tab that has no connection.
+    Ssh {
+        /// Flat Ctrl+O selection index of the configured target, if any.
+        configured: Option<usize>,
+    },
+    /// A WinRM host, network device or database, by Ctrl+O selection index.
+    Selection(usize),
+    /// A cluster or a pod: connected through the Kubernetes queues.
+    Kube,
+}
+
+/// A second pane waiting for an executor from the runner (#729).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneRequest {
+    /// The pane's session.
+    pub pane: SessionId,
+    /// The tab it was split from.
+    pub source: SessionId,
+    /// The target's name, for the label once connected.
+    pub label: String,
+    /// The tab's working directory.
+    pub cwd: Option<String>,
+    /// Where to connect.
+    pub target: PaneTarget,
 }
 
 impl Session {
@@ -220,7 +254,7 @@ impl App {
         let second = pane.id;
         // Pushed last, so no index in use moves.
         self.sessions.push(pane);
-        self.pending_split_executors.push(second);
+        self.request_pane_executor(first, second);
         self.split = Some(SplitState {
             orientation,
             first,
@@ -232,6 +266,153 @@ impl App {
             orientation.describe()
         )));
         self.scroll = 0;
+    }
+
+    /// Queue the executor of the new pane `pane`, a copy of tab `source`.
+    ///
+    /// Until it is there the pane is marked as connecting and detached:
+    /// nothing runs in it and no local terminal opens under a remote name.
+    fn request_pane_executor(&mut self, source: SessionId, pane: SessionId) {
+        let Some(idx) = self.find_session_idx(pane) else {
+            return;
+        };
+        let session = &self.sessions[idx];
+        let target = if let Some(kube) = &session.kube {
+            if let Some(pod) = &kube.pod {
+                self.pending_kube_pod_connects.push(KubePodConnectRequest {
+                    session_id: pane,
+                    connection_id: kube.connection_id,
+                    cluster: kube.target.clone(),
+                    pod_ref: pod.pod_ref.clone(),
+                });
+            } else {
+                self.pending_kube_connects.push(KubeConnectRequest {
+                    session_id: pane,
+                    target: kube.target.clone(),
+                    namespace: kube.namespace.clone(),
+                    connection_id: kube.connection_id,
+                    discover: false,
+                });
+            }
+            Some(PaneTarget::Kube)
+        } else if let Some(winrm) = &session.winrm {
+            let at = self.winrm_targets.iter().position(|t| t.name == winrm.target.name);
+            at.map(|i| PaneTarget::Selection(self.winrm_selection_base() + i))
+        } else if let Some(net) = &session.net {
+            let at = self.net_targets.iter().position(|t| t.name == net.target.name);
+            at.map(|i| PaneTarget::Selection(self.net_selection_base() + i))
+        } else if let Some(db) = &session.db {
+            let at = self.db_targets.iter().position(|t| t.name == db.target.name);
+            at.map(|i| PaneTarget::Selection(self.db_selection_base() + i))
+        } else if let Some(info) = &session.ssh_info {
+            let at = self
+                .ssh_targets
+                .iter()
+                .position(|t| format!("{}@{}:{}", t.user, t.host, t.port) == *info);
+            Some(PaneTarget::Ssh {
+                configured: at.map(|i| i + 1), // 0 is the local machine
+            })
+        } else {
+            self.pending_local_executors.push(pane);
+            return;
+        };
+        // A target gone from the config cannot be connected a second time.
+        let target = target.unwrap_or(PaneTarget::Ssh { configured: None });
+        let label = session.target_name.clone();
+        self.pending_split_executors.push(PaneRequest {
+            pane,
+            source,
+            label: label.clone(),
+            cwd: session.cwd.clone(),
+            target: target.clone(),
+        });
+        let session = &mut self.sessions[idx];
+        session.executor_detached = true;
+        if target != PaneTarget::Kube {
+            session.target_name = format!("~{label}");
+            session.connecting = Some(label);
+            self.split_connecting = Some(pane);
+        }
+    }
+
+    /// A connection attempt of `sid` is over (the runner's
+    /// `TransportChanged` / `TransportSwapFailed`). The pending floor of a
+    /// Ctrl+O switch in another tab is not this pane's to release (#414).
+    pub fn settle_connect(&mut self, sid: SessionId, swapped: bool) {
+        if self.split_connecting == Some(sid) {
+            self.split_connecting = None;
+            self.sync_confirm_mode();
+        } else {
+            self.settle_pending_swap();
+        }
+        self.connect_settled(sid, swapped);
+    }
+
+    /// Take the panes whose first connection was superseded.
+    pub fn take_abandoned_panes(&mut self) -> Vec<SessionId> {
+        std::mem::take(&mut self.abandoned_panes)
+    }
+
+    /// A pane whose connection failed still names its host: Ctrl+T would
+    /// open a terminal on this machine under that name.
+    pub(super) fn refuse_detached_terminal(&mut self) -> bool {
+        if !self.executor_detached || self.ssh_info.is_none() {
+            return false;
+        }
+        self.push_message(ChatBlock::System(
+            "Панель не подключена: терминал не открыт. Выберите цель — Ctrl+O.".into(),
+        ));
+        self.scroll = 0;
+        true
+    }
+
+    /// Both the active session and `other` are panes on screen now.
+    pub(super) fn both_panes_visible(&self, other: usize) -> bool {
+        use crate::ui::split::{layout_of, SplitLayout};
+        let Some(split) = self.active_split() else {
+            return false;
+        };
+        let sid = self.sessions[other].id;
+        (split.first == sid || split.second == sid)
+            && matches!(
+                layout_of(self, split, self.frame_area),
+                SplitLayout::Panes { .. }
+            )
+    }
+
+    /// Id of the tab on screen: the same for both of its panes.
+    pub fn shown_tab_id(&self) -> SessionId {
+        self.sessions[self.active_tab_index()].id
+    }
+
+    /// Index of the pane beside the active one, if the tab is split.
+    pub(crate) fn other_pane_index(&self) -> Option<usize> {
+        let split = self.active_split()?;
+        self.find_session_idx(match split.focus {
+            SplitPane::First => split.second,
+            SplitPane::Second => split.first,
+        })
+    }
+
+    /// An agent works in a session on screen: its spinner needs frames.
+    pub fn thinking_on_screen(&self) -> bool {
+        self.mode == AppMode::Thinking
+            || self
+                .other_pane_index()
+                .is_some_and(|i| self.sessions[i].mode == AppMode::Thinking)
+    }
+
+    /// One animation step for every spinner on screen.
+    pub fn advance_spinners(&mut self) {
+        if self.mode == AppMode::Thinking || self.runbook_bar_animating() {
+            self.tick = self.tick.wrapping_add(1);
+        }
+        if let Some(i) = self.other_pane_index() {
+            let pane = &mut self.sessions[i];
+            if pane.mode == AppMode::Thinking {
+                pane.tick = pane.tick.wrapping_add(1);
+            }
+        }
     }
 
     /// Why the active tab cannot be split now.
@@ -355,14 +536,18 @@ impl App {
             self.closed_ids.push(split.second);
         }
         self.replay_runs.remove(&split.second);
-        self.pending_split_executors.retain(|id| *id != split.second);
+        self.pending_split_executors.retain(|r| r.pane != split.second);
+        self.pending_local_executors.retain(|id| *id != split.second);
+        if self.split_connecting == Some(split.second) {
+            self.split_connecting = None;
+        }
         self.split = None;
         self.active = self.find_session_idx(back_to).unwrap_or(0);
         self.sync_confirm_mode();
     }
 
     /// Take the second panes waiting for an executor (for the runner, #729).
-    pub fn take_pending_split_executors(&mut self) -> Vec<SessionId> {
+    pub fn take_pending_split_executors(&mut self) -> Vec<PaneRequest> {
         std::mem::take(&mut self.pending_split_executors)
     }
 
@@ -520,7 +705,7 @@ mod tests {
 
         app.toggle_split(SplitOrientation::Vertical);
         let pane = second(&app);
-        assert_eq!(pane.target_name, "db1");
+        assert_eq!(pane.connecting.as_deref(), Some("db1"), "its own connection");
         assert_eq!(pane.ssh_info.as_deref(), Some("ops@db1.example:22"));
         assert_eq!(pane.cwd.as_deref(), Some("/srv"));
         assert_eq!(pane.llm_profile.as_deref(), Some("fast"));
@@ -639,17 +824,193 @@ mod tests {
         assert_eq!(app.take_closed_ids(), vec![split.second, split.first]);
     }
 
+    /// An SSH tab on the configured target `db1`, split.
+    fn ssh_split() -> (App, SplitState) {
+        let mut app = App::new("db1".into(), CommandConfirmMode::Always);
+        app.ssh_targets = vec![prod_target()];
+        app.ssh_info = Some("ops@db1.example:22".into());
+        app.cwd = Some("/srv".into());
+        app.toggle_split(SplitOrientation::Vertical);
+        let split = app.split.unwrap();
+        (app, split)
+    }
+
     #[test]
-    fn the_runner_is_asked_for_an_executor_once() {
+    fn a_local_pane_gets_a_local_executor_and_a_remote_one_its_own_connection() {
+        let mut local = app();
+        local.toggle_split(SplitOrientation::Vertical);
+        assert_eq!(local.take_pending_local_executors(), vec![local.split.unwrap().second]);
+        assert!(local.take_pending_split_executors().is_empty());
+
+        let (mut app, split) = ssh_split();
+        assert!(app.take_pending_local_executors().is_empty(), "never this machine");
+        assert_eq!(
+            app.take_pending_split_executors(),
+            vec![PaneRequest {
+                pane: split.second,
+                source: split.first,
+                label: "db1".into(),
+                cwd: Some("/srv".into()),
+                target: PaneTarget::Ssh { configured: Some(1) },
+            }]
+        );
+        assert!(second(&app).executor_detached);
+    }
+
+    #[test]
+    fn a_closed_pane_leaves_no_request_behind() {
+        let (mut app, _) = ssh_split();
+        app.close_split();
+        assert!(app.take_pending_split_executors().is_empty());
+        app.ssh_info = None;
+        app.toggle_split(SplitOrientation::Vertical);
+        app.close_split();
+        assert!(app.take_pending_local_executors().is_empty());
+    }
+
+    #[test]
+    fn nothing_runs_in_a_pane_before_it_is_connected() {
+        let (mut app, split) = ssh_split();
+        app.focus_split_pane(SplitPane::Second);
+        app.input = "!id".into();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.take_input().is_none());
+        assert_eq!(app.input, "!id", "kept");
+        app.handle_key(ctrl(KeyCode::Char('t')));
+        assert!(!app.take_toggle_interactive());
+
+        // The connection failed: the host's name stays, a local terminal
+        // must not open under it.
+        app.settle_connect(split.second, false);
+        assert_eq!(app.target_name, "db1");
+        app.handle_key(ctrl(KeyCode::Char('t')));
+        assert!(!app.take_toggle_interactive());
+    }
+
+    #[test]
+    fn a_pane_connect_and_a_ctrl_o_elsewhere_do_not_touch_each_other() {
+        let (mut app, split) = ssh_split();
+        app.tag_policies = vec![filar_core::TagPolicy {
+            tag: "prod".into(),
+            confirm_mode: CommandConfirmMode::Always,
+        }];
+        app.new_tab();
+        app.sessions[app.active].confirm_mode = CommandConfirmMode::Never;
+        // Ctrl+O to the prod host in the other tab.
+        app.host_select_visible = true;
+        app.host_select_index = 1;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.ctrl_o_needs_connect);
+        assert_eq!(app.confirm_mode, CommandConfirmMode::Always, "pending floor");
+        assert!(second(&app).connecting.is_some(), "the pane still connects");
+        assert!(app.take_abandoned_panes().is_empty());
+
+        app.settle_connect(split.second, true);
+        assert!(second(&app).connecting.is_none());
+        assert_eq!(app.confirm_mode, CommandConfirmMode::Always, "the floor stays");
+        assert!(app.connecting.is_some());
+    }
+
+    #[test]
+    fn ctrl_o_in_the_pane_supersedes_its_first_connect() {
+        let (mut app, split) = ssh_split();
+        app.focus_split_pane(SplitPane::Second);
+        app.host_select_visible = true;
+        app.host_select_index = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.take_abandoned_panes(), vec![split.second]);
+        assert_eq!(app.target_name, "~local");
+    }
+
+    #[test]
+    fn a_pod_pane_queues_its_own_shell() {
         let mut app = app();
+        app.start_pod_connection(
+            filar_core::KubeCluster { name: "k1".into(), ..Default::default() },
+            "web".into(),
+            filar_core::PodRef {
+                cluster: "k1".into(),
+                namespace: "web".into(),
+                pod: filar_core::PodSelector::Name("api-0".into()),
+                container: None,
+            },
+        );
+        let tab = app.take_pending_kube_pod_connects().remove(0);
+        app.toggle_split(SplitOrientation::Vertical);
+        let pane = app.take_pending_kube_pod_connects().remove(0);
+        assert_eq!(pane.session_id, app.split.unwrap().second);
+        assert_eq!(pane.pod_ref, tab.pod_ref);
+        assert_ne!(pane.connection_id, tab.connection_id);
+        assert_eq!(app.take_pending_split_executors()[0].target, PaneTarget::Kube);
+    }
+
+    fn confirm_request(sid: SessionId) -> crate::event::TuiEvent {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        crate::event::TuiEvent::ConfirmationRequest {
+            session_id: sid,
+            command: "id".into(),
+            explanation: String::new(),
+            destructive: false,
+            respond_to: tx,
+        }
+    }
+
+    #[test]
+    fn a_confirmation_waits_in_its_pane_without_taking_the_keys() {
+        let mut app = app();
+        app.frame_area = ratatui::layout::Rect::new(0, 0, 120, 40);
         app.toggle_split(SplitOrientation::Vertical);
         let sid = app.split.unwrap().second;
-        assert!(app.take_pending_local_executors().is_empty(), "not a local tab");
-        assert_eq!(app.take_pending_split_executors(), vec![sid]);
-        app.close_split();
+        app.handle_agent_event(confirm_request(sid));
+        assert_eq!(app.active, 0, "typing goes on in the first pane");
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(app.input, "a");
+        assert!(second(&app).pending_confirm.is_some(), "not answered by it");
+
+        app.focus_split_pane(SplitPane::Second);
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(app.pending_confirm.is_none());
+    }
+
+    #[test]
+    fn a_confirmation_of_a_hidden_pane_comes_up() {
+        let mut app = app();
         app.toggle_split(SplitOrientation::Vertical);
-        app.close_split();
-        assert!(app.take_pending_split_executors().is_empty(), "closed before it was served");
+        app.frame_area = ratatui::layout::Rect::new(0, 0, 60, 20);
+        let sid = app.split.unwrap().second;
+        app.handle_agent_event(confirm_request(sid));
+        assert_eq!(app.sessions[app.active].id, sid);
+        assert_eq!(app.split.unwrap().focus, SplitPane::Second);
+    }
+
+    #[test]
+    fn cancelling_in_one_pane_leaves_the_other_running() {
+        let mut app = app();
+        app.toggle_split(SplitOrientation::Vertical);
+        let tokens = [CancellationToken::new(), CancellationToken::new()];
+        for (session, token) in app.sessions.iter_mut().zip(&tokens) {
+            session.cancellation = Some(token.clone());
+            session.agent_running = true;
+            session.mode = AppMode::Thinking;
+        }
+        app.focus_split_pane(SplitPane::Second);
+        app.handle_key(ctrl(KeyCode::Char('c')));
+        assert!(tokens[1].is_cancelled());
+        assert!(!tokens[0].is_cancelled());
+        assert!(app.sessions[0].agent_running);
+    }
+
+    #[test]
+    fn both_spinners_turn_while_either_agent_works() {
+        let mut app = app();
+        app.toggle_split(SplitOrientation::Vertical);
+        assert!(!app.thinking_on_screen());
+        app.sessions[1].mode = AppMode::Thinking;
+        assert!(app.thinking_on_screen());
+        app.advance_spinners();
+        assert_eq!((app.sessions[0].tick, app.sessions[1].tick), (0, 1));
+        app.new_tab();
+        assert!(!app.thinking_on_screen(), "another tab is shown");
     }
 
     #[test]

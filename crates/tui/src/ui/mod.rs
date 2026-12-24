@@ -141,8 +141,17 @@ pub fn render(f: &mut Frame, app: &mut App) {
         }
         split::SplitLayout::TooSmall { notice, pane } => {
             let (w, h) = split::min_split_size(split.orientation, tab_bar);
+            // A hidden pane may hold a command waiting for an answer.
+            let waits = app
+                .other_pane_index()
+                .is_some_and(|i| app.sessions[i].mode == AppMode::Confirming);
+            let what = if waits {
+                "Скрытая панель ждёт подтверждения"
+            } else {
+                "Вторая панель скрыта"
+            };
             let line = Line::styled(
-                format!("Вторая панель скрыта: нужен терминал {w}×{h}"),
+                format!("{what}: нужен терминал {w}×{h}"),
                 app.theme.warning_fg(),
             );
             f.render_widget(Paragraph::new(line), notice);
