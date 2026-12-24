@@ -174,7 +174,7 @@ pub(crate) fn help_registry() -> Vec<HelpEntry> {
         },
         HelpEntry {
             key: "^W",
-            desc: "Close active tab (in the fleet layer: close the fleet)",
+            desc: "Close active tab (in the fleet layer: close the fleet; in the second pane: the pane)",
             section: "Tabs",
             available: |m| m != AppMode::Interactive,
         },
@@ -207,6 +207,25 @@ pub(crate) fn help_registry() -> Vec<HelpEntry> {
             desc: "Switch to tab by number",
             section: "Tabs",
             available: |m| m != AppMode::Interactive,
+        },
+        // ── Split ─────────────────────────────────────────────────────
+        HelpEntry {
+            key: "^Left/^Right",
+            desc: "Split the tab side by side; again — close the second pane (/split v)",
+            section: "Split",
+            available: |m| m == AppMode::Normal || m == AppMode::Thinking,
+        },
+        HelpEntry {
+            key: "^Up/^Down",
+            desc: "Split the tab one above the other; again — close (/split h)",
+            section: "Split",
+            available: |m| m == AppMode::Normal || m == AppMode::Thinking,
+        },
+        HelpEntry {
+            key: "Alt+arrows",
+            desc: "Move to the other pane (left/up: first, right/down: second), or click it",
+            section: "Split",
+            available: |_| true,
         },
         // ── Agent ─────────────────────────────────────────────────────
         HelpEntry {

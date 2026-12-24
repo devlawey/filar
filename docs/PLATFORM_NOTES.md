@@ -933,3 +933,17 @@ Consequences worth knowing:
   and window managers bind them to their own panes. `/split` works anywhere.
 - In an open terminal (Ctrl+T) Ctrl+arrows go to the shell (word jumps) on
   every platform.
+
+## Alt+arrows: focus between panes (#731)
+
+- filar takes Alt+arrows only while two panes are on screen; otherwise they
+  go where they always did, an open terminal's shell included.
+- **Windows Terminal** binds Alt+arrows to moving between its own panes. If
+  the key does not arrive, remove the `moveFocus` bindings in its settings,
+  or click the pane.
+- **macOS:** many terminals send Option+Left/Right as `Esc b` / `Esc f` (word
+  jumps), which arrive as Alt+b / Alt+f. filar takes these as the same keys,
+  but not in an open terminal, where they belong to the shell: there, click
+  the pane or map Option+arrows to the plain Alt sequences in the terminal's
+  settings.
+- A click on a pane works in every terminal that reports the mouse.

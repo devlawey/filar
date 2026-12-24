@@ -4,6 +4,7 @@
 //! following `docs/DESIGN_PHILOSOPHY.md` §1 (минимум рамок).
 
 use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
@@ -932,6 +933,16 @@ pub(crate) fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(paragraph, area);
 }
 
+/// The line under the status bar of the pane with the keys (#731): heavier
+/// and in the accent colour, so it reads without colour too.
+pub(crate) fn render_focus_line(f: &mut Frame, app: &App, area: Rect) {
+    let line = if app.theme.glyphs().is_ascii() { "=" } else { "━" };
+    let paragraph =
+        Paragraph::new(line.repeat(area.width as usize)).style(Style::default().fg(app.theme.accent));
+    f.render_widget(Clear, area);
+    f.render_widget(paragraph, area);
+}
+
 /// Render a horizontal separator line using the glyph set.
 pub(crate) fn render_separator(f: &mut Frame, app: &App, area: Rect) {
     let glyphs = app.theme.glyphs();
@@ -957,6 +968,17 @@ pub(crate) fn render_help_bar(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         help_items(app.mode)
     };
+    // The way to the other pane (#731), first: the bar is cut in a pane.
+    if app.active_split().is_some() {
+        items.insert(
+            0,
+            HelpItem {
+                key: "Alt+arrows",
+                desc: "pane",
+                action: None,
+            },
+        );
+    }
     // A confirmation taller than the screen scrolls (#658): say how.
     if app.mode == AppMode::Confirming && app.pending_confirm.as_ref().is_some_and(|p| p.scrolls())
     {

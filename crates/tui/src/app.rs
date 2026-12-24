@@ -5275,6 +5275,13 @@ impl App {
         // Q=й, Z=я, W=ц, V=м
         let ctrl_key = |en: char, ru: char| is_ctrl(en) || is_ctrl(ru);
 
+        // Alt+arrow moves the keys to the other pane of a split (#731) — out
+        // of a confirmation, a password entry or a terminal too: those belong
+        // to their pane.
+        if self.handle_pane_focus_key(&key) {
+            return;
+        }
+
         // When the save overlay is visible, only ESC is processed for closing —
         // all other keys (including F1, Ctrl+S, global hotkeys) are consumed.
         if self.save_overlay_visible {
