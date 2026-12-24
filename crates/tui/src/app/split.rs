@@ -19,6 +19,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKi
 use filar_core::ChatBlock;
 
 use super::pod_tab::KubePodConnectRequest;
+use crate::event::TuiEvent;
 use super::{
     App, AppMode, KubeConnectRequest, KubePodTabState, KubeTabState, NetTabState, Session, SessionId,
 };
@@ -129,7 +130,8 @@ impl Session {
         ))];
         copy.prev_confirm_mode = self.prev_confirm_mode;
         copy.llm_profile = self.llm_profile.clone();
-        copy.cwd = self.cwd.clone();
+        // A pod's shell starts where its image says, as in the tab itself.
+        copy.cwd = self.cwd.clone().filter(|_| self.kube.is_none());
         copy.ssh_info = self.ssh_info.clone();
         copy.kube = self.kube.as_ref().map(|kube| KubeTabState {
             target: kube.target.clone(),
@@ -341,11 +343,48 @@ impl App {
     pub fn settle_connect(&mut self, sid: SessionId, swapped: bool) {
         if self.split_connecting == Some(sid) {
             self.split_connecting = None;
+            self.split_connected = Some(sid);
             self.sync_confirm_mode();
         } else {
             self.settle_pending_swap();
         }
         self.connect_settled(sid, swapped);
+    }
+
+    /// An event of a second pane's first connection, as the runner receives
+    /// it: `None` when the pane was closed or has picked another target
+    /// since. The task may have queued it before it was stopped, and it must
+    /// change neither that choice nor a switch pending in another tab.
+    ///
+    /// A missing password is never asked for here: the one password entry
+    /// may be waiting for another host, and the answer would go to this one.
+    /// The pane says what to do instead.
+    pub(crate) fn admit_pane_event(&mut self, event: TuiEvent) -> Option<TuiEvent> {
+        let sid = event.session_id()?;
+        let connecting = self.split_connecting == Some(sid);
+        match event {
+            TuiEvent::PasswordNeeded { target, .. } if connecting => {
+                let idx = self.find_session_idx(sid)?;
+                self.sessions[idx].messages.push(ChatBlock::Error(format!(
+                    "Панель не подключена: пароль для {} не сохранён. Подключите её через Ctrl+O — \
+                     там его можно ввести.",
+                    target.name
+                )));
+                self.sessions[idx].message_rev += 1;
+                Some(TuiEvent::TransportSwapFailed { session_id: sid })
+            }
+            TuiEvent::PasswordNeeded { .. }
+            | TuiEvent::TransportChanged { .. }
+            | TuiEvent::TransportSwapFailed { .. } => connecting.then_some(event),
+            _ => (connecting || self.split_connected == Some(sid)).then_some(event),
+        }
+    }
+
+    /// The two panes on screen, if the tab is split and both fit.
+    pub(crate) fn visible_panes(&self) -> Option<[SessionId; 2]> {
+        self.both_panes_visible(self.active)
+            .then(|| self.active_split().map(|s| [s.first, s.second]))
+            .flatten()
     }
 
     /// Take the panes whose first connection was superseded.
@@ -538,8 +577,12 @@ impl App {
         self.replay_runs.remove(&split.second);
         self.pending_split_executors.retain(|r| r.pane != split.second);
         self.pending_local_executors.retain(|id| *id != split.second);
-        if self.split_connecting == Some(split.second) {
-            self.split_connecting = None;
+        self.pending_kube_connects.retain(|r| r.session_id != split.second);
+        self.pending_kube_pod_connects.retain(|r| r.session_id != split.second);
+        for slot in [&mut self.split_connecting, &mut self.split_connected] {
+            if *slot == Some(split.second) {
+                *slot = None;
+            }
         }
         self.split = None;
         self.active = self.find_session_idx(back_to).unwrap_or(0);
@@ -911,6 +954,75 @@ mod tests {
         assert!(app.connecting.is_some());
     }
 
+    fn changed(sid: SessionId) -> TuiEvent {
+        TuiEvent::TransportChanged {
+            session_id: sid,
+            is_local: false,
+            ssh_info: Some("ops@db1.example:22".into()),
+            alias: Some("db1".into()),
+            winrm: None,
+            net: None,
+            db: None,
+        }
+    }
+
+    #[test]
+    fn a_pane_never_takes_over_a_password_entry() {
+        let (mut app, split) = ssh_split();
+        // Another host already waits for its password.
+        app.new_tab();
+        let waiting = app.sessions[app.active].id;
+        let mut other = prod_target();
+        other.name = "other".into();
+        app.handle_agent_event(TuiEvent::PasswordNeeded { session_id: waiting, target: other });
+        assert!(app.mode == AppMode::PasswordInput);
+
+        let event = app
+            .admit_pane_event(TuiEvent::PasswordNeeded {
+                session_id: split.second,
+                target: prod_target(),
+            })
+            .expect("reported as a failure");
+        assert!(matches!(event, TuiEvent::TransportSwapFailed { session_id } if session_id == split.second));
+        assert_eq!(app.ctrl_o_pending_target.as_ref().unwrap().name, "other");
+        assert_eq!(app.ctrl_o_pending_session_id, Some(waiting));
+        assert!(matches!(second(&app).messages.last(), Some(ChatBlock::Error(m)) if m.contains("Ctrl+O")));
+    }
+
+    #[test]
+    fn late_events_of_a_superseded_or_closed_pane_are_dropped() {
+        // Closed: a switch pending in another tab keeps its floor.
+        let (mut app, split) = ssh_split();
+        app.close_split();
+        app.ctrl_o_pending_tags = Some(vec!["prod".into()]);
+        assert!(app.admit_pane_event(changed(split.second)).is_none());
+        assert!(app.ctrl_o_pending_tags.is_some());
+
+        // Superseded by Ctrl+O in the pane.
+        let (mut app, split) = ssh_split();
+        app.focus_split_pane(SplitPane::Second);
+        app.host_select_visible = true;
+        app.host_select_index = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.admit_pane_event(changed(split.second)).is_none());
+        assert!(app.connecting.is_some(), "the new choice stands");
+    }
+
+    #[test]
+    fn a_connected_pane_still_reports_until_it_moves_on() {
+        let (mut app, split) = ssh_split();
+        let notice = || TuiEvent::Notice { session_id: split.second, text: "ok".into() };
+        assert!(app.admit_pane_event(changed(split.second)).is_some());
+        app.settle_connect(split.second, true);
+        assert!(app.admit_pane_event(notice()).is_some());
+        assert!(app.admit_pane_event(changed(split.second)).is_none(), "once");
+        app.focus_split_pane(SplitPane::Second);
+        app.host_select_visible = true;
+        app.host_select_index = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.admit_pane_event(notice()).is_none());
+    }
+
     #[test]
     fn ctrl_o_in_the_pane_supersedes_its_first_connect() {
         let (mut app, split) = ssh_split();
@@ -942,6 +1054,12 @@ mod tests {
         assert_eq!(pane.pod_ref, tab.pod_ref);
         assert_ne!(pane.connection_id, tab.connection_id);
         assert_eq!(app.take_pending_split_executors()[0].target, PaneTarget::Kube);
+        app.close_split();
+        app.cwd = Some("/srv".into());
+        app.toggle_split(SplitOrientation::Vertical);
+        assert_eq!(second(&app).cwd, None, "a pod shell starts on its own");
+        app.close_split();
+        assert!(app.take_pending_kube_pod_connects().is_empty(), "closed before it was served");
     }
 
     fn confirm_request(sid: SessionId) -> crate::event::TuiEvent {
