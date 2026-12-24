@@ -600,6 +600,7 @@ impl App {
             if let Some(mut confirm) = self.sessions[idx].pending_confirm.take() {
                 confirm.reply(false);
             }
+            self.forget_connection_requests(split.second);
             self.sessions.remove(idx);
             self.closed_ids.push(split.second);
         }
@@ -1272,6 +1273,19 @@ mod tests {
         app.handle_key(enter());
         assert_eq!(app.pending_ssh_password.as_deref(), Some("ssh-password"));
         assert!(!app.ctrl_o_needs_connect);
+    }
+
+    #[test]
+    fn a_closed_pane_takes_its_connection_request_with_it() {
+        let mut app = shown_split();
+        app.handle_key(alt(KeyCode::Right));
+        app.input = "!ssh ops@db1.example".into();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.pending_ssh.is_some());
+        app.handle_key(ctrl(KeyCode::Char('w')));
+        assert!(app.pending_ssh.is_none() && app.pending_ssh_session.is_none());
+        app.handle_key(ctrl(KeyCode::Right));
+        assert!(app.split.is_some(), "nothing connects any more: split again");
     }
 
     #[test]

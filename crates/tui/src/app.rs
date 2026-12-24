@@ -1540,6 +1540,7 @@ impl App {
         if let Some(mut confirm) = self.sessions[closed].pending_confirm.take() {
             confirm.reply(false);
         }
+        self.forget_connection_requests(sid);
         self.sessions.remove(closed);
         // A replay on the closed tab ends with it (#669 review).
         self.replay_runs.remove(&sid);
@@ -4580,6 +4581,21 @@ impl App {
         self.pending_ssh
             .clone()
             .filter(|_| self.pending_ssh_session.is_none_or(|owner| owner == sid))
+    }
+
+    /// Session `sid` closes: a connection waiting for a password there will
+    /// never get one, and must not keep other tabs waiting.
+    fn forget_connection_requests(&mut self, sid: SessionId) {
+        if self.pending_ssh_session == Some(sid) {
+            self.pending_ssh = None;
+            self.pending_ssh_session = None;
+            self.pending_ssh_password = None;
+        }
+        if self.ctrl_o_pending_session_id == Some(sid) {
+            self.ctrl_o_pending_session_id = None;
+            self.ctrl_o_pending_target = None;
+            self.ctrl_o_pending_tags = None;
+        }
     }
 
     /// A Ctrl+O target waits for a password in the active session.
