@@ -13,7 +13,8 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ### Added
 
-- Split tab, model only (drawing, the pane's executor and focus keys follow in [#729](https://github.com/devlawey/filar/issues/729)–[#731](https://github.com/devlawey/filar/issues/731)): Ctrl+Up/Down (stacked) and Ctrl+Left/Right (side by side) or `/split [v|h]` open a second pane that copies the tab's target, tags, confirmation mode, LLM profile and working directory with its own empty conversation; the same keys close it, at most one split is open, and it closes with its tab. In the agent input Ctrl+arrows no longer act as plain arrows; an open terminal still gets them ([#728](https://github.com/devlawey/filar/issues/728)).
+- Both panes of a split tab are drawn, each with its own status bar, feed, input and help bar; confirmation and other windows stay inside their pane, the wheel scrolls the pane under the pointer, a click moves the focus there, and an open terminal gets the size of its pane. Two panes need 77×10 (side by side) or 38×21 (stacked): a smaller terminal refuses the split, and one that shrinks shows the focused pane with a notice ([#730](https://github.com/devlawey/filar/issues/730)).
+- Split tab model (the pane's executor and focus keys follow in [#729](https://github.com/devlawey/filar/issues/729) and [#731](https://github.com/devlawey/filar/issues/731)): Ctrl+Up/Down (stacked) and Ctrl+Left/Right (side by side) or `/split [v|h]` open a second pane that copies the tab's target, tags, confirmation mode, LLM profile and working directory with its own empty conversation; the same keys close it, at most one split is open, and it closes with its tab. In the agent input Ctrl+arrows no longer act as plain arrows; an open terminal still gets them ([#728](https://github.com/devlawey/filar/issues/728)).
 
 ## [3.7.0] - 2026-12-23
 

@@ -843,10 +843,8 @@ pub struct App {
     pub pending_ssh_handle: Option<tokio::task::JoinHandle<()>>,
     /// Colour theme used by the UI renderer.
     pub theme: Theme,
-    /// Status bar area (set during render, for hit-testing).
-    pub status_bar_area: Rect,
-    /// Help bar area (set during render, for hit-testing).
-    pub help_bar_area: Rect,
+    /// The whole terminal at the last frame (#730); empty before the first.
+    pub frame_area: Rect,
     /// SessionIds of recently closed tabs — consumed by runner to teardown
     /// corresponding interactive backends.
     pub closed_ids: Vec<SessionId>,
@@ -1161,6 +1159,10 @@ pub struct Session {
     pub layout_cache: ChatLayoutCache,
     /// Revision counter — bumped on any mutation of `messages`.
     pub message_rev: u64,
+    /// Status bar area (set during render, for hit-testing).
+    pub status_bar_area: Rect,
+    /// Help bar area (set during render, for hit-testing).
+    pub help_bar_area: Rect,
     /// Actual chat area on screen (filled during render, for hit-testing).
     pub chat_area: Rect,
     /// Terminal grid area in interactive mode (filled during render).
@@ -1372,8 +1374,7 @@ impl App {
             pending_ssh_cancel: None,
             pending_ssh_handle: None,
             theme: Theme::default_dark(),
-            status_bar_area: Rect::default(),
-            help_bar_area: Rect::default(),
+            frame_area: Rect::default(),
             closed_ids: Vec::new(),
             host_groups: Vec::new(),
             fleet_return: None,
@@ -1760,6 +1761,8 @@ impl Session {
             saved_input: String::new(),
             layout_cache: ChatLayoutCache::new(),
             message_rev: 0,
+            status_bar_area: Rect::default(),
+            help_bar_area: Rect::default(),
             chat_area: Rect::default(),
             terminal_area: Rect::default(),
             input_area: Rect::default(),
@@ -6311,6 +6314,11 @@ impl App {
     /// all modes except `Interactive` and `PasswordInput`.
     pub fn handle_mouse(&mut self, m: crossterm::event::MouseEvent) {
         use crossterm::event::{MouseButton, MouseEventKind};
+
+        // Over the other pane of a split (#730): that pane's zones.
+        if self.route_mouse_to_pane(&m) {
+            return;
+        }
 
         // When the help overlay is visible, consume all mouse events.
         if self.help_overlay_visible {

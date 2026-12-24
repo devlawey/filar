@@ -232,19 +232,21 @@ impl TerminalModel {
     /// colors and text attributes (bold, italic, underline, etc.). The cursor
     /// cell is rendered with inverted colors when visible.
     pub fn render(&self, frame: &mut Frame, area: Rect) {
-        self.render_with_selection(frame, area, None, Color::DarkGray);
+        self.render_with_selection(frame, area, None, Color::DarkGray, true);
     }
 
     /// Like [`render`](Self::render), with an optional drag-select highlight.
     ///
     /// `selection` is a normalised `((start_row, start_col), (end_row, end_col))`
     /// in visible-grid coordinates (0-based, display_offset already applied).
+    /// `show_cursor` is off for the pane without the keys (#730).
     pub fn render_with_selection(
         &self,
         frame: &mut Frame,
         area: Rect,
         selection: Option<((usize, usize), (usize, usize))>,
         selection_bg: Color,
+        show_cursor: bool,
     ) {
         let grid = self.term.grid();
         let num_cols = grid.columns();
@@ -256,7 +258,7 @@ impl TerminalModel {
         let offset = grid.display_offset() as i32;
 
         // Cursor position for inversion — only visible at the bottom (offset == 0).
-        let cursor = if offset == 0 {
+        let cursor = if offset == 0 && show_cursor {
             self.cursor_position()
         } else {
             None
