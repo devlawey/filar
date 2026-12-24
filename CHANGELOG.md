@@ -11,6 +11,10 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ## [Unreleased]
 
+### Added
+
+- Split tab, model only (drawing, the pane's executor and focus keys follow in [#729](https://github.com/devlawey/filar/issues/729)–[#731](https://github.com/devlawey/filar/issues/731)): Ctrl+Up/Down (stacked) and Ctrl+Left/Right (side by side) or `/split [v|h]` open a second pane that copies the tab's target, tags, confirmation mode, LLM profile and working directory with its own empty conversation; the same keys close it, at most one split is open, and it closes with its tab. In the agent input Ctrl+arrows no longer act as plain arrows; an open terminal still gets them ([#728](https://github.com/devlawey/filar/issues/728)).
+
 ## [3.7.0] - 2026-12-23
 
 ### Added

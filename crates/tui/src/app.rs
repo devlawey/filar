@@ -611,6 +611,7 @@ impl HostSelectRow {
 pub mod pod_tab;
 pub mod runbook_replay;
 pub mod slash_palette;
+pub mod split;
 pub mod winrm_tab;
 pub use winrm_tab::WinrmTabState;
 pub mod net_tab;
@@ -863,6 +864,10 @@ pub struct App {
     /// App signals the runner here; runner creates the executor asynchronously
     /// and stores it in its per-session map.
     pub pending_local_executors: Vec<SessionId>,
+    /// The open split (#728): the tab it belongs to and its second pane.
+    pub split: Option<split::SplitState>,
+    /// Second panes awaiting an executor of their own from the runner (#729).
+    pending_split_executors: Vec<SessionId>,
     /// Whether the help overlay is currently visible.
     pub help_overlay_visible: bool,
     /// Scroll offset (in lines) for the help overlay.
@@ -1376,6 +1381,8 @@ impl App {
             pending_cwd_sync: Vec::new(),
             pending_cwd_carry: Vec::new(),
             pending_local_executors: Vec::new(),
+            split: None,
+            pending_split_executors: Vec::new(),
             help_overlay_visible: false,
             help_scroll: 0,
             profiles: Vec::new(),
@@ -1492,6 +1499,14 @@ impl App {
             self.exit_fleet();
             return;
         }
+        // The second pane closes alone; the first closes with its tab (#728).
+        if let Some(split) = self.active_split().copied() {
+            let pane_focused = split.second == self.sessions[self.active].id;
+            self.close_split();
+            if pane_focused {
+                return;
+            }
+        }
         if self.tab_indices().len() <= 1 {
             self.save_transcript_silent();
             self.should_quit = true;
@@ -1516,7 +1531,7 @@ impl App {
             .copied()
             .find(|&i| i >= closed)
             .or_else(|| tabs.last().copied())
-            .unwrap_or(0);
+            .map_or(0, |i| self.focused_session_of_tab(i));
         self.sync_confirm_mode();
         self.closed_ids.push(sid);
     }
@@ -1669,11 +1684,13 @@ impl App {
             return;
         }
         let tabs = self.tab_indices();
-        let Some(pos) = tabs.iter().position(|&i| i == self.active) else {
+        let current = self.active_tab_index();
+        let Some(pos) = tabs.iter().position(|&i| i == current) else {
             return;
         };
         let len = tabs.len() as isize;
         let target = tabs[(pos as isize + delta).rem_euclid(len) as usize];
+        let target = self.focused_session_of_tab(target);
         self.sessions[target].has_new = false;
         self.active = target;
         self.sync_confirm_mode();
@@ -1686,6 +1703,7 @@ impl App {
         let Some(&idx) = tabs.get(index.saturating_sub(1).min(tabs.len().saturating_sub(1))) else {
             return;
         };
+        let idx = self.focused_session_of_tab(idx);
         if idx != self.active {
             // Clear "has new" flag on the tab being switched to.
             self.sessions[idx].has_new = false;
@@ -5696,6 +5714,10 @@ impl App {
                 self.cancel_work();
                 return;
             }
+            // Ctrl+arrows — two panes in the tab (#728).
+            if self.handle_split_key(&key) {
+                return;
+            }
             // Tab navigation — active in all non-Interactive modes.
             if ctrl_key('n', 'т') {
                 self.new_tab();
@@ -8040,7 +8062,9 @@ impl App {
             self.active_session_mut().awaiting_confirmation = false;
         }
         // Restore the original active tab — except confirm: stay on originating tab (#345).
-        if !is_confirm_request {
+        if is_confirm_request {
+            self.sync_split_focus();
+        } else {
             self.active = orig_active;
         }
     }
@@ -8610,13 +8634,13 @@ fn kube_fleet_intro(op: &filar_core::FleetOperation) -> Vec<String> {
 }
 
 impl App {
-    /// Indices of the ordinary tabs — every session but the fleet's — in
-    /// tab order. These are what tab numbers and `Ctrl+Tab` walk.
+    /// Indices of the ordinary tabs — every session but the fleet's and a
+    /// split's second pane (#728) — in tab order. These are what tab numbers and `Ctrl+Tab` walk.
     pub fn tab_indices(&self) -> Vec<usize> {
         self.sessions
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.fleet.is_none())
+            .filter(|(_, s)| s.fleet.is_none() && !self.is_split_pane(s.id))
             .map(|(i, _)| i)
             .collect()
     }
@@ -8987,7 +9011,7 @@ impl App {
 
     fn remember_return_tab(&mut self) {
         if !self.in_fleet() {
-            self.fleet_return = Some(self.sessions[self.active].id);
+            self.fleet_return = Some(self.sessions[self.active_tab_index()].id);
         }
     }
 
@@ -8999,7 +9023,7 @@ impl App {
             .and_then(|id| self.find_session_idx(id))
             .filter(|i| tabs.contains(i))
             .or_else(|| tabs.first().copied())
-            .unwrap_or(0)
+            .map_or(0, |i| self.focused_session_of_tab(i))
     }
 
     fn close_fleet_session(&mut self, fi: usize) {

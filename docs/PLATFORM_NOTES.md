@@ -923,3 +923,13 @@ Consequences worth knowing:
   RouterOS error lines have no common prefix, so the error heuristic lists
   them one by one; an unlisted message counts as output.
 
+## Ctrl+arrows: split panes (#728)
+
+- **macOS:** Mission Control takes Ctrl+arrows by default (Ctrl+Left/Right
+  switch desktops, Ctrl+Up/Down show windows), so the terminal never sees
+  them. Use `/split v` / `/split h`, or turn the shortcuts off in System
+  Settings → Keyboard → Keyboard Shortcuts → Mission Control.
+- **Windows / Linux:** terminals normally pass them through; some terminals
+  and window managers bind them to their own panes. `/split` works anywhere.
+- In an open terminal (Ctrl+T) Ctrl+arrows go to the shell (word jumps) on
+  every platform.

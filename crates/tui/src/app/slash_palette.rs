@@ -281,6 +281,7 @@ impl App {
             SlashAction::New => self.handle_key(hotkey(KeyCode::Char('n'), ctrl)),
             SlashAction::Close => self.handle_key(hotkey(KeyCode::Char('w'), ctrl)),
             SlashAction::Host => self.slash_host(args),
+            SlashAction::Split => self.slash_split(args),
             SlashAction::Profile => self.slash_profile(args),
             SlashAction::Mode => self.slash_mode(args),
             SlashAction::Runbook => self.slash_runbook(RunbookOpen::List),

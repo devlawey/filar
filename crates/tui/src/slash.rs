@@ -25,6 +25,8 @@ pub enum SlashAction {
     New,
     /// Close the tab (Ctrl+W).
     Close,
+    /// Two panes in the tab (Ctrl+arrows).
+    Split,
     /// The tab's confirmation mode (F2 for `explain`).
     Mode,
     /// The tab's LLM profile (Ctrl+L).
@@ -100,6 +102,13 @@ pub const COMMANDS: &[SlashCommand] = &[
         description: "close the tab (Ctrl+W)",
         action: SlashAction::Close,
         args: SlashArgs::None,
+    },
+    SlashCommand {
+        name: "split",
+        usage: "[v|h]",
+        description: "split the tab: v side by side, h stacked; again — close",
+        action: SlashAction::Split,
+        args: SlashArgs::Optional,
     },
     SlashCommand {
         name: "mode",
