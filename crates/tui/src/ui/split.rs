@@ -473,6 +473,27 @@ mod tests {
     }
 
     #[test]
+    fn the_focused_pane_is_marked_and_the_way_to_the_other_is_named() {
+        for pane in [SplitPane::First, SplitPane::Second] {
+            let mut app = split_app(SplitOrientation::Vertical);
+            app.focus_split_pane(pane);
+            let buf = draw(&mut app, 120, 30);
+            let mark = if app.theme.glyphs().is_ascii() { "=" } else { "━" };
+            let (first, _, second) = panes(&app, 120, 30);
+            assert_eq!(text(&buf, first).contains(mark), pane == SplitPane::First);
+            assert_eq!(text(&buf, second).contains(mark), pane == SplitPane::Second);
+            assert!(text(&buf, first).contains("Alt+arrows pane"));
+        }
+        // Not where the key does nothing: one pane on a small terminal.
+        let mut app = split_app(SplitOrientation::Vertical);
+        let buf = draw(&mut app, 60, 30);
+        assert!(!text(&buf, Rect::new(0, 0, 60, 30)).contains("Alt+arrows pane"));
+        let mut app = App::new("x".into(), CommandConfirmMode::Always);
+        let buf = draw(&mut app, 120, 30);
+        assert!(!text(&buf, Rect::new(0, 0, 120, 30)).contains("Alt+arrows"));
+    }
+
+    #[test]
     fn the_cursor_is_in_the_focused_pane_only() {
         let mut app = split_app(SplitOrientation::Vertical);
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();

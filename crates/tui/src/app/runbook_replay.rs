@@ -573,7 +573,7 @@ impl App {
                 ),
             ));
         }
-        if self.ctrl_o_pending_session_id == Some(sid) || self.pending_ssh.is_some() {
+        if self.ctrl_o_pending_session_id == Some(sid) || self.own_pending_ssh().is_some() {
             return Some((
                 false,
                 "The tab is connecting — continue once it is connected.".into(),

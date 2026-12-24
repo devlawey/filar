@@ -220,6 +220,31 @@ impl App {
         self.sync_confirm_mode();
     }
 
+    /// Alt+arrow in a split tab, in every mode: left or up is the first
+    /// pane, right or down the second. Without two panes on screen the key
+    /// goes where it always did — an open terminal included.
+    ///
+    /// Terminals on macOS often send Option+Left/Right as `Alt+b` / `Alt+f`:
+    /// taken too, except in an open terminal, where they are the shell's.
+    /// A window that belongs to the app keeps the focus in its pane.
+    pub(super) fn handle_pane_focus_key(&mut self, key: &KeyEvent) -> bool {
+        if key.modifiers != KeyModifiers::ALT || !self.both_panes_visible(self.active) {
+            return false;
+        }
+        let word_keys = self.mode != AppMode::Interactive;
+        let pane = match key.code {
+            KeyCode::Left | KeyCode::Up => SplitPane::First,
+            KeyCode::Right | KeyCode::Down => SplitPane::Second,
+            KeyCode::Char('b') if word_keys => SplitPane::First,
+            KeyCode::Char('f') if word_keys => SplitPane::Second,
+            _ => return false,
+        };
+        if !self.app_window_open() {
+            self.focus_split_pane(pane);
+        }
+        true
+    }
+
     /// Ctrl+arrow and `/split h|v`: open a split, turn an open one to the
     /// other orientation, or close it when it already has this one.
     pub fn toggle_split(&mut self, orientation: SplitOrientation) {
@@ -264,7 +289,7 @@ impl App {
             focus: SplitPane::First,
         });
         self.push_message(ChatBlock::System(format!(
-            "Вкладка разделена {}. Та же команда закрывает вторую панель.",
+            "Вкладка разделена {}. Alt+стрелка — в другую панель, та же команда закрывает вторую.",
             orientation.describe()
         )));
         self.scroll = 0;
@@ -571,6 +596,11 @@ impl App {
             if let Some(token) = &self.sessions[idx].cancellation {
                 token.cancel();
             }
+            // An unanswered command is denied, not left waiting.
+            if let Some(mut confirm) = self.sessions[idx].pending_confirm.take() {
+                confirm.reply(false);
+            }
+            self.forget_connection_requests(split.second);
             self.sessions.remove(idx);
             self.closed_ids.push(split.second);
         }
@@ -1116,6 +1146,208 @@ mod tests {
         assert!(tokens[1].is_cancelled());
         assert!(!tokens[0].is_cancelled());
         assert!(app.sessions[0].agent_running);
+    }
+
+    fn alt(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::ALT)
+    }
+
+    /// A split shown on a terminal with room for both panes.
+    fn shown_split() -> App {
+        let mut app = app();
+        app.frame_area = ratatui::layout::Rect::new(0, 0, 120, 40);
+        app.toggle_split(SplitOrientation::Vertical);
+        app
+    }
+
+    #[test]
+    fn alt_arrows_move_the_focus_in_every_mode() {
+        for mode in [
+            AppMode::Normal,
+            AppMode::Thinking,
+            AppMode::Confirming,
+            AppMode::PasswordInput,
+            AppMode::Interactive,
+        ] {
+            let mut app = shown_split();
+            app.mode = mode;
+            app.sessions[1].mode = mode;
+            for (key, active) in [
+                (KeyCode::Right, 1),
+                (KeyCode::Right, 1),
+                (KeyCode::Left, 0),
+                (KeyCode::Down, 1),
+                (KeyCode::Up, 0),
+            ] {
+                app.handle_key(alt(key));
+                assert_eq!(app.active, active, "{mode:?} {key:?}");
+            }
+            assert!(app.take_all_term_input().is_empty(), "nothing reached a shell");
+        }
+    }
+
+    #[test]
+    fn option_arrows_of_macos_terminals_work_outside_a_shell() {
+        let mut app = shown_split();
+        app.handle_key(alt(KeyCode::Char('f')));
+        assert_eq!(app.active, 1);
+        app.handle_key(alt(KeyCode::Char('b')));
+        assert_eq!(app.active, 0);
+        app.mode = AppMode::Interactive;
+        app.handle_key(alt(KeyCode::Char('f')));
+        assert_eq!(app.active, 0, "a word jump in the shell");
+        assert_eq!(app.take_term_input(), Some(b"\x1bf".to_vec()));
+    }
+
+    #[test]
+    fn without_a_split_alt_arrows_go_to_the_shell() {
+        let mut app = app();
+        app.frame_area = ratatui::layout::Rect::new(0, 0, 120, 40);
+        app.mode = AppMode::Interactive;
+        app.handle_key(alt(KeyCode::Left));
+        assert!(app.take_term_input().is_some_and(|bytes| !bytes.is_empty()));
+    }
+
+    #[test]
+    fn an_app_window_keeps_the_focus_in_its_pane() {
+        let mut app = shown_split();
+        app.help_overlay_visible = true;
+        app.handle_key(alt(KeyCode::Right));
+        assert_eq!(app.active, 0);
+        assert!(app.help_overlay_visible);
+    }
+
+    #[test]
+    fn keys_go_to_the_focused_pane_only() {
+        let mut app = shown_split();
+        let typed = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            }
+        };
+        typed(&mut app, "one");
+        app.handle_key(alt(KeyCode::Right));
+        typed(&mut app, "two");
+        assert_eq!((app.sessions[0].input.as_str(), app.sessions[1].input.as_str()), ("one", "two"));
+
+        // Ctrl+T, F2 and a slash command act on the second pane.
+        app.handle_key(ctrl(KeyCode::Char('t')));
+        assert!(app.sessions[1].toggle_interactive && !app.sessions[0].toggle_interactive);
+        app.sessions[1].toggle_interactive = false;
+        app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+        assert_eq!(app.sessions[1].confirm_mode, CommandConfirmMode::Explain);
+        assert_eq!(app.sessions[0].confirm_mode, CommandConfirmMode::Allowlist);
+        app.input.clear();
+        app.cursor_pos = 0;
+        slash(&mut app, "/mode always");
+        assert_eq!(app.sessions[1].confirm_mode, CommandConfirmMode::Always);
+        assert_eq!(app.sessions[0].confirm_mode, CommandConfirmMode::Allowlist);
+    }
+
+    #[test]
+    fn a_password_answers_only_the_request_of_its_own_pane() {
+        let mut app = shown_split();
+        let enter = || KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        // The second pane is entering an ordinary secret.
+        app.handle_key(alt(KeyCode::Right));
+        app.handle_key(ctrl(KeyCode::Char('p')));
+        app.input = "secret-of-two".into();
+        // The first one asks for an SSH connection.
+        app.handle_key(alt(KeyCode::Left));
+        app.input = "!ssh ops@db1.example".into();
+        app.handle_key(enter());
+        app.handle_key(ctrl(KeyCode::Char('p')));
+        let owner = app.sessions[0].id;
+        assert_eq!(app.pending_ssh_session, Some(owner));
+
+        app.handle_key(alt(KeyCode::Right));
+        app.handle_key(enter());
+        assert!(app.pending_ssh_password.is_none(), "not sent to db1");
+        assert!(app.pending_ssh.is_some(), "still waiting for its own");
+        assert!(app.messages.iter().any(
+            |m| matches!(m, ChatBlock::System(t) if t.contains("$FILAR_SECRET_1"))
+        ));
+
+        app.handle_key(alt(KeyCode::Left));
+        app.input = "ssh-password".into();
+        app.handle_key(enter());
+        assert_eq!(app.pending_ssh_password.as_deref(), Some("ssh-password"));
+        assert!(!app.ctrl_o_needs_connect);
+    }
+
+    #[test]
+    fn a_closed_pane_takes_its_connection_request_with_it() {
+        let mut app = shown_split();
+        app.handle_key(alt(KeyCode::Right));
+        app.input = "!ssh ops@db1.example".into();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.pending_ssh.is_some());
+        app.handle_key(ctrl(KeyCode::Char('w')));
+        assert!(app.pending_ssh.is_none() && app.pending_ssh_session.is_none());
+        app.handle_key(ctrl(KeyCode::Right));
+        assert!(app.split.is_some(), "nothing connects any more: split again");
+    }
+
+    #[test]
+    fn escaping_one_password_entry_keeps_the_other_target() {
+        let mut app = shown_split();
+        let sid = app.sessions[0].id;
+        app.handle_agent_event(TuiEvent::PasswordNeeded { session_id: sid, target: prod_target() });
+        app.handle_key(alt(KeyCode::Right));
+        app.handle_key(ctrl(KeyCode::Char('p')));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.ctrl_o_pending_target.is_some());
+        app.handle_key(alt(KeyCode::Left));
+        app.input = "pw".into();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.ctrl_o_needs_connect);
+        assert_eq!(app.pending_ssh_password.as_deref(), Some("pw"));
+    }
+
+    #[test]
+    fn closing_a_pane_in_any_state_leaves_nothing_waiting() {
+        // By Ctrl+W in the pane and by the split key from the first one.
+        for from_second in [true, false] {
+            // The agent works and a command waits for an answer.
+            let mut app = shown_split();
+            let sid = app.split.unwrap().second;
+            let token = CancellationToken::new();
+            app.sessions[1].cancellation = Some(token.clone());
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            app.handle_agent_event(crate::event::TuiEvent::ConfirmationRequest {
+                session_id: sid,
+                command: "reboot".into(),
+                explanation: String::new(),
+                destructive: true,
+                respond_to: tx,
+            });
+            if from_second {
+                app.handle_key(alt(KeyCode::Right));
+                app.handle_key(ctrl(KeyCode::Char('w')));
+            } else {
+                app.handle_key(ctrl(KeyCode::Right));
+            }
+            assert!(app.split.is_none());
+            assert!(token.is_cancelled());
+            assert!(!rx.try_recv().unwrap(), "denied");
+            assert_eq!(app.take_closed_ids(), vec![sid]);
+            assert!(!app.should_quit);
+
+            // An open terminal.
+            let mut app = shown_split();
+            let sid = app.split.unwrap().second;
+            app.handle_key(alt(KeyCode::Right));
+            app.enter_interactive(crate::terminal::TerminalModel::new(60, 36));
+            if from_second {
+                app.handle_key(ctrl(KeyCode::Char('w')));
+            } else {
+                app.handle_key(alt(KeyCode::Left));
+                app.handle_key(ctrl(KeyCode::Right));
+            }
+            assert!(app.split.is_none());
+            assert_eq!(app.take_closed_ids(), vec![sid], "the runner closes its PTY");
+            assert!(app.mode == AppMode::Normal);
+        }
     }
 
     #[test]

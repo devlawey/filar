@@ -176,6 +176,15 @@ fn render_divider(f: &mut Frame, app: &App, area: Rect, orientation: SplitOrient
     }
 }
 
+/// The line under the status bar; in a split it marks the focused pane.
+fn render_top_line(f: &mut Frame, app: &App, area: Rect, view: View) {
+    if view == View::Focused {
+        bars::render_focus_line(f, app, area);
+    } else {
+        bars::render_separator(f, app, area);
+    }
+}
+
 /// Draw the active session into `area`.
 fn render_session(f: &mut Frame, app: &mut App, area: Rect, view: View) {
     if app.mode == AppMode::Interactive {
@@ -220,7 +229,7 @@ fn render_session(f: &mut Frame, app: &mut App, area: Rect, view: View) {
         idx += 1;
     }
     bars::render_status_bar(f, app, chunks[idx]);
-    bars::render_separator(f, app, chunks[idx + 1]);
+    render_top_line(f, app, chunks[idx + 1], view);
     // The side panel is one for the app: it stays with the focused pane.
     let (chat_rect, panel_rect) = if view == View::Unfocused {
         (chunks[idx + 2], None)
@@ -392,7 +401,7 @@ fn render_interactive(f: &mut Frame, app: &mut App, area: Rect, view: View) {
         .split(area);
 
     bars::render_status_bar(f, app, chunks[0]);
-    bars::render_separator(f, app, chunks[1]);
+    render_top_line(f, app, chunks[1], view);
 
     // Store terminal area for mouse hit-testing in interactive mode.
     app.terminal_area = chunks[2];
