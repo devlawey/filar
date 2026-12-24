@@ -865,7 +865,14 @@ pub struct App {
     /// The open split (#728): the tab it belongs to and its second pane.
     pub split: Option<split::SplitState>,
     /// Second panes awaiting an executor of their own from the runner (#729).
-    pending_split_executors: Vec<SessionId>,
+    pending_split_executors: Vec<split::PaneRequest>,
+    /// The second pane whose first connection is still being made (#729).
+    /// Ctrl+O in another tab neither supersedes nor settles it.
+    split_connecting: Option<SessionId>,
+    /// The second pane whose first connection is over but may still report.
+    split_connected: Option<SessionId>,
+    /// Panes whose first connection was superseded; the runner stops it.
+    abandoned_panes: Vec<SessionId>,
     /// Whether the help overlay is currently visible.
     pub help_overlay_visible: bool,
     /// Scroll offset (in lines) for the help overlay.
@@ -1384,6 +1391,9 @@ impl App {
             pending_local_executors: Vec::new(),
             split: None,
             pending_split_executors: Vec::new(),
+            split_connecting: None,
+            split_connected: None,
+            abandoned_panes: Vec::new(),
             help_overlay_visible: false,
             help_scroll: 0,
             profiles: Vec::new(),
@@ -5887,6 +5897,9 @@ impl App {
                         self.refuse_db_action(db_tab::DB_TERMINAL_REFUSAL);
                         return;
                     }
+                    if self.refuse_detached_terminal() {
+                        return;
+                    }
                     if self.in_pod_tab() && self.pod_agent_target().is_none() {
                         self.push_message(ChatBlock::System(format!(
                             "Под {} ещё подключается: терминал откроется после подключения.",
@@ -6720,7 +6733,7 @@ impl App {
                     self.push_message(ChatBlock::System(
                         "Still connecting: the terminal opens once the host is switched.".into(),
                     ));
-                } else {
+                } else if !self.refuse_detached_terminal() {
                     self.toggle_interactive = true;
                 }
             }
@@ -7429,23 +7442,9 @@ impl App {
             &event,
             TuiEvent::ConfirmationRequest { .. } | TuiEvent::StageConfirmationRequest { .. }
         );
-        let sid = match &event {
-            TuiEvent::Agent { session_id, .. } => *session_id,
-            TuiEvent::Shell { session_id, .. } => *session_id,
-            TuiEvent::Thinking => self.sessions[self.active].id,
-            TuiEvent::ConfirmationRequest { session_id, .. } => *session_id,
-            TuiEvent::StageConfirmationRequest { session_id, .. } => *session_id,
-            TuiEvent::TransportChanged { session_id, .. } => *session_id,
-            TuiEvent::TransportSwapFailed { session_id } => *session_id,
-            TuiEvent::NetPrivileged { session_id } => *session_id,
-            TuiEvent::CwdChanged { session_id, .. } => *session_id,
-            TuiEvent::PasswordNeeded { session_id, .. } => *session_id,
-            TuiEvent::HistoryCompacted { session_id, .. } => *session_id,
-            TuiEvent::Notice { session_id, .. } => *session_id,
-            TuiEvent::FleetSummary { session_id, .. } => *session_id,
-            TuiEvent::FleetStatus { session_id, .. } => *session_id,
-            TuiEvent::CompactionStarted { session_id, .. } => *session_id,
-        };
+        let sid = event
+            .session_id()
+            .unwrap_or(self.sessions[self.active].id);
 
         // Dispatch to the originating session. Save the active index so we can
         // restore it after applying the event to a non-active tab.
@@ -8070,7 +8069,9 @@ impl App {
             self.active_session_mut().awaiting_confirmation = false;
         }
         // Restore the original active tab — except confirm: stay on originating tab (#345).
-        if is_confirm_request {
+        // In a split both windows are on screen: the request waits in its own
+        // pane, and keys typed in the other one cannot answer it (#729).
+        if is_confirm_request && !self.both_panes_visible(orig_active) {
             self.sync_split_focus();
         } else {
             self.active = orig_active;
@@ -8374,11 +8375,22 @@ impl App {
     }
 
     /// Settle every switch still marked in flight as abandoned.
+    ///
+    /// A second pane's first connection (#729) is a task of its own: only a
+    /// new choice in that pane ends it.
     fn abandon_pending_connects(&mut self) {
+        let active = self.sessions[self.active].id;
+        if self.split_connected == Some(active) {
+            self.split_connected = None;
+        }
+        if self.split_connecting == Some(active) {
+            self.split_connecting = None;
+            self.abandoned_panes.push(active);
+        }
         let ids: Vec<SessionId> = self
             .sessions
             .iter()
-            .filter(|s| s.connecting.is_some())
+            .filter(|s| s.connecting.is_some() && self.split_connecting != Some(s.id))
             .map(|s| s.id)
             .collect();
         for id in ids {

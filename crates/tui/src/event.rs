@@ -177,6 +177,29 @@ pub enum TuiEvent {
     },
 }
 
+impl TuiEvent {
+    /// The session the event belongs to; `None` is the active one.
+    pub fn session_id(&self) -> Option<SessionId> {
+        match self {
+            Self::Thinking => None,
+            Self::Agent { session_id, .. }
+            | Self::Shell { session_id, .. }
+            | Self::ConfirmationRequest { session_id, .. }
+            | Self::StageConfirmationRequest { session_id, .. }
+            | Self::TransportChanged { session_id, .. }
+            | Self::TransportSwapFailed { session_id, .. }
+            | Self::NetPrivileged { session_id, .. }
+            | Self::CwdChanged { session_id, .. }
+            | Self::PasswordNeeded { session_id, .. }
+            | Self::HistoryCompacted { session_id, .. }
+            | Self::Notice { session_id, .. }
+            | Self::FleetSummary { session_id, .. }
+            | Self::FleetStatus { session_id, .. }
+            | Self::CompactionStarted { session_id, .. } => Some(*session_id),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
