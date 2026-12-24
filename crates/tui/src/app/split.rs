@@ -245,7 +245,17 @@ impl App {
         }
         // Mid-connect the label is the new host's while the executor is still
         // the old one's (#433): there is no settled target to copy.
-        if self.connecting.is_some() || self.pending_ssh.is_some() {
+        // A restored tab connects without `connecting`; its floor is pending
+        // until the attempt settles, and `!ssh` runs in its own task.
+        let ssh_in_flight = self
+            .pending_ssh_handle
+            .as_ref()
+            .is_some_and(|task| !task.is_finished());
+        if self.connecting.is_some()
+            || self.pending_ssh.is_some()
+            || self.ctrl_o_pending_tags.is_some()
+            || ssh_in_flight
+        {
             return Some("Вкладка ещё подключается: разделите её после подключения.".into());
         }
         None
@@ -581,6 +591,30 @@ mod tests {
         fleet.handle_key(ctrl(KeyCode::Right));
         assert!(fleet.split.is_none());
         assert_eq!(fleet.sessions.len(), sessions);
+    }
+
+    #[test]
+    fn a_restored_tab_is_not_split_until_its_connect_settles() {
+        let mut app = app();
+        // What a restore onto a configured host leaves: no `connecting`.
+        app.target_name = "~db1".into();
+        app.ctrl_o_pending_tags = Some(Vec::new());
+        app.toggle_split(SplitOrientation::Vertical);
+        assert!(app.split.is_none());
+        app.settle_pending_swap();
+        app.toggle_split(SplitOrientation::Vertical);
+        assert!(app.split.is_some());
+    }
+
+    #[test]
+    fn the_pane_does_not_number_the_tabs() {
+        let mut app = app();
+        app.toggle_split(SplitOrientation::Vertical);
+        app.new_tab();
+        app.target_name = "local".into();
+        assert_eq!(app.tab_labels(), vec!["local", "local #3", "local #2"]);
+        app.close_split();
+        assert_eq!(app.tab_labels(), vec!["local", "local #2"]);
     }
 
     #[test]

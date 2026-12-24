@@ -9145,20 +9145,22 @@ impl App {
     /// on the same target stay distinguishable.
     pub fn tab_labels(&self) -> Vec<String> {
         let mut seen: HashMap<String, usize> = HashMap::new();
-        self.sessions
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let label = truncate_label(&s.tab_label(i), MAX_TAB_LABEL_WIDTH);
-                let count = seen.entry(label.clone()).or_insert(0);
-                *count += 1;
-                if *count == 1 {
-                    label
-                } else {
-                    format!("{label} #{count}")
-                }
-            })
-            .collect()
+        let mut labels = vec![String::new(); self.sessions.len()];
+        // A split's second pane is numbered after the tabs, so opening or
+        // closing it never renames one (#728).
+        let (panes, tabs): (Vec<usize>, Vec<usize>) =
+            (0..self.sessions.len()).partition(|&i| self.is_split_pane(self.sessions[i].id));
+        for i in tabs.into_iter().chain(panes) {
+            let label = truncate_label(&self.sessions[i].tab_label(i), MAX_TAB_LABEL_WIDTH);
+            let count = seen.entry(label.clone()).or_insert(0);
+            *count += 1;
+            labels[i] = if *count == 1 {
+                label
+            } else {
+                format!("{label} #{count}")
+            };
+        }
+        labels
     }
 
     /// [`App::refresh_operations`] with the job source injected (tests).
