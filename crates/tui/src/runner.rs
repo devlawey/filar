@@ -1824,7 +1824,11 @@ fn start_pending_kube_pod_connects(
                 };
             let _ = tx.send(event);
         });
-        connects.insert(sid, task);
+        // An older attempt of the same tab is superseded: its result would be
+        // refused by connection id anyway.
+        if let Some(previous) = connects.insert(sid, task) {
+            previous.abort();
+        }
     }
 }
 
@@ -1903,7 +1907,11 @@ fn start_pending_kube_connects(
                 result,
             });
         });
-        connects.insert(sid, task);
+        // An older attempt of the same tab is superseded: its result would be
+        // refused by connection id anyway.
+        if let Some(previous) = connects.insert(sid, task) {
+            previous.abort();
+        }
     }
 }
 
@@ -5360,6 +5368,9 @@ impl AgentEvents {
     fn drain(&mut self) -> Vec<TuiEvent> {
         let mut events: Vec<TuiEvent> = self.held.drain(..).map(|(_, event)| event).collect();
         while let Ok(event) = self.agent.try_recv() {
+            events.push(event);
+        }
+        while let Ok(event) = self.panes.try_recv() {
             events.push(event);
         }
         events
