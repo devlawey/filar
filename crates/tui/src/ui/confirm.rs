@@ -604,6 +604,7 @@ fn build_scrolled_lines(
         remaining,
     );
     let command_rows = wrapped_rows(command_text, inner_width);
+    let command_rows_all = command_rows.clone();
     // What the fixed part takes with the whole command.
     let natural_need = fixed_used.saturating_sub(1) + command_rows.len();
     if explanation_rows.len() + natural_need <= remaining {
@@ -642,8 +643,15 @@ fn build_scrolled_lines(
     // A host list is picked from with the same arrows: there the fixed layout
     // stays unless it would hide a part of the command.
     let picks_hosts = radius.as_ref().is_some_and(|(_, list)| list.is_some());
-    if body_room < MIN_SCROLL_ROWS && picks_hosts && !command_cut {
-        return whole();
+    if body_room < MIN_SCROLL_ROWS && picks_hosts {
+        let fixed = whole();
+        let texts: Vec<String> = fixed.0.iter().map(line_text).collect();
+        if texts
+            .windows(command_rows_all.len())
+            .any(|window| window == command_rows_all.as_slice())
+        {
+            return fixed;
+        }
     }
     if body_room < MIN_SCROLL_ROWS {
         let mut all: Vec<Line<'static>> = Vec::new();
@@ -1860,6 +1868,31 @@ mod tests {
         assert!(screen.contains("› web-151"), "{screen}");
         assert!(screen.contains("$ systemctl restart nginx"), "{screen}");
         assert!(screen.contains("[ Approve (a) ]"), "{screen}");
+    }
+
+    #[test]
+    fn a_long_stage_command_scrolls_when_the_host_list_leaves_no_room() {
+        let command = format!("systemctl restart {}", "nginx-extra.service ".repeat(8));
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        let mut p = pending(command.trim(), false);
+        p.radius = (1..=200).map(|i| format!("web-{i:03}")).collect();
+        p.radius_expanded = true;
+        p.stage = Some(crate::app::StagePick::new(200));
+        app.pending_confirm = Some(p);
+        app.mode = AppMode::Confirming;
+        let mut seen = String::new();
+        for _ in 0..12 {
+            let screen = render_confirm(&mut app, 60, 12);
+            assert!(!screen.contains("truncated"), "{screen}");
+            seen.push_str(&screen);
+            app.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::PageDown,
+                crossterm::event::KeyModifiers::NONE,
+            ));
+        }
+        for row in wrapped_rows(&format!("$ {}", command.trim()), 50) {
+            assert!(seen.contains(row.trim_end()), "{row} was never on screen");
+        }
     }
 
     #[test]
