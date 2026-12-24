@@ -1244,6 +1244,53 @@ mod tests {
     }
 
     #[test]
+    fn a_password_answers_only_the_request_of_its_own_pane() {
+        let mut app = shown_split();
+        let enter = || KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        // The second pane is entering an ordinary secret.
+        app.handle_key(alt(KeyCode::Right));
+        app.handle_key(ctrl(KeyCode::Char('p')));
+        app.input = "secret-of-two".into();
+        // The first one asks for an SSH connection.
+        app.handle_key(alt(KeyCode::Left));
+        app.input = "!ssh ops@db1.example".into();
+        app.handle_key(enter());
+        app.handle_key(ctrl(KeyCode::Char('p')));
+        let owner = app.sessions[0].id;
+        assert_eq!(app.pending_ssh_session, Some(owner));
+
+        app.handle_key(alt(KeyCode::Right));
+        app.handle_key(enter());
+        assert!(app.pending_ssh_password.is_none(), "not sent to db1");
+        assert!(app.pending_ssh.is_some(), "still waiting for its own");
+        assert!(app.messages.iter().any(
+            |m| matches!(m, ChatBlock::System(t) if t.contains("$FILAR_SECRET_1"))
+        ));
+
+        app.handle_key(alt(KeyCode::Left));
+        app.input = "ssh-password".into();
+        app.handle_key(enter());
+        assert_eq!(app.pending_ssh_password.as_deref(), Some("ssh-password"));
+        assert!(!app.ctrl_o_needs_connect);
+    }
+
+    #[test]
+    fn escaping_one_password_entry_keeps_the_other_target() {
+        let mut app = shown_split();
+        let sid = app.sessions[0].id;
+        app.handle_agent_event(TuiEvent::PasswordNeeded { session_id: sid, target: prod_target() });
+        app.handle_key(alt(KeyCode::Right));
+        app.handle_key(ctrl(KeyCode::Char('p')));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.ctrl_o_pending_target.is_some());
+        app.handle_key(alt(KeyCode::Left));
+        app.input = "pw".into();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.ctrl_o_needs_connect);
+        assert_eq!(app.pending_ssh_password.as_deref(), Some("pw"));
+    }
+
+    #[test]
     fn closing_a_pane_in_any_state_leaves_nothing_waiting() {
         // By Ctrl+W in the pane and by the split key from the first one.
         for from_second in [true, false] {

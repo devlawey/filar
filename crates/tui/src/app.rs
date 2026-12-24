@@ -832,6 +832,9 @@ pub struct App {
     pub credential_store: Arc<dyn filar_core::SecretProvider>,
     /// Pending SSH connection: (user, host, port) parsed from `!ssh user@host`.
     pub pending_ssh: Option<(String, String, u16)>,
+    /// The session [`Self::pending_ssh`] was asked for in (#731 review): only
+    /// its password entry answers it, whichever tab or pane has the keys.
+    pub pending_ssh_session: Option<SessionId>,
     /// Pending SSH password entered by the user via Ctrl+P.
     pub pending_ssh_password: Option<String>,
     /// Cancellation token for an in-flight `!ssh`/F3-restore connection attempt,
@@ -1377,6 +1380,7 @@ impl App {
             audit: None,
             credential_store: Arc::new(StaticSecretProvider::new()),
             pending_ssh: None,
+            pending_ssh_session: None,
             pending_ssh_password: None,
             pending_ssh_cancel: None,
             pending_ssh_handle: None,
@@ -1532,6 +1536,10 @@ impl App {
             token.cancel();
         }
         let closed = self.active;
+        // An unanswered command is denied, not left waiting.
+        if let Some(mut confirm) = self.sessions[closed].pending_confirm.take() {
+            confirm.reply(false);
+        }
         self.sessions.remove(closed);
         // A replay on the closed tab ends with it (#669 review).
         self.replay_runs.remove(&sid);
@@ -4190,6 +4198,7 @@ impl App {
         self.terminal = None;
         self.pending_ssh_password = None;
         self.pending_ssh = None;
+        self.pending_ssh_session = None;
         if let Some(handle) = self.pending_ssh_handle.take() {
             handle.abort();
         }
@@ -4371,6 +4380,7 @@ impl App {
                 self.sync_confirm_mode();
             } else {
                 self.pending_ssh = Some((user.clone(), host.clone(), port));
+                self.pending_ssh_session = Some(self.sessions[self.active].id);
                 // Do not touch `ssh_info`/`target_name` yet: the tab is still
                 // on its previous connection until the password is entered and
                 // the runner swaps the executor. `TransportChanged` fills both
@@ -4537,8 +4547,12 @@ impl App {
                 self.active_session_mut().pending_compaction = None;
                 let e = self.active_session().history_epoch.wrapping_add(1);
                 self.active_session_mut().history_epoch = e;
-                self.pending_ssh = None;
-                self.pending_ssh_password = None;
+                // Another tab's or pane's request stays (#731 review).
+                if self.own_pending_ssh().is_some() {
+                    self.pending_ssh = None;
+                    self.pending_ssh_session = None;
+                    self.pending_ssh_password = None;
+                }
                 self.mode = AppMode::Normal;
                 // In the fleet the whole operation stops (#437), and what the
                 // hosts answered so far arrives as the command's output once
@@ -4557,6 +4571,22 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// The `!ssh` (or restored) connection waiting for a password in the
+    /// active session.
+    fn own_pending_ssh(&self) -> Option<(String, String, u16)> {
+        let sid = self.sessions[self.active].id;
+        self.pending_ssh
+            .clone()
+            .filter(|_| self.pending_ssh_session.is_none_or(|owner| owner == sid))
+    }
+
+    /// A Ctrl+O target waits for a password in the active session.
+    fn own_password_target(&self) -> bool {
+        let sid = self.sessions[self.active].id;
+        self.ctrl_o_pending_target.is_some()
+            && self.ctrl_o_pending_session_id.is_none_or(|owner| owner == sid)
     }
 
     /// Paste `text` from the clipboard into the current mode's input.
@@ -5825,6 +5855,8 @@ impl App {
                                 // Check if this is an SSH connection command.
                                 if let Some((user, host, port)) = parse_ssh_command(&cmd) {
                                     self.pending_ssh = Some((user.clone(), host.clone(), port));
+                                    self.pending_ssh_session =
+                                        Some(self.sessions[self.active].id);
                                     // Update session ssh_info immediately so
                                     // spawn_agent sees the correct is_local/ssh_info
                                     // even before TransportChanged arrives.
@@ -5928,7 +5960,7 @@ impl App {
                     self.cursor_pos = 0;
                     self.mode = AppMode::PasswordInput;
                     // If there's a pending SSH connection, show a hint.
-                    if let Some((user, host, port)) = &self.pending_ssh {
+                    if let Some((user, host, port)) = self.own_pending_ssh() {
                         self.push_message(ChatBlock::System(format!(
                             "Enter SSH password for {user}@{host}:{port}"
                         )));
@@ -6234,11 +6266,14 @@ impl App {
                 KeyCode::Enter => {
                     let password = self.input.clone();
                     if !password.is_empty() {
-                        if self.pending_ssh.is_some() || self.ctrl_o_pending_target.is_some() {
+                        // Only a request made in this session: a password
+                        // for one host must never reach another (#731 review).
+                        let for_ctrl_o = self.own_password_target();
+                        if for_ctrl_o || self.own_pending_ssh().is_some() {
                             self.pending_ssh_password = Some(password);
                             self.input.clear();
                             self.cursor_pos = 0;
-                            if self.ctrl_o_pending_target.is_some() {
+                            if for_ctrl_o {
                                 // Ctrl+O password entry — trigger delayed connect.
                                 self.ctrl_o_needs_connect = true;
                                 self.mode = AppMode::Normal;
@@ -6270,12 +6305,13 @@ impl App {
                 KeyCode::Esc => {
                     self.input.clear();
                     self.cursor_pos = 0;
-                    let was_ctrl_o = self.ctrl_o_pending_target.is_some();
-                    if let Some(sid) = self.ctrl_o_pending_session_id {
-                        self.connect_settled(sid, false);
+                    let was_ctrl_o = self.own_password_target();
+                    if was_ctrl_o {
+                        if let Some(sid) = self.ctrl_o_pending_session_id.take() {
+                            self.connect_settled(sid, false);
+                        }
+                        self.ctrl_o_pending_target = None;
                     }
-                    self.ctrl_o_pending_target = None;
-                    self.ctrl_o_pending_session_id = None;
                     self.mode = AppMode::Normal;
                     if was_ctrl_o {
                         // Cancelling password entry aborts the pending Ctrl+O
@@ -6752,7 +6788,7 @@ impl App {
                     self.input.clear();
                     self.cursor_pos = 0;
                     self.mode = AppMode::PasswordInput;
-                    if let Some((user, host, port)) = &self.pending_ssh {
+                    if let Some((user, host, port)) = self.own_pending_ssh() {
                         self.push_message(ChatBlock::System(format!(
                             "Enter SSH password for {user}@{host}:{port}"
                         )));

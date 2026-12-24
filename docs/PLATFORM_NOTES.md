@@ -946,4 +946,6 @@ Consequences worth knowing:
   but not in an open terminal, where they belong to the shell: there, click
   the pane or map Option+arrows to the plain Alt sequences in the terminal's
   settings.
-- A click on a pane works in every terminal that reports the mouse.
+- A click on a pane works in every terminal that reports the mouse. While a
+  window of the app is open (F1, Ctrl+O, the path picker, …) neither the key
+  nor a click moves the focus: close the window first.

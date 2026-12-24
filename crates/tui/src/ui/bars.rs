@@ -969,7 +969,7 @@ pub(crate) fn render_help_bar(f: &mut Frame, app: &mut App, area: Rect) {
         help_items(app.mode)
     };
     // The way to the other pane (#731), first: the bar is cut in a pane.
-    if app.active_split().is_some() {
+    if app.visible_panes().is_some() {
         items.insert(
             0,
             HelpItem {

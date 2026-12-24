@@ -484,6 +484,10 @@ mod tests {
             assert_eq!(text(&buf, second).contains(mark), pane == SplitPane::Second);
             assert!(text(&buf, first).contains("Alt+arrows pane"));
         }
+        // Not where the key does nothing: one pane on a small terminal.
+        let mut app = split_app(SplitOrientation::Vertical);
+        let buf = draw(&mut app, 60, 30);
+        assert!(!text(&buf, Rect::new(0, 0, 60, 30)).contains("Alt+arrows pane"));
         let mut app = App::new("x".into(), CommandConfirmMode::Always);
         let buf = draw(&mut app, 120, 30);
         assert!(!text(&buf, Rect::new(0, 0, 120, 30)).contains("Alt+arrows"));

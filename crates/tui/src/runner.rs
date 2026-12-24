@@ -4149,9 +4149,19 @@ async fn run_app(
                 }
 
                 // Check if user entered an SSH password — perform connection.
-                if let Some(password) = app.pending_ssh_password.take() {
+                // A Ctrl+O target's password is left for the connect below.
+                let ad_hoc = if app.ctrl_o_needs_connect {
+                    None
+                } else {
+                    app.pending_ssh_password.take()
+                };
+                if let Some(password) = ad_hoc {
                     if let Some((user, host, port)) = app.pending_ssh.take() {
-                        let sid = app.sessions[app.active].id;
+                        // Where it was asked for (#731 review).
+                        let sid = app
+                            .pending_ssh_session
+                            .take()
+                            .unwrap_or(app.sessions[app.active].id);
                         let tx = agent_tx.clone();
                         let exec_entry = executors.get(&sid)
                             .map(|e| (e.executor.clone(), e.ssh_target.clone(), e.ssh_exec.clone()));
@@ -4314,7 +4324,13 @@ async fn run_app(
         if app.ctrl_o_needs_connect {
             app.ctrl_o_needs_connect = false;
             // If we have a pending password entry target, use it directly.
-            if let (Some(mut target), Some(password)) = (app.ctrl_o_pending_target.take(), app.pending_ssh_password.take()) {
+            // Without a password this is another tab's switch: the target
+            // that waits for its own stays.
+            let entered = app
+                .pending_ssh_password
+                .take()
+                .and_then(|password| Some((app.ctrl_o_pending_target.take()?, password)));
+            if let Some((mut target, password)) = entered {
                 // What was typed is the key's passphrase for a key target
                 // (#480), the password otherwise.
                 let is_key = matches!(target.auth, filar_core::SshAuth::Key { .. });
