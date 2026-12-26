@@ -949,3 +949,12 @@ Consequences worth knowing:
 - A click on a pane works in every terminal that reports the mouse. While a
   window of the app is open (F1, Ctrl+O, the path picker, …) neither the key
   nor a click moves the focus: close the window first.
+
+## Session list cursor (#812)
+
+The session list (F3) used to draw `▶` (U+25B6) and `↑↓` directly. The legacy
+Windows console font has no `▶` and shows a boxed question mark instead. Like
+the other lists, it now takes its marks from `theme.glyphs()`: `>` and `^v`
+where `Glyphs::detect()` finds no modern terminal (Windows without
+`WT_SESSION`, `COLORTERM=truecolor` or a known `TERM_PROGRAM`), the Unicode
+marks elsewhere. New overlays should do the same.
