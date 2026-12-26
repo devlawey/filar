@@ -14,6 +14,8 @@ enum Reply {
     Text(&'static str, &'static str, u64),
     /// A `run_command` call with these raw arguments and `finish_reason`.
     Call(&'static str, &'static str),
+    /// An empty `length` answer whose stream closes without `[DONE]`.
+    EmptyUnmarked,
     /// An HTTP error.
     Status(u16, &'static str),
     /// Accept the request and never answer.
@@ -27,6 +29,7 @@ fn prompt_tokens(n: usize) -> u64 {
 
 fn sse(n: usize, reply: &Reply) -> String {
     let (delta, finish, completion) = match reply {
+        Reply::EmptyUnmarked => (json!({ "content": "" }), &"length", 4096),
         Reply::Text(text, finish, completion) => (json!({ "content": text }), finish, *completion),
         Reply::Call(args, finish) => (
             json!({"tool_calls": [{"index": 0, "id": "c1",
@@ -45,7 +48,9 @@ fn sse(n: usize, reply: &Reply) -> String {
                 "completion_tokens_details": {"reasoning_tokens": 7}}}),
     ];
     let mut out: String = frames.iter().map(|f| format!("data: {f}\n\n")).collect();
-    out.push_str("data: [DONE]\n\n");
+    if !matches!(reply, Reply::EmptyUnmarked) {
+        out.push_str("data: [DONE]\n\n");
+    }
     out
 }
 
@@ -171,6 +176,18 @@ async fn an_empty_answer_is_asked_again_with_a_higher_limit() {
     assert_eq!(usage.prompt_tokens, Some(2_001));
     assert_eq!(usage.completion_tokens, Some(13_096));
     assert_eq!(usage.cost, Some(1.0));
+}
+
+/// Local servers often close the stream without `[DONE]`: an empty answer
+/// that named the limit is still an answer, not a network failure.
+#[tokio::test]
+async fn an_empty_answer_without_a_done_marker_recovers_too() {
+    let (url, seen) = provider(vec![Reply::EmptyUnmarked, Reply::Text("Да.", "stop", 5)]).await;
+    let (response, _) = stream(&client(&url, None)).await;
+    let response = response.unwrap();
+    assert_eq!(response.text, "Да.");
+    assert_eq!(limits(&seen), [4096, 16_384]);
+    assert_eq!(response.usage.unwrap().completion_tokens, Some(4101));
 }
 
 #[tokio::test]

@@ -1835,9 +1835,10 @@ overridden.
 ### Answers cut off by the output limit
 
 `OpenAiCompatClient` completes an answer that ended with
-`finish_reason: length` itself (#813): up to three more requests per call, with
-`max_tokens` raised ×4 up to 32768 while the answer is empty, or asking for the
-rest of a partial one. `on_delta` still receives every part once, and the
+`finish_reason: length` itself (#813) with up to three more requests per call
+(a refused one counts; retries of transient network errors are apart, as
+before). Each raises `max_tokens` ×4, up to 32768, and asks the same question
+again if the answer is empty, or for the rest of a partial one. `on_delta` still receives every part once, and the
 `LlmClient` signatures are unchanged. A single call may therefore cost several
 requests: `ChatResponse::usage` is their sum, while an `Agent` emits one
 `AgentEvent::TokenUsage` per request, the last one last. To keep the limit

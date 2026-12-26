@@ -625,7 +625,10 @@ impl OpenAiCompatClient {
                     // hand the user an empty answer. Retry instead;
                     // `emitted_any` is false here by construction, so nothing
                     // can be replayed.
-                    if !state.done && state.is_empty() {
+                    // An empty answer that names the output limit is a real
+                    // one: `answer` asks again with a higher limit (#813).
+                    let out_of_tokens = state.finish_reason.as_deref() == Some("length");
+                    if !state.done && state.is_empty() && !out_of_tokens {
                         warn!("stream closed without any content or a [DONE] marker");
                         return StreamOutcome::Failed {
                             error: ApiError::Network(
@@ -1053,7 +1056,7 @@ impl From<&ChatMessage> for ApiMessage {
         Self {
             role: msg.role.as_str(),
             content: if msg.role == MessageRole::Assistant {
-                length_recovery::without_notices(&msg.content)
+                length_recovery::without_notices(&msg.content).to_string()
             } else {
                 msg.content.clone()
             },

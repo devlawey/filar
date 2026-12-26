@@ -44,22 +44,26 @@ pub(crate) const UNMARKED_END_NOTICE: &str = "\n\n[filar: the stream ended witho
 const OLD_LENGTH_NOTICE: &str = "\n\n[filar: the model's answer was cut off (finish_reason: \
     length) — it may be incomplete]";
 
-/// `text` of an earlier answer without filar's own remarks: they are for the
-/// person, and the model would take them for its own words.
-pub(crate) fn without_notices(text: &str) -> String {
-    let mut out = text.to_string();
-    for notice in [
+/// `text` of an earlier answer without the remarks filar put after it: they
+/// are for the person, and the model would take them for its own words. The
+/// same words quoted inside an answer stay.
+pub(crate) fn without_notices(text: &str) -> &str {
+    let mut text = text;
+    while let Some(rest) = [
         PARTIAL_NOTICE,
-        EMPTY_NOTICE,
         FILTER_NOTICE,
         UNMARKED_END_NOTICE,
         OLD_LENGTH_NOTICE,
-    ] {
-        if out.contains(notice) {
-            out = out.replace(notice, "");
-        }
+    ]
+    .iter()
+    .find_map(|notice| text.strip_suffix(notice))
+    {
+        text = rest;
     }
-    out
+    if text.trim() == EMPTY_NOTICE {
+        return "";
+    }
+    text
 }
 
 /// What to do about a cut-off attempt.
@@ -116,9 +120,10 @@ impl Recovery {
         }
         // Clearly fewer tokens than allowed: something else ended the answer
         // (a full context, the provider's own cap), a raise will not help.
-        let our_limit = completion.is_none_or(|used| used * 10 >= self.limit * 9);
+        let our_limit = completion
+            .is_none_or(|used| u128::from(used) * 10 >= u128::from(self.limit) * 9);
         let raised = if self.can_raise && our_limit {
-            (self.limit * RAISE_FACTOR).min(MAX_RAISED_LIMIT).max(self.limit)
+            self.limit.saturating_mul(RAISE_FACTOR).min(MAX_RAISED_LIMIT).max(self.limit)
         } else {
             self.limit
         };
@@ -138,19 +143,27 @@ impl Recovery {
     }
 
     /// The provider refused the request (a 4xx). If it was the first one
-    /// with a raised limit, returns the previous limit to go on with.
+    /// with a raised limit, returns the previous limit to go on with. That
+    /// request is one of the [`MAX_RECOVERIES`] too.
     pub(crate) fn after_refusal(&mut self) -> Option<u64> {
         let previous = self.before_raise.take()?;
         self.can_raise = false;
         self.limit = previous;
+        if self.made >= MAX_RECOVERIES {
+            return None;
+        }
+        self.made += 1;
         Some(previous)
     }
 }
 
 /// Longest repeated beginning looked for, in characters.
 const SEAM_CHARS: usize = 200;
-/// Fewest letters and digits a repetition must have to be one.
-const SEAM_MIN_ALNUM: usize = 4;
+/// Fewest letters a repetition must have to be one.
+const SEAM_MIN_LETTERS: usize = 4;
+/// Letters from which a repetition is one even between whole words. Shorter
+/// ones may be data that really repeats: `[true,` + `true, false]`.
+const SEAM_SURE_LETTERS: usize = 16;
 
 /// Joins a continuation to the text before it: models often start by
 /// repeating the last words, which are already on the screen.
@@ -197,17 +210,21 @@ impl Seam {
 }
 
 /// Bytes at the start of `head` that repeat the end of `tail`: the longest
-/// such run that starts at a word and is more than a coincidence.
+/// such run that starts at a word and cannot be the text itself — it either
+/// completes the word `tail` was cut in, or is long.
 fn repeated_len(tail: &str, head: &str) -> usize {
     let mut before: Option<char> = None;
     for (at, c) in tail.char_indices() {
         let word_start = !(c.is_alphanumeric() && before.is_some_and(char::is_alphanumeric));
         before = Some(c);
         let end = &tail[at..];
-        if word_start
-            && head.starts_with(end)
-            && end.chars().filter(|c| c.is_alphanumeric()).count() >= SEAM_MIN_ALNUM
-        {
+        if !word_start || !head.starts_with(end) {
+            continue;
+        }
+        let letters = end.chars().filter(|c| c.is_alphabetic()).count();
+        let inside_word = tail.chars().next_back().is_some_and(char::is_alphabetic)
+            && head[end.len()..].chars().next().is_some_and(char::is_alphabetic);
+        if letters >= SEAM_SURE_LETTERS || (inside_word && letters >= SEAM_MIN_LETTERS) {
             return end.len();
         }
     }
@@ -314,8 +331,21 @@ mod tests {
         assert_eq!(r.after_cut(false, None), Next::Retry(16_384));
         assert_eq!(r.after_refusal(), Some(4096));
         assert_eq!(r.after_refusal(), None);
-        assert_eq!(r.after_cut(false, None), Next::Retry(4096));
-        assert_eq!(r.after_cut(false, None), Next::GiveUp);
+        // Refused and repeated: two of the three requests are spent.
+        assert_eq!(r.after_cut(true, None), Next::Retry(4096));
+        assert_eq!(r.after_cut(true, None), Next::GiveUp);
+        // Refused as the last one: nothing is left for the way back.
+        let mut r = Recovery::new(1024, false);
+        for limit in [4096, 16_384, 32_768] {
+            assert_eq!(r.after_cut(true, None), Next::Retry(limit));
+        }
+        assert_eq!(r.after_refusal(), None);
+    }
+
+    #[test]
+    fn odd_numbers_from_a_provider_do_not_overflow() {
+        let mut r = Recovery::new(u64::MAX, false);
+        assert_eq!(r.after_cut(true, Some(u64::MAX)), Next::Retry(u64::MAX));
     }
 
     fn join(shown: &str, pieces: &[&str]) -> String {
@@ -339,6 +369,12 @@ mod tests {
             join("1. Откройте порт.\n2. Перезапу", &["2. Перезапустите sshd."]),
             "1. Откройте порт.\n2. Перезапустите sshd."
         );
+        let line = "Скопируйте файл в каталог /etc/ssh.";
+        assert_eq!(join(line, &[&format!("{line} Готово.")]), format!("{line} Готово."));
+        // Data that really repeats is kept.
+        assert_eq!(join("[1000,", &["1000,2000]"]), "[1000,1000,2000]");
+        assert_eq!(join("[true,", &["true,false]"]), "[true,true,false]");
+        assert_eq!(join("PIN 1234", &["12345"]), "PIN 123412345");
         // Too short to be a repetition, or marks that only look alike.
         assert_eq!(join("да", &["да и нет"]), "дада и нет");
         assert_eq!(join("| --- |", &["--- | --- |"]), "| --- |--- | --- |");
@@ -362,6 +398,12 @@ mod tests {
             assert_eq!(without_notices(&format!("Ответ{notice}")), "Ответ");
         }
         assert_eq!(without_notices(EMPTY_NOTICE), "");
+        for quoted in [
+            format!("print(\"{EMPTY_NOTICE}\")"),
+            format!("Было:{OLD_LENGTH_NOTICE}\nи дальше"),
+        ] {
+            assert_eq!(without_notices(&quoted), quoted, "a quotation stays");
+        }
         assert_eq!(without_notices("[filar: свой текст]"), "[filar: свой текст]");
     }
 
