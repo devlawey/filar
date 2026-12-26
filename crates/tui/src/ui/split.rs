@@ -1,18 +1,28 @@
-//! Geometry of a split tab (#730): where the two panes, the divider and the
-//! tab bar go, and when the terminal is too small for two panes.
+//! Geometry of a split tab (#730): where the two panes, the divider, the tab
+//! bar and the shared key hints (#814) go, and when the terminal is too small
+//! for two panes.
 
 use ratatui::layout::Rect;
 
 use crate::app::split::{SplitOrientation, SplitPane, SplitState};
 use crate::app::{App, SessionId};
 
-/// Rows of a pane that are not the feed or the input: status bar, three
-/// separators and the help bar.
-pub(crate) const PANE_CHROME_ROWS: u16 = 5;
-/// Fewest feed rows in a pane.
-pub(crate) const PANE_MIN_FEED_ROWS: u16 = 4;
+/// Rows of a pane that are not the feed or the input: the status bar and two
+/// separators.
+pub(crate) const PANE_CHROME_ROWS: u16 = 3;
+/// Fewest feed rows in the focused pane when the terminal has room for it
+/// alone: the rest of the rows let a long input stay whole.
+pub(crate) const ALONE_MIN_FEED_ROWS: u16 = 4;
+/// Rows of a pane that are not its terminal (Ctrl+T): the status bar and the
+/// line under it.
+const PANE_TERMINAL_CHROME_ROWS: u16 = 2;
+/// Rows under both panes: a separator and the one help bar (#814).
+const FOOTER_ROWS: u16 = 2;
+/// Fewest feed rows in a pane: with the input they hold a confirmation
+/// window that shows a short command whole, without scrolling.
+pub(crate) const PANE_MIN_FEED_ROWS: u16 = 5;
 /// Smallest pane that is still readable: the confirmation window needs 32
-/// columns inside it, and the feed, one input row and the chrome 10 rows.
+/// columns inside it, and the feed, one input row and the chrome 9 rows.
 pub const MIN_PANE_WIDTH: u16 = 38;
 /// See [`MIN_PANE_WIDTH`].
 pub const MIN_PANE_HEIGHT: u16 = PANE_CHROME_ROWS + PANE_MIN_FEED_ROWS + 1;
@@ -28,6 +38,10 @@ pub enum SplitLayout {
         divider: Rect,
         /// The second pane: right or bottom.
         second: Rect,
+        /// The separator over the help bar, the whole width.
+        rule: Rect,
+        /// The help bar of the focused pane, the last row of the screen.
+        hints: Rect,
     },
     /// The terminal shrank below two panes: the focused one takes the area
     /// under a one-line notice.
@@ -45,7 +59,7 @@ pub fn min_split_size(orientation: SplitOrientation, tab_bar: bool) -> (u16, u16
         SplitOrientation::Vertical => (2 * MIN_PANE_WIDTH + 1, MIN_PANE_HEIGHT),
         SplitOrientation::Horizontal => (MIN_PANE_WIDTH, 2 * MIN_PANE_HEIGHT + 1),
     };
-    (width, height + u16::from(tab_bar))
+    (width, height + FOOTER_ROWS + u16::from(tab_bar))
 }
 
 /// Whether two panes fit into `area`.
@@ -66,10 +80,16 @@ pub fn split_layout(orientation: SplitOrientation, tab_bar: bool, area: Rect) ->
             pane: Rect::new(body.x, body.y + row, body.width, body.height - row),
         };
     }
+    let rows = body.height - FOOTER_ROWS;
+    let rule = Rect::new(body.x, body.y + rows, body.width, 1);
+    let hints = Rect::new(body.x, body.y + rows + 1, body.width, 1);
+    let body = Rect::new(body.x, body.y, body.width, rows);
     match orientation {
         SplitOrientation::Vertical => {
             let left = (body.width - 1).div_ceil(2);
             SplitLayout::Panes {
+                rule,
+                hints,
                 first: Rect::new(body.x, body.y, left, body.height),
                 divider: Rect::new(body.x + left, body.y, 1, body.height),
                 second: Rect::new(body.x + left + 1, body.y, body.width - left - 1, body.height),
@@ -78,6 +98,8 @@ pub fn split_layout(orientation: SplitOrientation, tab_bar: bool, area: Rect) ->
         SplitOrientation::Horizontal => {
             let top = (body.height - 1).div_ceil(2);
             SplitLayout::Panes {
+                rule,
+                hints,
                 first: Rect::new(body.x, body.y, body.width, top),
                 divider: Rect::new(body.x, body.y + top, body.width, 1),
                 second: Rect::new(body.x, body.y + top + 1, body.width, body.height - top - 1),
@@ -86,28 +108,20 @@ pub fn split_layout(orientation: SplitOrientation, tab_bar: bool, area: Rect) ->
     }
 }
 
-/// The area session `sid` is drawn in when its tab is shown: its pane, or
-/// the whole terminal.
-pub fn session_area(app: &App, sid: SessionId, area: Rect) -> Rect {
+/// Columns and rows for the interactive terminal of session `sid` when its
+/// tab is shown: in its pane, or on the whole terminal.
+pub fn terminal_grid_size(app: &App, sid: SessionId, area: Rect) -> (u16, u16) {
+    let alone = |area: Rect| (area.width, super::interactive_grid_rows(area.height));
     let Some(split) = app.split.filter(|s| s.first == sid || s.second == sid) else {
-        return area;
+        return alone(area);
     };
     match layout_of(app, &split, area) {
         SplitLayout::Panes { first, second, .. } => {
-            if split.first == sid {
-                first
-            } else {
-                second
-            }
+            let pane = if split.first == sid { first } else { second };
+            (pane.width, pane.height.saturating_sub(PANE_TERMINAL_CHROME_ROWS))
         }
-        SplitLayout::TooSmall { pane, .. } => pane,
+        SplitLayout::TooSmall { pane, .. } => alone(pane),
     }
-}
-
-/// Columns and rows for the interactive terminal of session `sid`.
-pub fn terminal_grid_size(app: &App, sid: SessionId, area: Rect) -> (u16, u16) {
-    let area = session_area(app, sid, area);
-    (area.width, super::interactive_grid_rows(area.height))
 }
 
 /// [`split_layout`] of `split` in this app.
@@ -175,7 +189,7 @@ mod tests {
 
     fn panes(app: &App, width: u16, height: u16) -> (Rect, Rect, Rect) {
         match layout_of(app, &app.split.unwrap(), Rect::new(0, 0, width, height)) {
-            SplitLayout::Panes { first, divider, second } => (first, divider, second),
+            SplitLayout::Panes { first, divider, second, .. } => (first, divider, second),
             other => panic!("no room: {other:?}"),
         }
     }
@@ -186,14 +200,19 @@ mod tests {
             let area = Rect::new(0, 0, w, h);
             for tab_bar in [false, true] {
                 for orientation in [SplitOrientation::Vertical, SplitOrientation::Horizontal] {
-                    let SplitLayout::Panes { first, divider, second } =
+                    let SplitLayout::Panes { first, divider, second, rule, hints } =
                         split_layout(orientation, tab_bar, area)
                     else {
                         assert!(!split_fits(orientation, tab_bar, area));
                         continue;
                     };
                     let body = w * (h - u16::from(tab_bar));
-                    assert_eq!(first.area() + divider.area() + second.area(), body);
+                    assert_eq!(
+                        first.area() + divider.area() + second.area() + rule.area() + hints.area(),
+                        body
+                    );
+                    assert_eq!((hints.y, hints.width), (h - 1, w), "the last row, whole");
+                    assert!([first, second].iter().all(|p| p.bottom() <= rule.y));
                     assert!(!first.intersects(second));
                     assert!(first.width >= MIN_PANE_WIDTH && second.width >= MIN_PANE_WIDTH);
                     assert!(first.height >= MIN_PANE_HEIGHT && second.height >= MIN_PANE_HEIGHT);
@@ -212,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn each_pane_has_its_own_bars_feed_and_input() {
+    fn each_pane_has_its_own_status_feed_and_input() {
         for orientation in [SplitOrientation::Vertical, SplitOrientation::Horizontal] {
             let mut app = split_app(orientation);
             app.input = "typed-here".into();
@@ -223,7 +242,7 @@ mod tests {
             assert!(two.contains("PANE-TWO") && !two.contains("Connected to"), "{two}");
             assert!(one.contains("typed-here") && !two.contains("typed-here"));
             for pane in [&one, &two] {
-                assert!(pane.contains("filar") && pane.contains("F1"), "{pane}");
+                assert!(pane.contains("filar") && !pane.contains("F1"), "{pane}");
             }
             // Plain consoles get ASCII lines.
             let bar = match (orientation, app.theme.glyphs().is_ascii()) {
@@ -239,7 +258,7 @@ mod tests {
     #[test]
     fn the_smallest_split_still_draws_both_inputs() {
         for (orientation, w, h) in [
-            (SplitOrientation::Vertical, 77, 10),
+            (SplitOrientation::Vertical, 77, 11),
             (SplitOrientation::Horizontal, 38, 21),
         ] {
             let mut app = split_app(orientation);
@@ -258,11 +277,21 @@ mod tests {
         app.focus_split_pane(SplitPane::Second);
         let buf = draw(&mut app, 60, 24);
         let all = text(&buf, Rect::new(0, 0, 60, 24));
-        assert!(all.lines().next().unwrap().contains("77×10"), "{all}");
+        assert!(all.lines().next().unwrap().contains("77×11"), "{all}");
         assert!(all.contains("PANE-TWO") && !all.contains("Connected to"));
         assert!(app.split.is_some(), "the split is kept");
         let buf = draw(&mut app, 120, 24);
         assert!(text(&buf, Rect::new(0, 0, 120, 24)).contains("Connected to: alpha"));
+    }
+
+    /// #814 review: the pane left alone keeps the input height it had.
+    #[test]
+    fn a_long_input_stays_whole_in_a_pane_left_alone() {
+        let mut app = split_app(SplitOrientation::Vertical);
+        app.input = "x".repeat(250);
+        draw(&mut app, 60, 15);
+        assert_eq!(app.input_area.height, 5);
+        assert_eq!(app.chat_area.height, ALONE_MIN_FEED_ROWS);
     }
 
     #[test]
@@ -271,7 +300,7 @@ mod tests {
         draw(&mut app, 60, 30);
         app.toggle_split(SplitOrientation::Vertical);
         assert!(app.split.is_none());
-        assert!(matches!(app.messages.last(), Some(ChatBlock::System(m)) if m.contains("77×10")));
+        assert!(matches!(app.messages.last(), Some(ChatBlock::System(m)) if m.contains("77×11")));
         app.toggle_split(SplitOrientation::Horizontal);
         assert!(app.split.is_some());
         app.toggle_split(SplitOrientation::Vertical);
@@ -297,11 +326,12 @@ mod tests {
         assert_eq!(app.layout_cache.lines.len(), whole);
     }
 
-    /// Everything outside `pane`, for comparing frames.
+    /// Everything outside `pane` but the shared help bar, for comparing
+    /// frames.
     fn outside(buf: &Buffer, pane: Rect) -> Vec<String> {
         buf.area
             .positions()
-            .filter(|p| !pane.contains(*p))
+            .filter(|p| !pane.contains(*p) && p.y + 1 < buf.area.height)
             .map(|p| buf[p].symbol().to_string())
             .collect()
     }
@@ -482,7 +512,8 @@ mod tests {
             let (first, _, second) = panes(&app, 120, 30);
             assert_eq!(text(&buf, first).contains(mark), pane == SplitPane::First);
             assert_eq!(text(&buf, second).contains(mark), pane == SplitPane::Second);
-            assert!(text(&buf, first).contains("Alt+arrows pane"));
+            assert_eq!(hint_rows(&buf).len(), 1);
+            assert!(hint_rows(&buf)[0].contains("Alt+arrows pane"));
         }
         // Not where the key does nothing: one pane on a small terminal.
         let mut app = split_app(SplitOrientation::Vertical);
@@ -491,6 +522,57 @@ mod tests {
         let mut app = App::new("x".into(), CommandConfirmMode::Always);
         let buf = draw(&mut app, 120, 30);
         assert!(!text(&buf, Rect::new(0, 0, 120, 30)).contains("Alt+arrows"));
+    }
+
+    /// The rows of the screen with key hints, wherever they are.
+    fn hint_rows(buf: &Buffer) -> Vec<String> {
+        text(buf, buf.area)
+            .lines()
+            .filter(|l| l.contains("F1 help") || l.contains("a/y approve") || l.contains("agent mode"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// #814: one help bar for both panes, on the last row, for the pane that
+    /// has the keys.
+    #[test]
+    fn the_help_bar_is_one_and_follows_the_focus() {
+        for orientation in [SplitOrientation::Vertical, SplitOrientation::Horizontal] {
+            let mut app = split_app(orientation);
+            // The first pane waits for an answer, the second one is typed in.
+            app.pending_confirm = Some(pending("id"));
+            app.mode = AppMode::Confirming;
+            for (pane, own, other) in [
+                (SplitPane::First, "a/y approve", "F1 help"),
+                (SplitPane::Second, "F1 help", "a/y approve"),
+            ] {
+                app.focus_split_pane(pane);
+                let buf = draw(&mut app, 120, 40);
+                assert_eq!(hint_rows(&buf).len(), 1, "{orientation:?}");
+                let last = text(&buf, Rect::new(0, 39, 120, 1));
+                assert!(last.contains(own) && !last.contains(other), "{last}");
+                assert_eq!(app.help_bar_area, Rect::new(0, 39, 120, 1));
+                let hidden = app.other_pane_index().unwrap();
+                assert!(app.sessions[hidden].helpbar_zones.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_help_bar_acts_on_the_focused_pane() {
+        // The top pane has the keys, though the bar is under the bottom one.
+        let mut app = split_app(SplitOrientation::Horizontal);
+        draw(&mut app, 120, 40);
+        let (zone, _) = *app
+            .helpbar_zones
+            .iter()
+            .find(|(_, a)| *a == crate::app::HelpAction::Shell)
+            .unwrap();
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), zone);
+        assert_eq!(app.split.unwrap().focus, SplitPane::First);
+        assert_eq!(app.sessions[0].input, "!");
+        let two = app.other_pane_index().unwrap();
+        assert!(app.sessions[two].input.is_empty());
     }
 
     #[test]
@@ -513,6 +595,20 @@ mod tests {
         let area = Rect::new(0, 0, 121, 40);
         assert_eq!(terminal_grid_size(&app, split.first, area), (60, 36));
         assert_eq!(terminal_grid_size(&app, split.second, area), (60, 36));
+        // Too small for two: the pane alone, as a tab without a split.
+        let small = Rect::new(0, 0, 60, 24);
+        assert_eq!(terminal_grid_size(&app, split.first, small), (60, 19));
+        // The size told to the shell is the size drawn.
+        for orientation in [SplitOrientation::Vertical, SplitOrientation::Horizontal] {
+            let mut app = split_app(orientation);
+            app.enter_interactive(crate::terminal::TerminalModel::new(60, 26));
+            let sid = app.split.unwrap().first;
+            for (w, h) in [(121, 40), (120, 31), (60, 24)] {
+                draw(&mut app, w, h);
+                let drawn = (app.terminal_area.width, app.terminal_area.height);
+                assert_eq!(terminal_grid_size(&app, sid, Rect::new(0, 0, w, h)), drawn);
+            }
+        }
         let plain = App::new("x".into(), CommandConfirmMode::Always);
         assert_eq!(terminal_grid_size(&plain, plain.sessions[0].id, area), (121, 36));
     }
@@ -528,7 +624,8 @@ mod tests {
         // And the other way round: the unfocused pane is the terminal.
         app.focus_split_pane(SplitPane::Second);
         let buf = draw(&mut app, 121, 30);
-        assert!(text(&buf, first).contains("agent mode"));
+        assert!(!text(&buf, first).contains("enter your message"));
+        assert!(hint_rows(&buf)[0].contains("F1 help"));
         assert!(text(&buf, second).contains("enter your message"));
     }
 }
