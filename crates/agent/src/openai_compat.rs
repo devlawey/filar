@@ -369,14 +369,15 @@ impl OpenAiCompatClient {
                 Err(e) => {
                     if e.refused {
                         if let Some(previous) = recovery.after_refusal() {
-                            info!(limit = previous, error = %e.error, "raised max_tokens refused, going back");
+                            info!(limit = previous, "raised max_tokens refused, going back");
                             body["max_tokens"] = previous.into();
                             continue;
                         }
                     }
                     // What was shown stays; the reason it is incomplete is
-                    // still the output limit.
-                    info!(error = %e.error, "could not complete a cut-off answer");
+                    // still the output limit. The error's text may quote the
+                    // request, so it is not logged here.
+                    info!(refused = e.refused, "could not complete a cut-off answer");
                     return Ok(self.incomplete(&shown, &show, spent, served_model));
                 }
             };
