@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::arbiter::{self, ArbiterContext, AuditResult, KubernetesArbiterTarget, ARBITER_TIMEOUT_SECS, HISTORY_TAIL_EXCHANGES};
 use crate::fleet_gate::{ApprovalScope, FleetGate};
 use crate::fleet_view::{FleetStatus, FleetView};
+use crate::length_recovery;
 use crate::risk::{PendingScores, RiskInput, RiskScorer};
 use crate::{
     build_kube_system_prompt, kube_call_confirmation_decision, kube_tool_definitions,
@@ -547,14 +548,19 @@ impl KubeAgent {
                 messages: messages.clone(),
                 tools: tools.clone(),
             };
-            let response = if let Some(sink) = &self.event_sink {
-                let sink = sink.clone();
-                let on_delta = move |delta: String| sink(AgentEvent::TextDelta(delta));
-                self.cancellable(self.llm.chat_stream(&request, &on_delta))
-                    .await?
-            } else {
-                self.cancellable(self.llm.chat(&request)).await?
-            };
+            let (response, spent) = length_recovery::with_spent_usage(async {
+                if let Some(sink) = &self.event_sink {
+                    let sink = sink.clone();
+                    let on_delta = move |delta: String| sink(AgentEvent::TextDelta(delta));
+                    self.cancellable(self.llm.chat_stream(&request, &on_delta))
+                        .await
+                } else {
+                    self.cancellable(self.llm.chat(&request)).await
+                }
+            })
+            .await;
+            self.emit_spent_usage(spent);
+            let response = response?;
 
             if let Some(usage) = &response.usage {
                 self.emit(AgentEvent::TokenUsage {
@@ -633,6 +639,20 @@ impl KubeAgent {
             .await
     }
 
+    /// Report the requests behind an answer that the output limit cut off
+    /// (#813), before the usage of the last one.
+    fn emit_spent_usage(&self, spent: Vec<crate::TokenUsage>) {
+        for usage in spent {
+            self.emit(AgentEvent::TokenUsage {
+                tokens_in: usage.prompt_tokens.unwrap_or(0),
+                tokens_out: usage.completion_tokens.unwrap_or(0),
+                cost: usage.cost,
+                model: None,
+                arbiter: false,
+            });
+        }
+    }
+
     /// End a turn the agent did not finish on its own (#753): the one-line
     /// [`AgentEvent::LoopStopped`], then one request with no tools whose
     /// text is the answer. A failed request still ends the turn (with the
@@ -649,13 +669,17 @@ impl KubeAgent {
             messages: messages.clone(),
             tools: Vec::new(),
         };
-        let response = if let Some(sink) = &self.event_sink {
-            let sink = sink.clone();
-            let on_delta = move |delta: String| sink(AgentEvent::TextDelta(delta));
-            self.cancellable(self.llm.chat_stream(&request, &on_delta)).await
-        } else {
-            self.cancellable(self.llm.chat(&request)).await
-        };
+        let (response, spent) = length_recovery::with_spent_usage(async {
+            if let Some(sink) = &self.event_sink {
+                let sink = sink.clone();
+                let on_delta = move |delta: String| sink(AgentEvent::TextDelta(delta));
+                self.cancellable(self.llm.chat_stream(&request, &on_delta)).await
+            } else {
+                self.cancellable(self.llm.chat(&request)).await
+            }
+        })
+        .await;
+        self.emit_spent_usage(spent);
         match response {
             Ok(response) => {
                 if let Some(usage) = &response.usage {

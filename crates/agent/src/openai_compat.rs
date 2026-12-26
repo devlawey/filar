@@ -14,6 +14,8 @@
 //!   (overridable per profile via `filar_core::LlmProfile::key_env`).
 //!   Empty `key_env` = keyless local profile: no `Authorization` header.
 //! - Retries with exponential backoff on transient failures (5xx, 429, network).
+//! - An answer cut off by the output limit is completed by further requests,
+//!   see [`crate::length_recovery`] (#813).
 //! - Request timeout.
 //! - Tool calling (function calling) support.
 
@@ -24,7 +26,11 @@ use tracing::{debug, info, warn};
 
 use filar_core::{secrets, CoreError, LlmConfig, Result, SecretProvider};
 
-use crate::{ChatMessage, ChatRequest, ChatResponse, LlmClient, ToolCall};
+use crate::length_recovery::{
+    self, Next, Recovery, Seam, CONTINUE_PROMPT, EMPTY_NOTICE, FILTER_NOTICE, PARTIAL_NOTICE,
+    UNMARKED_END_NOTICE,
+};
+use crate::{ChatMessage, ChatRequest, ChatResponse, LlmClient, MessageRole, ToolCall};
 use std::collections::BTreeMap;
 
 // ---------------------------------------------------------------------------
@@ -93,8 +99,8 @@ fn unreadable_body(e: &reqwest::Error) -> String {
 
 /// Outcome of reading one streaming response body.
 enum StreamOutcome {
-    /// The stream ended on its own; carries the assembled response.
-    Complete(Result<ChatResponse>),
+    /// The stream ended on its own; carries the assembled answer.
+    Complete(Answer),
     /// The transport failed while the body was being read.
     Failed {
         error: ApiError,
@@ -102,6 +108,46 @@ enum StreamOutcome {
         emitted_any: bool,
     },
 }
+
+/// One provider reply, before deciding whether it is the whole answer.
+struct Answer {
+    response: ChatResponse,
+    /// Ended by the output limit (`finish_reason: length`) as plain text. A
+    /// tool call cut off mid-arguments is not one: it goes back to the model
+    /// as a parse error.
+    cut_by_limit: bool,
+    /// Characters of reasoning received; the text itself is never kept.
+    reasoning_chars: usize,
+    /// Reasoning tokens as reported by the provider.
+    reasoning_tokens: Option<u64>,
+}
+
+/// A request that produced no usable reply.
+struct CallError {
+    error: CoreError,
+    /// The provider refused the request itself (a 4xx about its contents).
+    refused: bool,
+}
+
+impl CallError {
+    /// A failure that is not worth repeating as it is.
+    fn fatal(error: ApiError) -> Self {
+        Self {
+            refused: matches!(error, ApiError::Client(..) | ApiError::ContextOverflow(_)),
+            error: error.into_core_error(),
+        }
+    }
+
+    fn other(error: CoreError) -> Self {
+        Self {
+            error,
+            refused: false,
+        }
+    }
+}
+
+/// Where an answer's text goes as it arrives.
+type DeltaSink<'a> = &'a (dyn Fn(String) + Send + Sync);
 
 /// [`LlmClient`] implementation backed by an OpenAI-compatible
 /// `chat/completions` API.
@@ -227,19 +273,185 @@ impl OpenAiCompatClient {
 #[async_trait::async_trait]
 impl LlmClient for OpenAiCompatClient {
     async fn chat(&self, request: &ChatRequest) -> Result<ChatResponse> {
-        let api_request = ApiRequest::from_chat_request(
+        self.answer(request, None).await
+    }
+
+    async fn chat_stream(
+        &self,
+        request: &ChatRequest,
+        on_delta: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<ChatResponse> {
+        self.answer(request, Some(on_delta)).await
+    }
+}
+
+impl OpenAiCompatClient {
+    /// The JSON body for `request`, `extra_body` merged in.
+    fn request_body(&self, request: &ChatRequest, stream: bool) -> Result<serde_json::Value> {
+        let mut api_request = ApiRequest::from_chat_request(
             request,
             &self.model,
             self.max_tokens,
             self.temperature,
             self.top_p,
         );
+        api_request.stream = stream.then_some(true);
         let mut body = serde_json::to_value(&api_request)
             .map_err(|e| CoreError::Other(format!("failed to serialize request: {e}")))?;
         if let Some(ref extra) = self.extra_body {
             merge_extra_body(&mut body, extra);
         }
+        Ok(body)
+    }
 
+    /// Get one complete answer, asking again when the output limit cut it
+    /// off (#813): from the start with a higher limit while nothing is
+    /// written, for the rest once a part of it is.
+    ///
+    /// `on_delta` receives the text as it is written, each part once. Only
+    /// the model is asked again: no tool has run at this point.
+    async fn answer(
+        &self,
+        request: &ChatRequest,
+        on_delta: Option<DeltaSink<'_>>,
+    ) -> Result<ChatResponse> {
+        let mut body = self.request_body(request, on_delta.is_some())?;
+        // A limit written into `extra_body` is the user's raw setting for
+        // this provider: it is sent as is, on every attempt.
+        let own_limit = self.extra_body.as_ref().and_then(|extra| {
+            ["max_completion_tokens", "max_tokens"]
+                .iter()
+                .find_map(|key| extra.get(key))
+        });
+        let limit = own_limit
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(u64::from(self.max_tokens));
+        let mut recovery = Recovery::new(limit, own_limit.is_some());
+
+        // Everything handed to the caller so far, across attempts.
+        let shown = std::sync::Mutex::new(String::new());
+        let show = |text: String| {
+            if text.is_empty() {
+                return;
+            }
+            lock(&shown).push_str(&text);
+            if let Some(on_delta) = on_delta {
+                on_delta(text);
+            }
+        };
+        // Usage of the cut-off attempts, when nobody else collects it.
+        let mut spent: Option<crate::TokenUsage> = None;
+        let mut served_model: Option<String> = None;
+
+        loop {
+            let before = lock(&shown).len();
+            let seam = std::sync::Mutex::new(Seam::new(&lock(&shown)));
+            let result = if on_delta.is_some() {
+                let through_seam = |delta: String| {
+                    let text = lock(&seam).push(&delta);
+                    show(text);
+                };
+                self.stream_once(&body, &through_seam).await
+            } else {
+                let result = self.request_once(&body).await;
+                if let Ok(answer) = &result {
+                    let text = lock(&seam).push(&answer.response.text);
+                    show(text);
+                }
+                result
+            };
+            let rest = lock(&seam).finish();
+            show(rest);
+
+            let answer = match result {
+                Ok(answer) => answer,
+                Err(e) if !recovery.started() => return Err(e.error),
+                Err(e) => {
+                    if e.refused {
+                        if let Some(previous) = recovery.after_refusal() {
+                            info!(limit = previous, "raised max_tokens refused, going back");
+                            body["max_tokens"] = previous.into();
+                            continue;
+                        }
+                    }
+                    // What was shown stays; the reason it is incomplete is
+                    // still the output limit. The error's text may quote the
+                    // request, so it is not logged here.
+                    info!(refused = e.refused, "could not complete a cut-off answer");
+                    return Ok(self.incomplete(&shown, &show, spent, served_model));
+                }
+            };
+
+            let Answer { mut response, cut_by_limit, .. } = answer;
+            if !cut_by_limit {
+                response.text = std::mem::take(&mut *lock(&shown));
+                response.usage = length_recovery::add_usage(spent, response.usage);
+                return Ok(response);
+            }
+
+            let progress = !lock(&shown)[before..].trim().is_empty();
+            let usage = response.usage.as_ref();
+            let completion = usage.and_then(|u| u.completion_tokens);
+            // Numbers only: the answer and the reasoning may hold secrets.
+            // `info`, not `warn`: warnings are shown in the feed, and there
+            // is nothing for the user to do yet.
+            info!(
+                model = %self.model,
+                max_tokens = recovery.limit(),
+                prompt_tokens = usage.and_then(|u| u.prompt_tokens),
+                completion_tokens = completion,
+                reasoning_tokens = answer.reasoning_tokens,
+                reasoning_chars = answer.reasoning_chars,
+                text_chars = response.text.chars().count(),
+                "answer cut off by the output limit"
+            );
+            served_model = response.model.take().or(served_model);
+            match recovery.after_cut(progress, completion) {
+                Next::Retry(limit) => {
+                    let unreported = length_recovery::report_spent(response.usage.take());
+                    spent = length_recovery::add_usage(spent, unreported);
+                    body = self.request_body(request, on_delta.is_some())?;
+                    if own_limit.is_none() {
+                        body["max_tokens"] = limit.into();
+                    }
+                    let partial = lock(&shown).clone();
+                    if !partial.trim().is_empty() {
+                        if let Some(messages) = body["messages"].as_array_mut() {
+                            messages.push(serde_json::json!({"role": "assistant", "content": partial}));
+                            messages.push(serde_json::json!({"role": "user", "content": CONTINUE_PROMPT}));
+                        }
+                    }
+                    info!(limit, continuing = !partial.trim().is_empty(), "asking again");
+                }
+                Next::GiveUp => {
+                    let usage = length_recovery::add_usage(spent, response.usage.take());
+                    return Ok(self.incomplete(&shown, &show, usage, served_model));
+                }
+            }
+        }
+    }
+
+    /// The answer recovery could not complete: what was shown and one remark.
+    fn incomplete(
+        &self,
+        shown: &std::sync::Mutex<String>,
+        show: &dyn Fn(String),
+        usage: Option<crate::TokenUsage>,
+        model: Option<String>,
+    ) -> ChatResponse {
+        let empty = lock(shown).trim().is_empty();
+        show(if empty { EMPTY_NOTICE } else { PARTIAL_NOTICE }.to_string());
+        let mut response = ChatResponse::text(std::mem::take(&mut *lock(shown)));
+        response.usage = usage;
+        response.model = model;
+        response
+    }
+
+    /// One non-streaming reply; transient failures are retried.
+    async fn request_once(
+        &self,
+        body: &serde_json::Value,
+    ) -> std::result::Result<Answer, CallError> {
         debug!(model = %self.model, "sending chat request to OpenAI-compatible API");
 
         // Retry loop with exponential backoff.
@@ -251,10 +463,10 @@ impl LlmClient for OpenAiCompatClient {
                 tokio::time::sleep(delay).await;
             }
 
-            match self.send_request(&body).await {
+            match self.send_request(body).await {
                 Ok(response) => {
                     debug!("OpenAI-compatible API request succeeded");
-                    return response.try_into_chat_response();
+                    return response.into_answer().map_err(CallError::other);
                 }
                 Err(e) if e.is_retryable() => {
                     warn!(attempt, error = %e, "transient error, will retry");
@@ -262,35 +474,24 @@ impl LlmClient for OpenAiCompatClient {
                     continue;
                 }
                 Err(e) => {
-                    return Err(e.into_core_error());
+                    return Err(CallError::fatal(e));
                 }
             }
         }
 
-        Err(last_error
-            .map(|e| e.into_core_error())
-            .unwrap_or_else(|| CoreError::Other("exhausted retries".into())))
+        Err(CallError::other(last_error.map_or_else(
+            || CoreError::Other("exhausted retries".into()),
+            ApiError::into_core_error,
+        )))
     }
 
-    async fn chat_stream(
+    /// One streamed reply; transient failures are retried until the first
+    /// text reached `on_delta`.
+    async fn stream_once(
         &self,
-        request: &ChatRequest,
-        on_delta: &(dyn Fn(String) + Send + Sync),
-    ) -> Result<ChatResponse> {
-        let mut api_request = ApiRequest::from_chat_request(
-            request,
-            &self.model,
-            self.max_tokens,
-            self.temperature,
-            self.top_p,
-        );
-        api_request.stream = Some(true);
-        let mut body = serde_json::to_value(&api_request)
-            .map_err(|e| CoreError::Other(format!("failed to serialize request: {e}")))?;
-        if let Some(ref extra) = self.extra_body {
-            merge_extra_body(&mut body, extra);
-        }
-
+        body: &serde_json::Value,
+        on_delta: DeltaSink<'_>,
+    ) -> std::result::Result<Answer, CallError> {
         debug!(model = %self.model, "sending streaming chat request to OpenAI-compatible API");
 
         // One retry loop covering both phases: establishing the connection and
@@ -311,18 +512,18 @@ impl LlmClient for OpenAiCompatClient {
             }
             attempts += 1;
 
-            let response = match self.send_stream_request(&body).await {
+            let response = match self.send_stream_request(body).await {
                 Ok(r) => r,
                 Err(e) if e.is_retryable() => {
                     warn!(attempt, error = %e, "transient error, will retry");
                     last_error = Some(e);
                     continue;
                 }
-                Err(e) => return Err(e.into_core_error()),
+                Err(e) => return Err(CallError::fatal(e)),
             };
 
             match self.read_stream(response, on_delta).await {
-                StreamOutcome::Complete(result) => return result,
+                StreamOutcome::Complete(answer) => return Ok(answer),
                 StreamOutcome::Failed { error, emitted_any } => {
                     // Retrying after deltas already reached the UI would replay
                     // the answer from the start and show it twice: `on_delta`
@@ -330,12 +531,12 @@ impl LlmClient for OpenAiCompatClient {
                     // shown. Fail instead, with the real cause.
                     if emitted_any {
                         warn!(attempt, error = %error, "stream failed after partial output, not retrying");
-                        return Err(CoreError::Other(format!(
+                        return Err(CallError::other(CoreError::Other(format!(
                             "stream interrupted after partial response: {error}"
-                        )));
+                        ))));
                     }
                     if !error.is_retryable() {
-                        return Err(error.into_core_error());
+                        return Err(CallError::fatal(error));
                     }
                     warn!(attempt, error = %error, "stream failed before any output, will retry");
                     last_error = Some(error);
@@ -344,13 +545,13 @@ impl LlmClient for OpenAiCompatClient {
             }
         }
 
-        Err(match last_error {
+        Err(CallError::other(match last_error {
             Some(e) => CoreError::Other(format!(
                 "LLM stream failed after {attempts} attempts over {:.1}s: {e}",
                 started.elapsed().as_secs_f32()
             )),
             None => CoreError::Other("exhausted retries".into()),
-        })
+        }))
     }
 }
 
@@ -425,7 +626,10 @@ impl OpenAiCompatClient {
                     // hand the user an empty answer. Retry instead;
                     // `emitted_any` is false here by construction, so nothing
                     // can be replayed.
-                    if !state.done && state.is_empty() {
+                    // An empty answer that names the output limit is a real
+                    // one: `answer` asks again with a higher limit (#813).
+                    let out_of_tokens = state.finish_reason.as_deref() == Some("length");
+                    if !state.done && state.is_empty() && !out_of_tokens {
                         warn!("stream closed without any content or a [DONE] marker");
                         return StreamOutcome::Failed {
                             error: ApiError::Network(
@@ -445,14 +649,14 @@ impl OpenAiCompatClient {
                     if let Some(note) = state.take_incomplete_stream_notice() {
                         on_delta(note);
                     }
-                    return StreamOutcome::Complete(state.into_response());
+                    return StreamOutcome::Complete(state.into_answer());
                 }
             }
             if state.done {
                 if let Some(note) = state.take_cut_off_notice() {
                     on_delta(note);
                 }
-                return StreamOutcome::Complete(state.into_response());
+                return StreamOutcome::Complete(state.into_answer());
             }
         }
     }
@@ -575,6 +779,11 @@ impl OpenAiCompatClient {
             Err(ApiError::from_http_status(status_code, body_text))
         }
     }
+}
+
+/// Lock a mutex whose data stays usable after a panic elsewhere.
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // ---------------------------------------------------------------------------
@@ -775,7 +984,19 @@ impl ApiRequest {
         temperature: Option<f32>,
         top_p: Option<f32>,
     ) -> Self {
-        let messages = req.messages.iter().map(ApiMessage::from).collect();
+        // filar's remarks in earlier answers are not the model's words (#813);
+        // an answer that was nothing else is left out.
+        let messages = req
+            .messages
+            .iter()
+            .filter(|m| {
+                m.role != MessageRole::Assistant
+                    || !m.tool_calls.is_empty()
+                    || m.content.is_empty()
+                    || !length_recovery::without_notices(&m.content).is_empty()
+            })
+            .map(ApiMessage::from)
+            .collect();
         let tools = req.tools.iter().map(ApiTool::from).collect();
         Self {
             model: model.to_string(),
@@ -835,7 +1056,11 @@ impl From<&ChatMessage> for ApiMessage {
             .collect();
         Self {
             role: msg.role.as_str(),
-            content: msg.content.clone(),
+            content: if msg.role == MessageRole::Assistant {
+                length_recovery::without_notices(&msg.content).to_string()
+            } else {
+                msg.content.clone()
+            },
             tool_calls,
             tool_call_id: msg.tool_call_id.clone(),
         }
@@ -924,6 +1149,30 @@ struct ApiUsage {
     #[serde(default)]
     #[allow(dead_code)]
     cost_details: Option<serde_json::Value>,
+    /// Kept as raw JSON: its shape differs between providers.
+    #[serde(default)]
+    completion_tokens_details: Option<serde_json::Value>,
+}
+
+impl ApiUsage {
+    fn reasoning_tokens(&self) -> Option<u64> {
+        self.completion_tokens_details
+            .as_ref()?
+            .get("reasoning_tokens")?
+            .as_u64()
+    }
+}
+
+/// Characters of reasoning in a message or delta: `reasoning_content`
+/// (DeepSeek and compatible) or `reasoning` (OpenRouter), which may both be
+/// present with the same text. Anything but a string counts as none.
+fn reasoning_chars(a: &Option<serde_json::Value>, b: &Option<serde_json::Value>) -> usize {
+    let len = |v: &Option<serde_json::Value>| {
+        v.as_ref()
+            .and_then(serde_json::Value::as_str)
+            .map_or(0, |s| s.chars().count())
+    };
+    len(a).max(len(b))
 }
 
 #[derive(Deserialize)]
@@ -939,6 +1188,10 @@ struct ApiChoiceMessage {
     role: String,
     content: Option<String>,
     tool_calls: Option<Vec<ApiToolCallResponse>>,
+    #[serde(default)]
+    reasoning_content: Option<serde_json::Value>,
+    #[serde(default)]
+    reasoning: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -954,6 +1207,23 @@ struct ApiToolCallResponseFunction {
 }
 
 impl ApiResponse {
+    /// Convert the parsed API response into an [`Answer`].
+    fn into_answer(self) -> Result<Answer> {
+        let choice = self.choices.first();
+        let length = choice.is_some_and(|c| c.finish_reason.as_deref() == Some("length"));
+        let reasoning_chars = choice.map_or(0, |c| {
+            reasoning_chars(&c.message.reasoning_content, &c.message.reasoning)
+        });
+        let reasoning_tokens = self.usage.as_ref().and_then(ApiUsage::reasoning_tokens);
+        let response = self.try_into_chat_response()?;
+        Ok(Answer {
+            cut_by_limit: length && !response.has_tool_calls(),
+            response,
+            reasoning_chars,
+            reasoning_tokens,
+        })
+    }
+
     /// Convert the parsed API response into a [`ChatResponse`].
     fn try_into_chat_response(self) -> Result<ChatResponse> {
         let choice = self
@@ -1030,23 +1300,19 @@ struct SseChoice {
     finish_reason: Option<String>,
 }
 
-/// The note appended to a text answer the provider cut off (#525).
+/// The note appended to a text answer the provider's filter cut off (#525).
 ///
-/// `length` (out of `max_tokens`) and `content_filter` end the answer
-/// mid-way; without the note it reads as a complete final answer — often
-/// one that ends at "Let me check:" with the tool call it announced lost.
-/// `None` for a normal stop, and for an answer with tool calls (a call cut
-/// off mid-arguments already comes back to the model as a parse error).
+/// Without it the text reads as a complete final answer — often one that
+/// ends at "Let me check:" with the tool call it announced lost. `None` for
+/// a normal stop, and for an answer with tool calls (a call cut off
+/// mid-arguments already comes back to the model as a parse error). An
+/// answer that ran out of `max_tokens` is completed instead (#813).
 fn cut_off_notice(finish_reason: Option<&str>, has_tool_calls: bool) -> Option<String> {
-    match finish_reason {
-        Some(reason @ ("length" | "content_filter")) if !has_tool_calls => {
-            info!(finish_reason = reason, "model answer was cut off");
-            Some(format!(
-                "\n\n[filar: the model's answer was cut off (finish_reason: {reason}) — it may be incomplete]"
-            ))
-        }
-        _ => None,
+    if finish_reason != Some("content_filter") || has_tool_calls {
+        return None;
     }
+    info!("model answer was cut off by the provider's content filter");
+    Some(FILTER_NOTICE.to_string())
 }
 
 /// A stream body that closed with some content but neither `[DONE]` nor a
@@ -1065,10 +1331,7 @@ fn incomplete_stream_notice(
         return None;
     }
     info!("LLM stream closed without a completion marker");
-    Some(
-        "\n\n[filar: the stream ended without a completion marker — the answer may be incomplete]"
-            .to_string(),
-    )
+    Some(UNMARKED_END_NOTICE.to_string())
 }
 
 /// Field name of an SSE line (`event: …` → `event`), when the left side of
@@ -1095,6 +1358,10 @@ struct SseDelta {
     content: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<SseToolCallDelta>>,
+    #[serde(default)]
+    reasoning_content: Option<serde_json::Value>,
+    #[serde(default)]
+    reasoning: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1140,6 +1407,8 @@ struct SseState {
     streamed_model: Option<String>,
     /// The last `finish_reason` the stream reported.
     finish_reason: Option<String>,
+    /// Characters of reasoning received so far, for the log (#813).
+    reasoning_chars: usize,
 }
 
 impl SseState {
@@ -1153,6 +1422,7 @@ impl SseState {
             streamed_usage: None,
             streamed_model: None,
             finish_reason: None,
+            reasoning_chars: 0,
         }
     }
 
@@ -1277,6 +1547,8 @@ impl SseState {
             if let Some(reason) = choice.finish_reason {
                 self.finish_reason = Some(reason);
             }
+            self.reasoning_chars +=
+                reasoning_chars(&choice.delta.reasoning_content, &choice.delta.reasoning);
             if let Some(content) = choice.delta.content {
                 if !content.is_empty() {
                     new_deltas.push(content.clone());
@@ -1346,7 +1618,22 @@ impl SseState {
         Some(note)
     }
 
-    fn into_response(self) -> Result<ChatResponse> {
+    /// Build the final [`Answer`] from accumulated state.
+    fn into_answer(self) -> Answer {
+        Answer {
+            cut_by_limit: self.finish_reason.as_deref() == Some("length")
+                && self.tool_calls.is_empty(),
+            reasoning_chars: self.reasoning_chars,
+            reasoning_tokens: self
+                .streamed_usage
+                .as_ref()
+                .and_then(ApiUsage::reasoning_tokens),
+            response: self.into_response(),
+        }
+    }
+
+    /// Build the [`ChatResponse`] from accumulated state.
+    fn into_response(self) -> ChatResponse {
         let mut resp = if !self.tool_calls.is_empty() {
             let calls: Vec<ToolCall> = self.tool_calls.values().map(|tc| {
                 let arguments = serde_json::from_str(&tc.arguments).unwrap_or_else(|e| {
@@ -1370,7 +1657,7 @@ impl SseState {
         if let Some(m) = self.streamed_model {
             resp = resp.with_model(m);
         }
-        Ok(resp)
+        resp
     }
 }
 
@@ -1644,7 +1931,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
         assert!(d3.is_empty());
         assert!(state.done);
 
-        let response = state.into_response().unwrap();
+        let response = state.into_response();
         assert!(!response.has_tool_calls(), "expected Text response");
         assert_eq!(response.text, "Hello world");
     }
@@ -1668,7 +1955,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
         // Done.
         state.process_chunk("data: [DONE]\n\n");
 
-        let response = state.into_response().unwrap();
+        let response = state.into_response();
         assert!(response.has_tool_calls(), "expected ToolCalls response");
         let calls = &response.tool_calls;
         assert_eq!(calls.len(), 1);
@@ -1689,7 +1976,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
         );
         state.process_chunk("data: [DONE]\n\n");
 
-        let response = state.into_response().unwrap();
+        let response = state.into_response();
         assert!(response.has_tool_calls(), "expected ToolCalls response");
         let calls = &response.tool_calls;
         assert_eq!(calls.len(), 2);
@@ -1699,8 +1986,8 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
         assert_eq!(calls[1].name, "list_dir");
     }
 
-    /// A text answer cut off by `max_tokens` says so instead of reading as a
-    /// complete final answer (#525).
+    /// A text answer cut off by the provider's filter says so instead of
+    /// reading as a complete final answer (#525).
     #[test]
     fn sse_cut_off_text_answer_gets_a_notice() {
         let mut state = SseState::new();
@@ -1708,13 +1995,13 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
             "data: {\"choices\":[{\"delta\":{\"content\":\"Let me check the logs:\"}}]}\n\n",
         );
         state
-            .process_chunk("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n");
+            .process_chunk("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n");
         state.process_chunk("data: [DONE]\n\n");
         let note = state
             .take_cut_off_notice()
             .expect("a cut-off answer is flagged");
-        assert!(note.contains("finish_reason: length"), "{note}");
-        let response = state.into_response().unwrap();
+        assert!(note.contains("finish_reason: content_filter"), "{note}");
+        let response = state.into_response();
         assert!(response.text.starts_with("Let me check the logs:"));
         assert!(response.text.ends_with(&note));
     }
@@ -1745,7 +2032,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
             .take_incomplete_stream_notice()
             .expect("a body that just closed is flagged");
         assert!(note.contains("without a completion marker"), "{note}");
-        let response = state.into_response().unwrap();
+        let response = state.into_response();
         assert!(response.text.starts_with("переза"));
         assert!(response.text.ends_with(&note));
     }
@@ -1780,7 +2067,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
         let note = state
             .take_incomplete_stream_notice()
             .expect("a tool-call fragment is flagged");
-        let response = state.into_response().unwrap();
+        let response = state.into_response();
         assert!(response.has_tool_calls());
         assert!(response.text.ends_with(&note));
     }
@@ -1798,7 +2085,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
                  data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
             );
             assert_eq!(&deltas, &["hi".to_string()]);
-            assert_eq!(state.into_response().unwrap().text, "hi");
+            assert_eq!(state.into_response().text, "hi");
         });
         let skips = logs.matches("skipping an SSE line").count();
         assert_eq!(
@@ -1849,7 +2136,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
         state.process_chunk("data: [DONE]\n\n");
 
         // Final response has tool_calls (tool_calls take precedence).
-        let response = state.into_response().unwrap();
+        let response = state.into_response();
         assert!(response.has_tool_calls(), "expected ToolCalls response");
         let calls = &response.tool_calls;
         assert_eq!(calls.len(), 1);
@@ -1861,7 +2148,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
     #[test]
     fn sse_parse_empty_stream() {
         let state = SseState::new();
-        let response = state.into_response().unwrap();
+        let response = state.into_response();
         assert!(!response.has_tool_calls(), "expected Text response");
         assert!(response.text.is_empty());
     }
@@ -1889,7 +2176,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
         let mut state = SseState::new();
         state.process_chunk("data: not-json\n\n");
         state.process_chunk("data: [DONE]\n\n");
-        let response = state.into_response().unwrap();
+        let response = state.into_response();
         assert!(!response.has_tool_calls(), "expected Text response");
         assert!(response.text.is_empty());
     }
@@ -1902,7 +2189,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
         let d1 = state.process_chunk("data: {\"choices\":[{\"delta\":{\"content\":\"Hi");
         assert!(d1.is_empty(), "no complete line yet");
         state.process_chunk("\"}}]}\n\n");
-        let response = state.into_response().unwrap();
+        let response = state.into_response();
         assert!(!response.has_tool_calls(), "expected Text response");
         assert_eq!(response.text, "Hi");
     }
@@ -1925,7 +2212,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
         // flush should process the remaining buffer.
         let d3 = state.flush();
         assert_eq!(&d3, &["end".to_string()]);
-        let response = state.into_response().unwrap();
+        let response = state.into_response();
         assert!(!response.has_tool_calls(), "expected Text response");
         assert_eq!(response.text, "Helloend");
     }
@@ -1943,7 +2230,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
         let deltas = state.flush();
         assert!(deltas.is_empty(), "[DONE] produces no text deltas");
         assert!(state.done, "flush should set done flag");
-        let response = state.into_response().unwrap();
+        let response = state.into_response();
         assert!(!response.has_tool_calls(), "expected Text response");
         assert_eq!(response.text, "ok");
     }
@@ -1954,7 +2241,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
         let mut state = SseState::new();
         let deltas = state.flush();
         assert!(deltas.is_empty());
-        let response = state.into_response().unwrap();
+        let response = state.into_response();
         assert!(!response.has_tool_calls(), "expected Text response");
         assert!(response.text.is_empty());
     }
@@ -1992,7 +2279,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
         }
 
         assert_eq!(&collected_deltas, &["end".to_string()]);
-        let response = state.into_response().unwrap();
+        let response = state.into_response();
         assert!(!response.has_tool_calls(), "expected Text response");
         assert_eq!(response.text, "end");
     }
@@ -2008,7 +2295,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
         assert_eq!(&d, &["hi".to_string()]);
         state.process_chunk("data:[DONE]\n\n");
         assert!(state.done);
-        let response = state.into_response().unwrap();
+        let response = state.into_response();
         assert_eq!(response.text, "hi");
     }
 
@@ -2022,7 +2309,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
         assert!(d1.is_empty(), "the payload is not complete JSON yet");
         let d2 = state.process_chunk("data: {\"content\":\"hi\"}}]}\n\n");
         assert_eq!(&d2, &["hi".to_string()]);
-        let response = state.into_response().unwrap();
+        let response = state.into_response();
         assert_eq!(response.text, "hi");
     }
 
@@ -2037,7 +2324,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
         assert_eq!(&d1, &["ok".to_string()]);
         let d2 = state.flush();
         assert!(d2.is_empty(), "the truncated tail never becomes text");
-        let response = state.into_response().unwrap();
+        let response = state.into_response();
         assert_eq!(response.text, "ok");
     }
 
@@ -2052,7 +2339,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
         );
         assert_eq!(&d, &["ok".to_string(), "tail".to_string()]);
         assert!(state.done);
-        let response = state.into_response().unwrap();
+        let response = state.into_response();
         assert_eq!(response.text, "oktail");
     }
 
@@ -2224,7 +2511,7 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
         let mut state = SseState::new();
         state.process_chunk("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"model\":\"cohere/command-r\"}\n");
         state.process_chunk("data: [DONE]\n");
-        let resp = state.into_response().unwrap();
+        let resp = state.into_response();
         assert_eq!(resp.model.as_deref(), Some("cohere/command-r"));
     }
 
@@ -2825,6 +3112,9 @@ data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}
         );
     }
 }
+
+#[cfg(test)]
+mod length_tests;
 
 #[cfg(test)]
 mod context_overflow_tests {

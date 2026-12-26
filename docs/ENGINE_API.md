@@ -1832,6 +1832,20 @@ ignored with a `warn!` log and cannot be overridden via `extra_body`. All
 other keys (including `max_tokens`, `temperature`, `top_p`) are inserted or
 overridden.
 
+### Answers cut off by the output limit
+
+`OpenAiCompatClient` completes an answer that ended with
+`finish_reason: length` itself (#813) with up to three more requests per call
+(a refused one counts; retries of transient network errors are apart, as
+before). Each raises `max_tokens` ×4, up to 32768, and asks the same question
+again if the answer is empty, or for the rest of a partial one. `on_delta` still receives every part once, and the
+`LlmClient` signatures are unchanged. A single call may therefore cost several
+requests: `ChatResponse::usage` is their sum, while an `Agent` emits one
+`AgentEvent::TokenUsage` per request, the last one last. To keep the limit
+fixed, set `max_tokens` (or `max_completion_tokens`) in `extra_body`. If the
+answer still does not fit, its text ends with one `[filar: …]` remark; such
+remarks are removed from the history before it is sent to the model.
+
 ### Config example
 
 ```toml
