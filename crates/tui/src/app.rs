@@ -8072,6 +8072,17 @@ impl App {
                     .fleet_view
                     .as_ref()
                     .is_some_and(|current| current.operation > view.operation);
+                // A new operation's result is shown even if the previous one
+                // was closed (#811); an update of the same one is not.
+                let new_operation = self
+                    .active_session()
+                    .fleet_view
+                    .as_ref()
+                    .is_none_or(|current| current.operation < view.operation);
+                if new_operation {
+                    self.side_panel
+                        .restore(crate::side_panel::PanelContent::FleetSummary);
+                }
                 if !stale {
                     // A configuration comparison (#718) puts its diff in the
                     // feed too: it is the result the person asked for, and
@@ -9369,7 +9380,7 @@ impl App {
         // as `Char('j')` + CONTROL; accept a literal `'\n'` too in case a
         // console hands the control character through unmapped.
         if ctrl && matches!(key.code, KeyCode::Char('j' | 'о' | '\n')) {
-            self.side_panel.toggle();
+            self.side_panel.toggle(self.panel_content());
             return true;
         }
         if !self.side_panel.open {
@@ -9392,7 +9403,7 @@ impl App {
         }
         let rows = self.panel_rows();
         match key.code {
-            KeyCode::Esc => self.side_panel.close(),
+            KeyCode::Esc => self.side_panel.close(self.panel_content()),
             // Expand / collapse the selected group of the fleet summary
             // (#438). Only there: in the operations tree these keys are not
             // the panel's and fall through to the input line.
@@ -11159,6 +11170,66 @@ mod tests {
         assert!(app.side_panel.open);
         app.handle_key(ctrl_key('j'));
         assert!(!app.side_panel.open);
+    }
+
+    /// #811: what is on screen, not only the focus flag.
+    #[test]
+    fn a_closed_jobs_panel_leaves_a_wide_screen_until_ctrl_j() {
+        use crossterm::event::KeyCode;
+        use filar_agent::background::JobState;
+        use ratatui::{backend::TestBackend, Terminal};
+        let shown = |app: &mut App, width: u16| {
+            let mut term = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            term.draw(|f| crate::ui::render(f, app)).unwrap();
+            let buf = term.backend().buffer();
+            let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+            text.contains("operations")
+        };
+        for width in [80, 160] {
+            for close in [key_event(KeyCode::Esc), ctrl_key('j')] {
+                let mut app = App::new("local".into(), CommandConfirmMode::Always);
+                app.refresh_operations_with(|_| vec![job("job-1", JobState::Running)]);
+                assert_eq!(shown(&mut app, width), width == 160);
+                app.handle_key(ctrl_key('j'));
+                assert!(shown(&mut app, width));
+                app.handle_key(close);
+                assert!(!shown(&mut app, width), "{width}: closed");
+                // Neither a finished job nor a new one brings it back.
+                app.refresh_operations_with(|_| {
+                    vec![
+                        job("job-1", JobState::Done { exit_code: 0 }),
+                        job("job-2", JobState::Running),
+                    ]
+                });
+                assert!(!shown(&mut app, width), "{width}: came back by itself");
+                app.handle_key(ctrl_key('j'));
+                assert!(shown(&mut app, width) && app.side_panel.open);
+            }
+        }
+    }
+
+    /// #811: a closed fleet summary returns with a new operation, not with
+    /// an update of the same one.
+    #[test]
+    fn a_new_fleet_operation_shows_its_summary_again() {
+        use crossterm::event::KeyCode;
+        let old = test_fleet_view();
+        let new = test_fleet_view();
+        assert!(new.operation > old.operation, "ids grow");
+        let mut app = test_fleet_app(old.clone());
+        let sid = app.active_session().id;
+        let shown = |app: &App| {
+            app.side_panel
+                .visible(160, app.panel_content(), app.panel_has_content())
+        };
+        app.handle_key(ctrl_key('j'));
+        app.handle_key(key_event(KeyCode::Esc));
+        assert!(!shown(&app));
+        app.handle_agent_event(TuiEvent::FleetSummary { session_id: sid, view: old });
+        assert!(!shown(&app), "the same operation");
+        app.handle_agent_event(TuiEvent::FleetSummary { session_id: sid, view: new });
+        assert!(shown(&app), "a new operation");
+        assert!(!app.side_panel.open, "without taking the keys");
     }
 
     #[test]

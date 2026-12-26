@@ -33,10 +33,14 @@ fn render_side_panel_with_glyphs(f: &mut Frame, app: &App, area: Rect, glyphs: &
         app.theme.muted()
     };
     let content = app.panel_content();
-    let title = match content {
-        PanelContent::Operations => " operations ",
-        PanelContent::FleetSummary => " fleet summary ",
+    let name = match content {
+        PanelContent::Operations => "operations",
+        PanelContent::FleetSummary => "fleet summary",
     };
+    // Esc is the panel's only while it has the focus: name the key that
+    // works right now (#811).
+    let key = if focused { "Esc close" } else { "^J focus" };
+    let title = format!(" {name} {} {key} ", glyphs.middle_dot);
     let block = Block::default()
         .borders(Borders::LEFT)
         .border_style(border)

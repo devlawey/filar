@@ -355,12 +355,16 @@ fn render_overlays(f: &mut Frame, app: &mut App, area: Rect, view: View) {
 /// Split the feed area for the side panel (#431).
 ///
 /// Returns the feed rectangle and, when the panel is visible, the panel's.
-/// On a wide terminal the panel docks: the feed narrows to make room. On a
+/// On a wide terminal the panel docks: the feed narrows to make room, until
+/// the panel is closed (#811). On a
 /// narrow one the feed keeps its full width and the panel is a drawer drawn
 /// over its right edge, only while opened with `^J`.
 fn side_panel_layout(app: &App, feed: Rect, term_width: u16) -> (Rect, Option<Rect>) {
     use crate::side_panel::{docks, PanelContent, FLEET_PANEL_WIDTH, SIDE_PANEL_WIDTH};
-    if !app.side_panel.visible(term_width, app.panel_has_content()) {
+    if !app
+        .side_panel
+        .visible(term_width, app.panel_content(), app.panel_has_content())
+    {
         return (feed, None);
     }
     let fleet = app.panel_content() == PanelContent::FleetSummary;
@@ -549,7 +553,7 @@ mod tests {
         let (chat, panel) = side_panel_layout(&app, feed, 80);
         assert_eq!(chat, feed);
         assert!(panel.is_none());
-        app.side_panel.toggle();
+        app.side_panel.toggle(app.panel_content());
         let (chat, panel) = side_panel_layout(&app, feed, 80);
         assert_eq!(chat, feed, "drawer overlays, the feed is not reflowed");
         let panel = panel.expect("drawer");
@@ -564,7 +568,7 @@ mod tests {
             docked.expect("docked").width,
             crate::side_panel::FLEET_PANEL_WIDTH
         );
-        app.side_panel.toggle();
+        app.side_panel.toggle(app.panel_content());
         let (_, drawer) = side_panel_layout(&app, Rect::new(0, 2, 80, 20), 80);
         assert_eq!(
             drawer.expect("drawer").width,

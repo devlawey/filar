@@ -11,6 +11,10 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ## [Unreleased]
 
+### Fixed
+
+- The background-jobs panel (Ctrl+J) can be closed on a wide terminal: Esc or a second Ctrl+J hides it at any width and it stays hidden until the next Ctrl+J; a new fleet operation shows its summary again, and the panel's title names the key that works ([#811](https://github.com/devlawey/filar/issues/811)).
+
 ## [3.8.0] - 2026-12-25
 
 ### Added
