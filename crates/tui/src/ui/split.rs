@@ -10,6 +10,9 @@ use crate::app::{App, SessionId};
 /// Rows of a pane that are not the feed or the input: the status bar and two
 /// separators.
 pub(crate) const PANE_CHROME_ROWS: u16 = 3;
+/// Fewest feed rows in the focused pane when the terminal has room for it
+/// alone: the rest of the rows let a long input stay whole.
+pub(crate) const ALONE_MIN_FEED_ROWS: u16 = 4;
 /// Rows of a pane that are not its terminal (Ctrl+T): the status bar and the
 /// line under it.
 const PANE_TERMINAL_CHROME_ROWS: u16 = 2;
@@ -279,6 +282,16 @@ mod tests {
         assert!(app.split.is_some(), "the split is kept");
         let buf = draw(&mut app, 120, 24);
         assert!(text(&buf, Rect::new(0, 0, 120, 24)).contains("Connected to: alpha"));
+    }
+
+    /// #814 review: the pane left alone keeps the input height it had.
+    #[test]
+    fn a_long_input_stays_whole_in_a_pane_left_alone() {
+        let mut app = split_app(SplitOrientation::Vertical);
+        app.input = "x".repeat(250);
+        draw(&mut app, 60, 15);
+        assert_eq!(app.input_area.height, 5);
+        assert_eq!(app.chat_area.height, ALONE_MIN_FEED_ROWS);
     }
 
     #[test]

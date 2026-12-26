@@ -209,8 +209,11 @@ fn render_session(f: &mut Frame, app: &mut App, area: Rect, view: View) {
 
     let split = view != View::Full;
     let (min_feed, max_input) = if split {
-        let min_feed = split::PANE_MIN_FEED_ROWS;
-        let chrome = split::PANE_CHROME_ROWS + if view.has_help_bar() { 2 } else { 0 };
+        let (min_feed, chrome) = if view.has_help_bar() {
+            (split::ALONE_MIN_FEED_ROWS, split::PANE_CHROME_ROWS + 2)
+        } else {
+            (split::PANE_MIN_FEED_ROWS, split::PANE_CHROME_ROWS)
+        };
         let room = area.height.saturating_sub(chrome + min_feed);
         (min_feed, MAX_INPUT_LINES.min(room).max(1))
     } else {
