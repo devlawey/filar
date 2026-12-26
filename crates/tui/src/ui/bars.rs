@@ -952,6 +952,13 @@ pub(crate) fn render_separator(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(paragraph, area);
 }
 
+/// Forget the active session's help bar: its pane has none of its own
+/// (#814), so no click may land on where one used to be.
+pub(crate) fn clear_help_bar(app: &mut App) {
+    app.help_bar_area = Rect::default();
+    app.helpbar_zones.clear();
+}
+
 /// Render the help bar (bottom line).
 ///
 /// Keys in `fg_dim`, descriptions in `fg_muted`, separated by three spaces.
@@ -968,7 +975,7 @@ pub(crate) fn render_help_bar(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         help_items(app.mode)
     };
-    // The way to the other pane (#731), first: the bar is cut in a pane.
+    // The way to the other pane (#731), first: a long bar is cut on the right.
     if app.visible_panes().is_some() {
         items.insert(
             0,

@@ -104,6 +104,16 @@ enum View {
     Focused,
     /// The other pane: no app-wide overlays, side panel or cursor.
     Unfocused,
+    /// The focused pane by itself: the terminal is too small for two.
+    Alone,
+}
+
+impl View {
+    /// Whether the area has its own help bar: two visible panes share one
+    /// below them (#814).
+    fn has_help_bar(self) -> bool {
+        matches!(self, View::Full | View::Alone)
+    }
 }
 
 /// Render the entire UI.
@@ -123,6 +133,8 @@ pub fn render(f: &mut Frame, app: &mut App) {
             first,
             divider,
             second,
+            rule,
+            hints,
         } => {
             render_divider(f, app, divider, split.orientation);
             let (own, other, other_sid) = match split.focus {
@@ -138,6 +150,9 @@ pub fn render(f: &mut Frame, app: &mut App) {
                 app.sync_confirm_mode();
             }
             render_session(f, app, own, View::Focused);
+            // One help bar, for the pane with the keys (#814).
+            bars::render_separator(f, app, rule);
+            bars::render_help_bar(f, app, hints);
         }
         split::SplitLayout::TooSmall { notice, pane } => {
             let (w, h) = split::min_split_size(split.orientation, tab_bar);
@@ -155,7 +170,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
                 app.theme.warning_fg(),
             );
             f.render_widget(Paragraph::new(line), notice);
-            render_session(f, app, pane, View::Focused);
+            render_session(f, app, pane, View::Alone);
         }
     }
 }
@@ -178,7 +193,7 @@ fn render_divider(f: &mut Frame, app: &App, area: Rect, orientation: SplitOrient
 
 /// The line under the status bar; in a split it marks the focused pane.
 fn render_top_line(f: &mut Frame, app: &App, area: Rect, view: View) {
-    if view == View::Focused {
+    if matches!(view, View::Focused | View::Alone) {
         bars::render_focus_line(f, app, area);
     } else {
         bars::render_separator(f, app, area);
@@ -195,7 +210,8 @@ fn render_session(f: &mut Frame, app: &mut App, area: Rect, view: View) {
     let split = view != View::Full;
     let (min_feed, max_input) = if split {
         let min_feed = split::PANE_MIN_FEED_ROWS;
-        let room = area.height.saturating_sub(split::PANE_CHROME_ROWS + min_feed);
+        let chrome = split::PANE_CHROME_ROWS + if view.has_help_bar() { 2 } else { 0 };
+        let room = area.height.saturating_sub(chrome + min_feed);
         (min_feed, MAX_INPUT_LINES.min(room).max(1))
     } else {
         (8, MAX_INPUT_LINES)
@@ -214,9 +230,13 @@ fn render_session(f: &mut Frame, app: &mut App, area: Rect, view: View) {
         Constraint::Min(min_feed),     // chat history
         Constraint::Length(1),         // separator
         Constraint::Length(in_height), // input
-        Constraint::Length(1),         // separator
-        Constraint::Length(1),         // help bar
     ]);
+    if view.has_help_bar() {
+        constraints.extend_from_slice(&[
+            Constraint::Length(1), // separator
+            Constraint::Length(1), // help bar
+        ]);
+    }
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -240,8 +260,12 @@ fn render_session(f: &mut Frame, app: &mut App, area: Rect, view: View) {
     bars::render_separator(f, app, chunks[idx + 3]);
     let cursor = view != View::Unfocused;
     input::render_input_area(f, app, chunks[idx + 4], cursor);
-    bars::render_separator(f, app, chunks[idx + 5]);
-    bars::render_help_bar(f, app, chunks[idx + 6]);
+    if view.has_help_bar() {
+        bars::render_separator(f, app, chunks[idx + 5]);
+        bars::render_help_bar(f, app, chunks[idx + 6]);
+    } else {
+        bars::clear_help_bar(app);
+    }
 
     // Side panel (#431): docked beside the feed, or a drawer over it.
     if let Some(rect) = panel_rect {
@@ -249,11 +273,11 @@ fn render_session(f: &mut Frame, app: &mut App, area: Rect, view: View) {
     }
 
     // Render confirmation modal on top of chat if in Confirming mode. A pane
-    // may be low: there it gets everything between the status and help bars'
-    // separators, the idle input line included.
+    // may be low: there it gets everything under the status bar's separator,
+    // the idle input line included.
     if app.mode == AppMode::Confirming {
         let modal = if split {
-            app.chat_area.union(chunks[idx + 5])
+            app.chat_area.union(chunks[(idx + 5).min(chunks.len() - 1)])
         } else {
             app.chat_area
         };
@@ -393,15 +417,20 @@ fn side_panel_layout(app: &App, feed: Rect, term_width: u16) -> (Rect, Option<Re
 
 /// Render the interactive terminal mode.
 fn render_interactive(f: &mut Frame, app: &mut App, area: Rect, view: View) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // status bar
-            Constraint::Length(1), // separator
-            Constraint::Min(1),    // terminal grid
+    let mut constraints = vec![
+        Constraint::Length(1), // status bar
+        Constraint::Length(1), // separator
+        Constraint::Min(1),    // terminal grid
+    ];
+    if view.has_help_bar() {
+        constraints.extend_from_slice(&[
             Constraint::Length(1), // separator
             Constraint::Length(1), // help bar
-        ])
+        ]);
+    }
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
         .split(area);
 
     bars::render_status_bar(f, app, chunks[0]);
@@ -450,8 +479,12 @@ fn render_interactive(f: &mut Frame, app: &mut App, area: Rect, view: View) {
         f.render_widget(paragraph, chunks[2]);
     }
 
-    bars::render_separator(f, app, chunks[3]);
-    bars::render_help_bar(f, app, chunks[4]);
+    if view.has_help_bar() {
+        bars::render_separator(f, app, chunks[3]);
+        bars::render_help_bar(f, app, chunks[4]);
+    } else {
+        bars::clear_help_bar(app);
+    }
 
     render_overlays(f, app, area, view);
 }
