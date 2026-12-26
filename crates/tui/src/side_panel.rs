@@ -7,8 +7,9 @@
 //! fleet summary (#438) plugs in as another [`PanelContent`] variant.
 //!
 //! Layout rule: on a terminal at least [`SIDE_PANEL_MIN_TOTAL_WIDTH`] columns
-//! wide the panel is permanent — docked next to the feed whenever it has
-//! something to show, so jobs can be watched while working. Below the
+//! wide the panel is docked next to the feed whenever it has something to
+//! show, so jobs can be watched while working — until the user closes it
+//! (#811): then it stays away until `^J`. Below the
 //! threshold it would squeeze the feed, so it becomes a drawer that slides
 //! out over the feed on `^J` and back on `Esc`.
 
@@ -103,6 +104,9 @@ pub struct SidePanel {
     /// Opened with `^J`: the panel has keyboard focus, and on a narrow
     /// terminal it is slid out over the feed.
     pub open: bool,
+    /// Contents the user closed (#811): not docked again until `^J`, however
+    /// much they still have to show.
+    dismissed: Vec<PanelContent>,
     /// Selected tree row.
     pub selected: usize,
     /// Fleet-summary groups shown in full rather than as one clamped line
@@ -115,15 +119,29 @@ pub struct SidePanel {
 }
 
 impl SidePanel {
-    /// `^J`: open (focus) the panel, or close it if already open.
-    pub fn toggle(&mut self) {
-        self.open = !self.open;
+    /// `^J`: open (focus) the panel showing `content`, or close it if
+    /// already open.
+    pub fn toggle(&mut self, content: PanelContent) {
+        if !self.close(content) {
+            self.open = true;
+            self.restore(content);
+        }
     }
 
-    /// `Esc`: close the panel. Returns whether anything changed, so the
-    /// caller can let `Esc` fall through when the panel was not open.
-    pub fn close(&mut self) -> bool {
-        std::mem::replace(&mut self.open, false)
+    /// `Esc`: close the panel showing `content` and keep it off the screen,
+    /// docked or not (#811). Returns whether anything changed, so the caller
+    /// can let `Esc` fall through when the panel was not open.
+    pub fn close(&mut self, content: PanelContent) -> bool {
+        let was_open = std::mem::replace(&mut self.open, false);
+        if was_open && !self.dismissed.contains(&content) {
+            self.dismissed.push(content);
+        }
+        was_open
+    }
+
+    /// Let `content` dock again after it was closed (#811).
+    pub fn restore(&mut self, content: PanelContent) {
+        self.dismissed.retain(|c| *c != content);
     }
 
     /// Move the selection by `delta` rows within `rows` rows.
@@ -150,13 +168,9 @@ impl SidePanel {
     }
 
     /// Whether the panel is drawn on a terminal `width` columns wide,
-    /// given whether it has anything to show.
-    pub fn visible(&self, width: u16, has_content: bool) -> bool {
-        if docks(width) {
-            self.open || has_content
-        } else {
-            self.open
-        }
+    /// given what it would show and whether there is any of it.
+    pub fn visible(&self, width: u16, content: PanelContent, has_content: bool) -> bool {
+        self.open || (docks(width) && has_content && !self.dismissed.contains(&content))
     }
 }
 
@@ -208,16 +222,38 @@ mod tests {
 
     #[test]
     fn docked_on_wide_drawer_on_narrow() {
+        let ops = PanelContent::Operations;
         let mut p = SidePanel::default();
-        assert!(p.visible(160, true), "wide + content: permanent");
-        assert!(!p.visible(160, false), "wide + nothing to show: no space taken");
-        assert!(!p.visible(80, true), "80 columns: the feed keeps its width");
-        p.toggle();
-        assert!(p.visible(80, true), "^J slides the drawer out");
-        assert!(p.visible(160, false), "^J shows the panel even when empty");
-        assert!(p.close());
-        assert!(!p.visible(80, true));
-        assert!(!p.close(), "second Esc is not the panel's");
+        assert!(p.visible(160, ops, true), "wide + content: docked");
+        assert!(!p.visible(160, ops, false), "wide + nothing to show: no space taken");
+        assert!(!p.visible(80, ops, true), "80 columns: the feed keeps its width");
+        p.toggle(ops);
+        assert!(p.visible(80, ops, true), "^J slides the drawer out");
+        assert!(p.visible(160, ops, false), "^J shows the panel even when empty");
+        assert!(p.close(ops));
+        assert!(!p.visible(80, ops, true));
+        assert!(!p.close(ops), "second Esc is not the panel's");
+    }
+
+    /// #811: closing hides a docked panel too, and only what was closed.
+    #[test]
+    fn a_closed_panel_stays_hidden_until_reopened() {
+        let (ops, fleet) = (PanelContent::Operations, PanelContent::FleetSummary);
+        let mut p = SidePanel::default();
+        assert!(!p.close(ops), "no focus: Esc is not the panel's");
+        assert!(p.visible(160, ops, true), "and hides nothing");
+        for by_esc in [true, false] {
+            p.toggle(ops);
+            if by_esc {
+                p.close(ops);
+            } else {
+                p.toggle(ops);
+            }
+            assert!(!p.visible(160, ops, true));
+            assert!(p.visible(160, fleet, true), "the other content is not affected");
+        }
+        p.toggle(ops);
+        assert!(p.visible(160, ops, true));
     }
 
     #[test]
