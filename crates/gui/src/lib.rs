@@ -4267,8 +4267,9 @@ impl LauncherApp {
             }
             ui.horizontal(|ui| { ui.label("Temp:"); ui.text_edit_singleline(&mut p.temperature); });
             ui.horizontal(|ui| {
-                let explain = "Upper bound on the length of a single reply, in tokens. \
-                     Raise it if long answers are being cut off. Empty = the \
+                let explain = "Upper bound on the length of a single reply, in tokens, \
+                     reasoning included. A reply that hits it is retried with \
+                     more; for reasoning models set 16384 or higher. Empty = the \
                      default shown in grey.";
                 ui.label("Max tokens:").on_hover_text(explain);
                 ui.add(example_field(

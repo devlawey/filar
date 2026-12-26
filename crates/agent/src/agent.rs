@@ -16,6 +16,7 @@ use tracing::{info, warn};
 
 use filar_core::{CommandConfirmMode, CoreError, Result, SecretProvider};
 use filar_transport::{CommandExecutor, SecretSubstitutingExecutor};
+use crate::length_recovery;
 use crate::sql_gate::SqlTarget;
 
 use crate::{
@@ -1622,7 +1623,8 @@ impl Agent {
 
             // Use streaming if either callback is set, otherwise fall back to non-streaming.
             // Both on_text_delta and event_sink can fire simultaneously.
-            let response = if self.on_text_delta.is_some() || self.event_sink.is_some() {
+            let (response, spent) = length_recovery::with_spent_usage(async {
+            if self.on_text_delta.is_some() || self.event_sink.is_some() {
                 let cb = self.on_text_delta.clone();
                 let sink = self.event_sink.clone();
                 let callback = move |delta: String| {
@@ -1633,10 +1635,14 @@ impl Agent {
                         sink(AgentEvent::TextDelta(delta));
                     }
                 };
-                with_cancellation(self.cancellation.as_ref(), self.llm.chat_stream(&request, &callback)).await?
+                with_cancellation(self.cancellation.as_ref(), self.llm.chat_stream(&request, &callback)).await
             } else {
-                with_cancellation(self.cancellation.as_ref(), self.llm.chat(&request)).await?
-            };
+                with_cancellation(self.cancellation.as_ref(), self.llm.chat(&request)).await
+            }
+            })
+            .await;
+            self.emit_spent_usage(spent);
+            let response = response?;
 
             // Emit token usage if the provider reported it.
             if let Some(ref u) = response.usage {
@@ -1783,6 +1789,21 @@ impl Agent {
             .await
     }
 
+    /// Report the requests behind an answer that the output limit cut off
+    /// (#813), before the usage of the last one: the context size is read
+    /// from the latest report.
+    fn emit_spent_usage(&self, spent: Vec<crate::TokenUsage>) {
+        for u in spent {
+            self.emit(AgentEvent::TokenUsage {
+                tokens_in: u.prompt_tokens.unwrap_or(0),
+                tokens_out: u.completion_tokens.unwrap_or(0),
+                cost: u.cost,
+                model: None,
+                arbiter: false,
+            });
+        }
+    }
+
     /// End a turn the agent did not finish on its own (#753): emit the
     /// one-line [`AgentEvent::LoopStopped`], then make one more request with
     /// no tools so the model reports what it did and what failed. That text
@@ -1800,7 +1821,8 @@ impl Agent {
             messages: messages.clone(),
             tools: Vec::new(),
         };
-        let response = if self.on_text_delta.is_some() || self.event_sink.is_some() {
+        let (response, spent) = length_recovery::with_spent_usage(async {
+        if self.on_text_delta.is_some() || self.event_sink.is_some() {
             let cb = self.on_text_delta.clone();
             let sink = self.event_sink.clone();
             let callback = move |delta: String| {
@@ -1814,7 +1836,10 @@ impl Agent {
             with_cancellation(self.cancellation.as_ref(), self.llm.chat_stream(&request, &callback)).await
         } else {
             with_cancellation(self.cancellation.as_ref(), self.llm.chat(&request)).await
-        };
+        }
+        })
+        .await;
+        self.emit_spent_usage(spent);
         match response {
             Ok(response) => {
                 if let Some(ref u) = response.usage {

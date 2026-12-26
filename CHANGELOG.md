@@ -15,6 +15,7 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 - The background-jobs panel (Ctrl+J) can be closed on a wide terminal: Esc or a second Ctrl+J hides it at any width and it stays hidden until the next Ctrl+J; a new fleet operation docks its summary again (120+ columns), and the panel's title names the key that works ([#811](https://github.com/devlawey/filar/issues/811)).
 - The session list (F3) shows up to two rows of each conversation, uses the width of the terminal, never cuts a row silently, and marks the selected session with a cursor the Windows console can draw instead of a boxed question mark ([#812](https://github.com/devlawey/filar/issues/812)).
+- An answer cut off by the output limit (`finish_reason: length`) is completed in the background instead of ending with a remark: up to three more requests, with a higher `max_tokens` when nothing was written yet, or for the rest of a partial answer, which is joined without repeats. A reasoning model could spend the whole limit on reasoning and return an empty answer. Every request is counted in the session's tokens and cost, and filar's own remarks are no longer sent back to the model ([#813](https://github.com/devlawey/filar/issues/813)).
 
 ## [3.8.0] - 2026-12-25
 
