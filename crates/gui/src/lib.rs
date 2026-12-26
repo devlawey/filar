@@ -3334,6 +3334,17 @@ fn fill_profile_from_meta(p: &mut LlmProfileData, meta: &SessionMeta) {
     }
 }
 
+/// A session preview cut for the launcher's one-row list: the stored one is
+/// long enough for the two rows of the TUI's `F3` window (#812).
+fn short_preview(preview: &str) -> String {
+    const MAX_CHARS: usize = 65;
+    if preview.chars().count() <= MAX_CHARS {
+        return preview.to_string();
+    }
+    let cut: String = preview.chars().take(MAX_CHARS).collect();
+    format!("{}…", cut.trim_end())
+}
+
 impl LauncherApp {
     fn render_session_list(&mut self, ui: &mut egui::Ui) {
         ui.label("Recent sessions:");
@@ -3365,7 +3376,10 @@ impl LauncherApp {
                         .unwrap_or_default();
                     let text = format!(
                         "  {} | {} | {} | {}",
-                        session.timestamp, host, model, session.preview
+                        session.timestamp,
+                        host,
+                        model,
+                        short_preview(&session.preview)
                     );
                     if ui.selectable_label(selected, &text).clicked() {
                         clicked = Some(i);
@@ -6815,6 +6829,14 @@ mod tests {
         let json = serde_json::to_string(&stored).unwrap();
         let loaded: filar_core::LlmProfile = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded.compact_at_tokens, 120_000);
+    }
+
+    #[test]
+    fn a_long_preview_is_cut_for_the_session_list() {
+        assert_eq!(short_preview("You: hi"), "You: hi");
+        let cut = short_preview(&format!("You: {}", "ж".repeat(400)));
+        assert_eq!(cut.chars().count(), 66);
+        assert!(cut.ends_with('…'));
     }
 
     #[test]
