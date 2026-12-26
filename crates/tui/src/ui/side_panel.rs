@@ -515,7 +515,7 @@ fn one_line(s: &str) -> String {
 }
 
 /// Truncate `s` to `width` display columns, marking the cut with `…`.
-fn fit(s: &str, width: usize) -> String {
+pub(super) fn fit(s: &str, width: usize) -> String {
     if s.width() <= width {
         return s.to_string();
     }

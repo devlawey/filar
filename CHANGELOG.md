@@ -14,6 +14,7 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 ### Fixed
 
 - The background-jobs panel (Ctrl+J) can be closed on a wide terminal: Esc or a second Ctrl+J hides it at any width and it stays hidden until the next Ctrl+J; a new fleet operation docks its summary again (120+ columns), and the panel's title names the key that works ([#811](https://github.com/devlawey/filar/issues/811)).
+- The session list (F3) shows up to two rows of each conversation, uses the width of the terminal, never cuts a row silently, and marks the selected session with a cursor the Windows console can draw instead of a boxed question mark ([#812](https://github.com/devlawey/filar/issues/812)).
 
 ## [3.8.0] - 2026-12-25
 

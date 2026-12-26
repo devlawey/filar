@@ -64,14 +64,14 @@ pub enum ChatBlock {
 }
 
 impl ChatBlock {
-    /// Return a short preview of the block's text content (for session lists).
+    /// Return a short one-line preview of the block's text (for session lists).
     pub fn preview(&self) -> String {
         match self {
-            ChatBlock::User(s) => format!("You: {}", truncate(s, 60)),
-            ChatBlock::Agent(s) => format!("Agent: {}", truncate(s, 60)),
-            ChatBlock::Command { command, .. } => format!("$ {}", truncate(command, 60)),
-            ChatBlock::Error(s) => format!("Error: {}", truncate(s, 60)),
-            ChatBlock::System(s) => truncate(s, 60),
+            ChatBlock::User(s) => format!("You: {}", one_line(s, PREVIEW_CHARS)),
+            ChatBlock::Agent(s) => format!("Agent: {}", one_line(s, PREVIEW_CHARS)),
+            ChatBlock::Command { command, .. } => format!("$ {}", one_line(command, PREVIEW_CHARS)),
+            ChatBlock::Error(s) => format!("Error: {}", one_line(s, PREVIEW_CHARS)),
+            ChatBlock::System(s) => one_line(s, PREVIEW_CHARS),
             ChatBlock::Summary { replaced_blocks, .. } => {
                 format!("Summary of {replaced_blocks} earlier blocks")
             }
@@ -79,13 +79,31 @@ impl ChatBlock {
     }
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let truncated: String = s.chars().take(max).collect();
-        format!("{truncated}…")
+/// Most characters of a block's text in its preview: about two rows of a wide
+/// terminal (#812). Narrower places cut it further.
+const PREVIEW_CHARS: usize = 400;
+
+/// `s` on one line — every run of whitespace, line breaks included, is one
+/// space — cut to `max` characters with an ellipsis.
+fn one_line(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut chars = 0;
+    for word in s.split_whitespace() {
+        if chars > 0 {
+            out.push(' ');
+            chars += 1;
+        }
+        for c in word.chars() {
+            if chars >= max {
+                out.truncate(out.trim_end().len());
+                out.push('…');
+                return out;
+            }
+            out.push(c);
+            chars += 1;
+        }
     }
+    out
 }
 
 #[cfg(test)]
@@ -168,9 +186,16 @@ mod tests {
     fn chat_block_preview() {
         assert_eq!(ChatBlock::User("hi".into()).preview(), "You: hi");
         assert_eq!(ChatBlock::Agent("ok".into()).preview(), "Agent: ok");
-        let long = "x".repeat(100);
+        let long = "ж".repeat(PREVIEW_CHARS + 1);
         let preview = ChatBlock::User(long).preview();
         assert!(preview.ends_with('…'));
-        assert!(preview.len() < 80);
+        assert_eq!(preview.chars().count(), "You: ".len() + PREVIEW_CHARS + 1);
+        // Exactly the limit is not cut, and a preview is one line (#812).
+        let whole = "x".repeat(PREVIEW_CHARS);
+        assert_eq!(ChatBlock::Agent(whole.clone()).preview(), format!("Agent: {whole}"));
+        assert_eq!(
+            ChatBlock::User("\n первая\r\n\tвторая  строка\n".into()).preview(),
+            "You: первая вторая строка"
+        );
     }
 }
