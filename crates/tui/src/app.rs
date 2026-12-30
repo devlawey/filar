@@ -13,7 +13,7 @@ use crate::event::TuiEvent;
 use crate::terminal::{key_to_bytes, TerminalModel};
 use crate::ui::layout_cache::ChatLayoutCache;
 use crate::ui::Theme;
-use tracing::warn;
+use tracing::{info, warn};
 
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
@@ -2903,7 +2903,9 @@ impl App {
         // `pending_compaction` is the session's own record of what it is
         // waiting for, and every path that replaces a history clears it.
         if self.active_session().pending_compaction != Some(boundary) {
-            tracing::debug!(boundary, "discarding a stale compaction result");
+            // `info`: the summary was paid for, and this line is the only
+            // trace of it (#819).
+            info!(boundary, "discarding a stale compaction result");
             return;
         }
 
@@ -3027,6 +3029,8 @@ impl App {
 
     pub fn report_compaction_failure(&mut self, error: String) {
         self.active_session_mut().pending_compaction = None;
+        // The context is as full as it was: the next turn may try again.
+        self.active_session_mut().context_full_notice_shown = false;
         self.push_message(ChatBlock::System(format!(
             "History compaction failed ({error}). Continuing with the full history."
         )));
@@ -4546,6 +4550,8 @@ impl App {
                 // just asked for the run to stop, so its result is discarded
                 // rather than applied to a history they may now edit (#377).
                 self.active_session_mut().pending_compaction = None;
+                // Still over the threshold: the next turn compacts instead.
+                self.active_session_mut().context_full_notice_shown = false;
                 let e = self.active_session().history_epoch.wrapping_add(1);
                 self.active_session_mut().history_epoch = e;
                 // Another tab's or pane's request stays (#731 review).
@@ -7769,6 +7775,12 @@ impl App {
                     model,
                     arbiter,
                 } => {
+                    let threshold = self
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == session_id)
+                        .and_then(|s| s.pending_llm_profile.as_deref())
+                        .map(|p| self.compact_at_tokens_for(p));
                     if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session_id) {
                         if arbiter {
                             s.arbiter_tokens_in += tokens_in;
@@ -7789,6 +7801,16 @@ impl App {
                             // `prompt_tokens`, which tells us nothing.
                             if tokens_in > 0 {
                                 s.last_prompt_tokens = Some(tokens_in);
+                                // Measured below the threshold: the last
+                                // compaction did help. Noted here, because the
+                                // commands of the same turn may fill the
+                                // context again before the next one, and that
+                                // is worth a new compaction (#819).
+                                if threshold
+                                    .is_some_and(|t| !filar_core::should_compact(Some(tokens_in), t))
+                                {
+                                    s.compacted_without_relief = false;
+                                }
                             }
                             if let Some(c) = cost {
                                 let total = s.cost_usd.unwrap_or(0.0) + c;

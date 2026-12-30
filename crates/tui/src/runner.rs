@@ -4138,9 +4138,10 @@ async fn run_app(
                                 r.phase == crate::app::runbook_replay::ReplayPhase::Running
                             }),
                         );
-                        // Consumed by this run: the summary comes back as an
-                        // event, and a leftover flag would fold the history a
-                        // second time on the next turn.
+                        // Consumed by this run: a leftover flag would fold the
+                        // history a second time on the next turn. The run arms
+                        // it again (`CompactionStarted`) when it does ask for
+                        // the summary, so the result is accepted (#819).
                         app.sessions[app.active].pending_compaction = None;
                     }
 
@@ -6022,6 +6023,7 @@ fn spawn_agent(
             llm.as_ref(),
             &tx,
             sid,
+            history_epoch,
             &profile_name,
             &cancellation,
         )
@@ -6131,20 +6133,13 @@ fn spawn_agent(
                     .to_string(),
             });
             let before = chat_history.len();
-            // Arm the session before the summary goes out, or the result that
-            // comes back is discarded as stale and only this local copy is
-            // ever compacted (review of #390).
-            let _ = tx.send(TuiEvent::CompactionStarted {
-                session_id: sid,
-                boundary,
-                epoch: history_epoch,
-            });
             chat_history = compact_for_request(
                 chat_history,
                 Some(boundary),
                 llm.as_ref(),
                 &tx,
                 sid,
+                history_epoch,
                 &profile_name,
                 &cancellation,
             )
@@ -6264,6 +6259,7 @@ fn spawn_kube_agent(
             llm.as_ref(),
             &tx,
             sid,
+            history_epoch,
             &profile_name,
             &cancellation,
         )
@@ -6358,17 +6354,13 @@ fn spawn_kube_agent(
                     .to_string(),
             });
             let before = chat_history.len();
-            let _ = tx.send(TuiEvent::CompactionStarted {
-                session_id: sid,
-                boundary,
-                epoch: history_epoch,
-            });
             chat_history = compact_for_request(
                 chat_history,
                 Some(boundary),
                 llm.as_ref(),
                 &tx,
                 sid,
+                history_epoch,
                 &profile_name,
                 &cancellation,
             )
@@ -6453,12 +6445,19 @@ fn should_retry_after_overflow(
 /// to produce, or on one too short to use, that is the history it was given:
 /// compaction is an optimisation, and failing at it must never cost the user
 /// their turn (#378).
+///
+/// Every compaction says so first with `CompactionStarted`: the session
+/// accepts only a result it is waiting for, and the event loop clears what it
+/// was waiting for as soon as the run is spawned. Without it the summary was
+/// thrown away and the next turn went out on the full history again (#819).
+#[allow(clippy::too_many_arguments)]
 async fn compact_for_request(
     chat_history: Vec<ChatBlock>,
     boundary: Option<usize>,
     llm: &dyn LlmClient,
     tx: &mpsc::UnboundedSender<TuiEvent>,
     sid: SessionId,
+    history_epoch: u64,
     profile: &str,
     cancellation: &CancellationToken,
 ) -> Vec<ChatBlock> {
@@ -6473,6 +6472,11 @@ async fn compact_for_request(
     if cancellation.is_cancelled() {
         return chat_history;
     }
+    let _ = tx.send(TuiEvent::CompactionStarted {
+        session_id: sid,
+        boundary,
+        epoch: history_epoch,
+    });
     let transcript = filar_core::transcript_for_summary(&chat_history[..boundary]);
     // The usage goes back in both branches: the call was billed whether or not
     // the reply turned out to be usable. So does the profile that computed it,
@@ -6553,6 +6557,9 @@ async fn load_path_picker_dir(
         .map_err(|e| e.to_string())?
     }
 }
+
+#[cfg(test)]
+mod compaction_tests;
 
 #[cfg(test)]
 mod tests {
@@ -6817,6 +6824,7 @@ mod tests {
                 &llm,
                 &tx,
                 SessionId(1),
+                0,
                 "p",
                 &token,
             ),
@@ -6831,6 +6839,10 @@ mod tests {
             format!("{blocks:?}"),
             "the turn goes out on the history it already had"
         );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(TuiEvent::CompactionStarted { .. })
+        ));
         assert!(
             rx.try_recv().is_err(),
             "no HistoryCompacted: the user stopped this, and the feed already says so"
@@ -6861,6 +6873,7 @@ mod tests {
                 &llm,
                 &tx,
                 SessionId(1),
+                0,
                 "p",
                 &token,
             ),
@@ -6908,6 +6921,7 @@ mod tests {
             &llm,
             &tx,
             SessionId(1),
+            0,
             "p",
             &token,
         )
@@ -6915,6 +6929,13 @@ mod tests {
         releaser.await.unwrap();
 
         assert!(out.len() < blocks.len(), "the head was folded");
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(TuiEvent::CompactionStarted { boundary: 4, .. })
+            ),
+            "the session is told to expect it"
+        );
         assert!(
             matches!(
                 rx.try_recv(),
