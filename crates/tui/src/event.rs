@@ -130,6 +130,10 @@ pub enum TuiEvent {
         summary: std::result::Result<String, String>,
         usage: Option<filar_agent::TokenUsage>,
         profile: String,
+        /// The session's `history_epoch` when the run was spawned: a result
+        /// of a cancelled run, or of a history since replaced, is not applied
+        /// even if a newer compaction waits at the same boundary (#819).
+        epoch: u64,
     },
 
     /// A compaction is about to be summarised — arm the session for the

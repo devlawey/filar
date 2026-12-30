@@ -6029,6 +6029,16 @@ fn spawn_agent(
         )
         .await;
 
+        if cancellation.is_cancelled() {
+            // Stopped before the turn's own request: running the agent now
+            // would only announce a start nothing ends (#819 review).
+            let _ = tx.send(TuiEvent::Agent {
+                session_id: sid,
+                event: filar_agent::AgentEvent::Cancelled { proposal_id: None },
+            });
+            return;
+        }
+
         // At most two attempts, and at most one compaction per turn. The
         // proactive pass counts: if the threshold already folded the head, a
         // reactive fold would be the second compaction in a row, which the
@@ -6264,6 +6274,16 @@ fn spawn_kube_agent(
             &cancellation,
         )
         .await;
+        if cancellation.is_cancelled() {
+            // Stopped before the turn's own request: running the agent now
+            // would only announce a start nothing ends (#819 review).
+            let _ = tx.send(TuiEvent::Agent {
+                session_id: sid,
+                event: filar_agent::AgentEvent::Cancelled { proposal_id: None },
+            });
+            return;
+        }
+
         let mut already_compacted = chat_history.len() < before_compaction;
         let secrets: Arc<dyn SecretProvider> = secret_provider;
         let fleet_observer = match &target {
@@ -6506,6 +6526,7 @@ async fn compact_for_request(
                 summary: Ok(summary),
                 usage,
                 profile: profile.to_string(),
+                epoch: history_epoch,
             });
             compacted
         }
@@ -6519,6 +6540,7 @@ async fn compact_for_request(
                 summary: Err(e.to_string()),
                 usage,
                 profile: profile.to_string(),
+                epoch: history_epoch,
             });
             chat_history
         }

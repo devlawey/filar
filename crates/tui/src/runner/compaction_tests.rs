@@ -388,28 +388,34 @@ async fn a_failed_summary_is_tried_again_on_the_next_turn() {
 
 #[tokio::test]
 async fn a_cancelled_summary_changes_nothing_and_the_next_turn_compacts() {
-    let mut tab = Tab::new(false);
-    tab.fill().await;
-    tab.model.hang.store(true, Ordering::SeqCst);
-    tab.ask("stopped");
-    while tab.summaries() == 0 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    tab.app.cancel_work();
-    assert!(!tab.app.agent_running);
-    // What the cancelled run had already queued is handled after the key.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    while let Ok(event) = tab.rx.try_recv() {
-        tab.app.handle_agent_event(event);
-    }
-    assert_eq!(tab.app.active_session().pending_compaction, None);
-    assert!(tab.app.active_session().folded_history.is_empty());
+    for cluster in [false, true] {
+        let mut tab = Tab::new(cluster);
+        tab.fill().await;
+        tab.model.hang.store(true, Ordering::SeqCst);
+        tab.ask("stopped");
+        while tab.summaries() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        while let Ok(event) = tab.rx.try_recv() {
+            tab.app.handle_agent_event(event);
+        }
+        assert_eq!(tab.app.mode, AppMode::Thinking);
+        tab.app.cancel_work();
+        // What the cancelled run had already queued is handled after the key.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while let Ok(event) = tab.rx.try_recv() {
+            tab.app.handle_agent_event(event);
+        }
+        assert_eq!(tab.app.active_session().pending_compaction, None);
+        assert!(tab.app.active_session().folded_history.is_empty());
 
-    tab.app.mode = AppMode::Normal;
-    tab.app.agent_running = false;
-    tab.turn("again").await;
-    assert_eq!(tab.summaries(), 2);
-    assert!(!tab.app.active_session().folded_history.is_empty());
+        // The input works at once, without a second Ctrl+Z.
+        assert_eq!(tab.app.mode, AppMode::Normal);
+        assert!(!tab.app.agent_running);
+        tab.turn("again").await;
+        assert_eq!(tab.summaries(), 2);
+        assert!(!tab.app.active_session().folded_history.is_empty());
+    }
 }
 
 /// The summary lands in the tab it was made for, whichever is on screen.

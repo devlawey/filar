@@ -8129,6 +8129,7 @@ impl App {
                 summary,
                 usage,
                 profile,
+                epoch,
                 ..
             } => {
                 // Counted here, before the summary is judged: the tokens were
@@ -8140,9 +8141,13 @@ impl App {
                 if let Some(u) = usage {
                     self.record_summary_usage(&u, profile);
                 }
-                match summary {
-                    Ok(text) => self.apply_compaction(boundary, text),
-                    Err(e) => self.report_compaction_failure(e),
+                if epoch != self.active_session().history_epoch {
+                    info!(boundary, "discarding a compaction result of an earlier history");
+                } else {
+                    match summary {
+                        Ok(text) => self.apply_compaction(boundary, text),
+                        Err(e) => self.report_compaction_failure(e),
+                    }
                 }
             }
         }
@@ -15647,12 +15652,14 @@ mod tests {
         let before_in = app.active_session().tokens_in;
         let before_out = app.active_session().tokens_out;
 
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Ok("A real summary of the earlier turns of this session.".into()),
             usage: Some(summary_usage(9_000, 120, Some(0.25))),
             profile: "p".into(),
+            epoch,
         });
 
         assert_eq!(app.active_session().tokens_in, before_in + 9_000);
@@ -15676,12 +15683,14 @@ mod tests {
         let (mut app, sid, boundary) = app_awaiting_summary();
         let summary = "A real summary of the earlier turns of this session.";
 
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Ok(summary.into()),
             usage: Some(summary_usage(9_000, 120, Some(0.25))),
             profile: "p".into(),
+            epoch,
         });
         let after_first = app.active_session().tokens_in;
         let blocks = app.active_session().messages.len();
@@ -15710,12 +15719,14 @@ mod tests {
         // was too short to use (#378 failure path, #387 accounting).
         let (mut app, sid, boundary) = app_awaiting_summary();
 
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Err("the model returned a summary too short to be usable".into()),
             usage: Some(summary_usage(9_000, 3, Some(0.2))),
             profile: "p".into(),
+            epoch,
         });
 
         assert_eq!(app.active_session().tokens_in, 9_000);
@@ -15745,12 +15756,14 @@ mod tests {
         );
 
         // The fold itself drops the stale figure instead of keeping it.
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Ok("A real summary of the earlier turns of this session.".into()),
             usage: None,
             profile: "p".into(),
+            epoch,
         });
 
         assert_eq!(
@@ -15765,12 +15778,14 @@ mod tests {
         // Providers that report no usage must not turn into zero-token rows.
         let (mut app, sid, boundary) = app_awaiting_summary();
 
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Ok("A real summary of the earlier turns of this session.".into()),
             usage: None,
             profile: "p".into(),
+            epoch,
         });
 
         assert_eq!(app.active_session().tokens_in, 0);
@@ -15810,12 +15825,14 @@ mod tests {
         );
 
         // The summary from the cancelled run finally comes back.
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Ok("A real summary of the earlier turns of this session.".into()),
             usage: Some(summary_usage(9_000, 120, Some(0.25))),
             profile: "p".into(),
+            epoch,
         });
 
         assert_eq!(app.active_session().per_profile["p"].tokens_in, 9_000);
@@ -15844,12 +15861,14 @@ mod tests {
             "the fixture needs two tabs"
         );
 
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Ok("A real summary of the earlier turns of this session.".into()),
             usage: Some(summary_usage(9_000, 120, Some(0.25))),
             profile: "p".into(),
+            epoch,
         });
 
         let compacted = app
@@ -15871,12 +15890,14 @@ mod tests {
     fn app_after_one_compaction() -> (App, Vec<ChatBlock>, usize) {
         let (mut app, sid, boundary) = app_awaiting_summary();
         let before = app.active_session().messages.clone();
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Ok("A real summary of the earlier turns of this session.".into()),
             usage: None,
             profile: "p".into(),
+            epoch,
         });
         assert!(
             app.active_session().messages.len() < before.len(),
@@ -16073,12 +16094,14 @@ mod tests {
         // history and not about that one system line.
         let before = app.active_session().messages.clone();
 
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Ok("A real summary of the earlier turns of this session.".into()),
             usage: None,
             profile: "p".into(),
+            epoch,
         });
 
         assert_eq!(
@@ -16117,12 +16140,14 @@ mod tests {
         });
         assert_eq!(app.active_session().pending_compaction, Some(boundary));
 
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Ok("A real summary of the earlier turns of this session.".into()),
             usage: None,
             profile: "p".into(),
+            epoch,
         });
 
         assert!(
@@ -16168,6 +16193,34 @@ mod tests {
             None,
             "a boundary from the previous history must not arm the new one"
         );
+    }
+
+    #[test]
+    fn a_cancelled_run_s_result_does_not_touch_a_newer_compaction() {
+        // Same boundary, older epoch: neither an old summary nor an old
+        // failure may take the place of the result being waited for (#819
+        // review). Its cost still counts.
+        for summary in [
+            Ok("A summary made for the cancelled run of this session.".to_string()),
+            Err("rate limited".to_string()),
+        ] {
+            let (mut app, sid, boundary) = app_awaiting_summary();
+            let old = app.active_session().history_epoch;
+            app.active_session_mut().history_epoch = old + 1;
+            let before = app.active_session().messages.len();
+            let spent = app.active_session().tokens_in;
+            app.handle_agent_event(TuiEvent::HistoryCompacted {
+                session_id: sid,
+                boundary,
+                summary,
+                usage: Some(summary_usage(700, 40, None)),
+                profile: "p".into(),
+                epoch: old,
+            });
+            assert_eq!(app.active_session().messages.len(), before);
+            assert_eq!(app.active_session().pending_compaction, Some(boundary));
+            assert_eq!(app.active_session().tokens_in, spent + 700);
+        }
     }
 
     #[test]
