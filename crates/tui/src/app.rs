@@ -7810,6 +7810,7 @@ impl App {
                                     .is_some_and(|t| !filar_core::should_compact(Some(tokens_in), t))
                                 {
                                     s.compacted_without_relief = false;
+                                    s.compaction_exhausted = false;
                                 }
                             }
                             if let Some(c) = cost {
@@ -16193,6 +16194,38 @@ mod tests {
             None,
             "a boundary from the previous history must not arm the new one"
         );
+    }
+
+    #[test]
+    fn a_manual_compaction_that_helped_turns_the_automatic_one_back_on() {
+        // Exhausted, then Ctrl+K folded enough. The commands of that same
+        // turn fill the context again: the next turn must compact, not stay
+        // silent as an exhausted session does (#819 review).
+        let mut app = app_over_threshold(1_000, 5_000);
+        let sid = app.active_session().id;
+        app.active_session_mut().pending_llm_profile = Some("p".into());
+        app.active_session_mut().compacted_without_relief = true;
+        app.report_context_fill("p");
+        assert!(app.active_session().compaction_exhausted);
+
+        app.request_manual_compaction();
+        let boundary = app.active_session().pending_compaction.expect("armed");
+        app.apply_compaction(boundary, "A real summary of the earlier turns here.".into());
+        for tokens_in in [300, 5_000] {
+            app.handle_agent_event(TuiEvent::Agent {
+                session_id: sid,
+                event: filar_agent::AgentEvent::TokenUsage {
+                    tokens_in,
+                    tokens_out: 1,
+                    cost: None,
+                    model: None,
+                    arbiter: false,
+                },
+            });
+        }
+        app.push_message(ChatBlock::User("next".into()));
+        app.report_context_fill("p");
+        assert!(app.active_session().pending_compaction.is_some());
     }
 
     #[test]
