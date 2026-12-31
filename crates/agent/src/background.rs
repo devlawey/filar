@@ -865,8 +865,12 @@ pub async fn job_status(
                 record.times.last_output = Some(now);
             }
             record.state = new_state.clone();
-            record.output = output.clone();
-            record.polled_lines = tail_lines;
+            // `tail_lines = 0` asks for the state only: the last known tail
+            // stays, for the panel and for the next comparison (#821).
+            if !output.is_empty() {
+                record.output = output.clone();
+                record.polled_lines = tail_lines;
+            }
             if !matches!(record.state, JobState::Running) {
                 record.pid = None;
                 record.times.finished = Some(now);
@@ -1025,7 +1029,7 @@ pub struct JobSnapshot {
     /// `false` while a local job's output may still grow: its stdout/stderr
     /// readers have not reached EOF, even if the process already exited.
     /// A frontend keeps refreshing until this is `true`. Always `true` for
-    /// remote jobs (their output is whatever the last poll returned).
+    /// remote jobs (their output is what the last poll with output returned).
     pub output_settled: bool,
 }
 
@@ -1315,6 +1319,40 @@ mod tests {
     #[test]
     fn snapshot_of_unknown_session_is_empty() {
         assert!(snapshot(&test_session(), 10).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_poll_without_lines_keeps_the_last_output_and_its_age() {
+        let sid = test_session();
+        let running = |tail: &str| {
+            ok(&format!("__FILAR_STATUS__=running\n__FILAR_OUTPUT__\n{tail}"))
+        };
+        let exec = MockExecutor {
+            responses: StdMutex::new(vec![
+                ok("__FILAR_LOGDIR__=/tmp\n"),
+                ok("__FILAR_PID__=4242\n"),
+                running("b\nc\n"),
+                running(""),
+                running("a\nb\nc\n"),
+                running("a\nb\nc\nd\n"),
+            ]),
+            commands: StdMutex::new(vec![]),
+        };
+        start_job(&sid, "sleep 9", false, &exec).await.unwrap();
+        let seen = || {
+            let jobs = snapshot(&sid, 10);
+            (jobs[0].output_tail.clone(), jobs[0].times.last_output)
+        };
+        job_status(&sid, "job-1", 2, false, &exec).await.unwrap();
+        let first = seen();
+        assert!(first.1.is_some());
+        let reply = job_status(&sid, "job-1", 0, false, &exec).await.unwrap();
+        assert!(!reply.contains("b\nc"), "the model gets what it asked for: {reply}");
+        assert_eq!(seen(), first);
+        job_status(&sid, "job-1", 50, false, &exec).await.unwrap();
+        assert_eq!(seen().1, first.1, "the log did not grow");
+        job_status(&sid, "job-1", 50, false, &exec).await.unwrap();
+        assert_ne!(seen().1, first.1, "now it did");
     }
 
     #[test]
