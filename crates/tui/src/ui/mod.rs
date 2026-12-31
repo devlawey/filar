@@ -563,6 +563,7 @@ mod tests {
             session: app.sessions[0].id,
             id: "job-1".into(),
             label: "sleep 5".into(),
+            about: String::new(),
             hosts: vec![],
         }];
         app

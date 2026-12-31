@@ -245,7 +245,9 @@ pub fn tool_definitions(mode: CommandConfirmMode) -> Vec<ToolDef> {
             description: "Start a long-running command in the background and return a job_id \
                 immediately. Use background_job_status to poll progress with short calls; the \
                 job keeps running beyond the normal command timeout. Prefer this over run_command \
-                for downloads, builds, pulls, and other work that may take many minutes."
+                for downloads, builds, pulls, and other work that may take many minutes. \
+                Put only the work or the wait in it, not a report after it; make a waiting \
+                loop print progress and exit non-zero when it times out."
                 .into(),
             parameters: serde_json::json!({
                 "type": "object",

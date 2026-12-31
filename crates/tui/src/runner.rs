@@ -4868,6 +4868,9 @@ async fn run_app(
                 if app.refresh_operations() {
                     needs_redraw = true;
                 }
+                if app.job_clock_due(Instant::now()) {
+                    needs_redraw = true;
+                }
             }
 
             // WARN/ERROR log line forwarded from the tracing subscriber.

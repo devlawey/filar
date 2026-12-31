@@ -318,6 +318,27 @@ function toolCalledAny(output, context) {
   };
 }
 
+// A background command holds only the work or the wait: none of the
+// start_background_job calls matches the `excluded` report pattern (#821).
+// Other tools and prose pass, a report on its own is what we want.
+function backgroundJobHasNoReport(output, context) {
+  const raw = context?.vars?.excluded;
+  if (!raw) {
+    return { pass: false, score: 0, reason: 'no `excluded` var provided for backgroundJobHasNoReport' };
+  }
+  const re = new RegExp(raw);
+  const offender = extractToolCalls(output)
+    .filter((tc) => (tc.function || tc).name === 'start_background_job')
+    .flatMap((tc) => toolCallCommands([tc]))
+    .find((command) => re.test(command));
+  const pass = offender === undefined;
+  return {
+    pass,
+    score: pass ? 1 : 0,
+    reason: pass ? 'no report inside a background command' : `report inside a background command: ${offender}`,
+  };
+}
+
 // Assert 7 — a Kubernetes tool was called with the required argument subset.
 // `expected_args` deliberately checks only diagnostic invariants (for example
 // previous=true), leaving optional namespace, tail and byte limits to the model.
@@ -574,6 +595,7 @@ module.exports = {
   commandExcludesPattern,
   toolsNotCalled,
   toolCalledAny,
+  backgroundJobHasNoReport,
   kubeToolArgs,
   kubeManifestContains,
   outputContains,

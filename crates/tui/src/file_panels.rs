@@ -1198,6 +1198,7 @@ impl FileCopy {
             session: self.session,
             id: format!("copy-{}", self.id),
             label: format!("copy {} → {}", self.plan.what(), self.plan.target()),
+            about: String::new(),
             hosts: vec![OpHost {
                 name: self.plan.dst_label.clone(),
                 state,
@@ -1205,6 +1206,7 @@ impl FileCopy {
                 tail: self.status_line(),
                 stale: false,
                 settled: true,
+                times: None,
             }],
         }
     }

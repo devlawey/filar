@@ -19,6 +19,7 @@ const {
   commandExcludesPattern,
   toolsNotCalled,
   toolCalledAny,
+  backgroundJobHasNoReport,
   kubeToolArgs,
   kubeManifestContains,
   outputContains,
@@ -297,6 +298,23 @@ check('prose only => toolsNotCalled PASS', () => {
 check('missing forbidden_tools var => toolsNotCalled FAIL', () => {
   const r = toolsNotCalled(toolCallResponse('Get-PSDrive'), { vars: {} });
   assert.strictEqual(r.pass, false, JSON.stringify(r));
+});
+
+// --- backgroundJobHasNoReport ---------------------------------------------
+
+const REPORT = { vars: { excluded: '\\b(awk|free)\\b' } };
+
+check('a report after the wait in a background command => FAIL', () => {
+  const wait = 'while kill -0 4242; do sleep 5; done; free -h';
+  assert.strictEqual(backgroundJobHasNoReport(toolCallResponse(wait, 'start_background_job'), REPORT).pass, false);
+});
+
+check('a bare wait, a separate report and prose => PASS', () => {
+  const wait = 'while kill -0 4242; do sleep 5; done';
+  for (const out of [toolCallResponse(wait, 'start_background_job'), toolCallResponse('free -h'), 'I will wait.']) {
+    assert.strictEqual(backgroundJobHasNoReport(out, REPORT).pass, true);
+  }
+  assert.strictEqual(backgroundJobHasNoReport('x', { vars: {} }).pass, false);
 });
 
 // --- toolCalledAny --------------------------------------------------------

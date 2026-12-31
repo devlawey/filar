@@ -190,6 +190,7 @@ mod tests {
             session: SessionId(1),
             id: "job-1".into(),
             label: "x".into(),
+            about: String::new(),
             hosts: (0..hosts)
                 .map(|i| OpHost {
                     name: format!("h{i}"),
@@ -198,6 +199,7 @@ mod tests {
                     tail: String::new(),
                     stale: false,
                     settled: true,
+                    times: None,
                 })
                 .collect(),
         }

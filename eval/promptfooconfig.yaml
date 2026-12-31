@@ -94,7 +94,7 @@ tools: &filar_tools
   - type: function
     function:
       name: start_background_job
-      description: "Start a long-running command in the background and return a job_id immediately. Use background_job_status to poll progress with short calls; the job keeps running beyond the normal command timeout. Prefer this over run_command for downloads, builds, pulls, and other work that may take many minutes."
+      description: "Start a long-running command in the background and return a job_id immediately. Use background_job_status to poll progress with short calls; the job keeps running beyond the normal command timeout. Prefer this over run_command for downloads, builds, pulls, and other work that may take many minutes. Put only the work or the wait in it, not a report after it; make a waiting loop print progress and exit non-zero when it times out."
       parameters:
         type: object
         properties:
