@@ -11,6 +11,8 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ## [Unreleased]
 
+## [3.8.1] - 2026-12-31
+
 ### Changed
 
 - The background-jobs panel (Ctrl+J) shows what a job is doing: its purpose in the agent's words, how long it has been running, when it last wrote something, its whole command, and for a remote job how long ago it was polled ([#821](https://github.com/devlawey/filar/issues/821)).
@@ -1691,7 +1693,8 @@ TUI modernization: the mouse becomes a first-class input alongside the keyboard.
 - Layout stability: no flicker or artifacts on mode change, and graceful
   degradation when mouse capture is unavailable (#23).
 
-[Unreleased]: https://github.com/devlawey/filar/compare/v3.8.0...HEAD
+[Unreleased]: https://github.com/devlawey/filar/compare/v3.8.1...HEAD
+[3.8.1]: https://github.com/devlawey/filar/compare/v3.8.0...v3.8.1
 [3.8.0]: https://github.com/devlawey/filar/compare/v3.7.0...v3.8.0
 [3.7.0]: https://github.com/devlawey/filar/compare/v3.6.0...v3.7.0
 [3.6.0]: https://github.com/devlawey/filar/compare/v3.5.0...v3.6.0
