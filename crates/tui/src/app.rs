@@ -13,7 +13,7 @@ use crate::event::TuiEvent;
 use crate::terminal::{key_to_bytes, TerminalModel};
 use crate::ui::layout_cache::ChatLayoutCache;
 use crate::ui::Theme;
-use tracing::warn;
+use tracing::{info, warn};
 
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
@@ -2903,7 +2903,9 @@ impl App {
         // `pending_compaction` is the session's own record of what it is
         // waiting for, and every path that replaces a history clears it.
         if self.active_session().pending_compaction != Some(boundary) {
-            tracing::debug!(boundary, "discarding a stale compaction result");
+            // `info`: the summary was paid for, and this line is the only
+            // trace of it (#819).
+            info!(boundary, "discarding a stale compaction result");
             return;
         }
 
@@ -3027,6 +3029,8 @@ impl App {
 
     pub fn report_compaction_failure(&mut self, error: String) {
         self.active_session_mut().pending_compaction = None;
+        // The context is as full as it was: the next turn may try again.
+        self.active_session_mut().context_full_notice_shown = false;
         self.push_message(ChatBlock::System(format!(
             "History compaction failed ({error}). Continuing with the full history."
         )));
@@ -4546,6 +4550,8 @@ impl App {
                 // just asked for the run to stop, so its result is discarded
                 // rather than applied to a history they may now edit (#377).
                 self.active_session_mut().pending_compaction = None;
+                // Still over the threshold: the next turn compacts instead.
+                self.active_session_mut().context_full_notice_shown = false;
                 let e = self.active_session().history_epoch.wrapping_add(1);
                 self.active_session_mut().history_epoch = e;
                 // Another tab's or pane's request stays (#731 review).
@@ -7769,6 +7775,12 @@ impl App {
                     model,
                     arbiter,
                 } => {
+                    let threshold = self
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == session_id)
+                        .and_then(|s| s.pending_llm_profile.as_deref())
+                        .map(|p| self.compact_at_tokens_for(p));
                     if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session_id) {
                         if arbiter {
                             s.arbiter_tokens_in += tokens_in;
@@ -7789,6 +7801,17 @@ impl App {
                             // `prompt_tokens`, which tells us nothing.
                             if tokens_in > 0 {
                                 s.last_prompt_tokens = Some(tokens_in);
+                                // Measured below the threshold: the last
+                                // compaction did help. Noted here, because the
+                                // commands of the same turn may fill the
+                                // context again before the next one, and that
+                                // is worth a new compaction (#819).
+                                if threshold
+                                    .is_some_and(|t| !filar_core::should_compact(Some(tokens_in), t))
+                                {
+                                    s.compacted_without_relief = false;
+                                    s.compaction_exhausted = false;
+                                }
                             }
                             if let Some(c) = cost {
                                 let total = s.cost_usd.unwrap_or(0.0) + c;
@@ -8107,6 +8130,7 @@ impl App {
                 summary,
                 usage,
                 profile,
+                epoch,
                 ..
             } => {
                 // Counted here, before the summary is judged: the tokens were
@@ -8118,9 +8142,13 @@ impl App {
                 if let Some(u) = usage {
                     self.record_summary_usage(&u, profile);
                 }
-                match summary {
-                    Ok(text) => self.apply_compaction(boundary, text),
-                    Err(e) => self.report_compaction_failure(e),
+                if epoch != self.active_session().history_epoch {
+                    info!(boundary, "discarding a compaction result of an earlier history");
+                } else {
+                    match summary {
+                        Ok(text) => self.apply_compaction(boundary, text),
+                        Err(e) => self.report_compaction_failure(e),
+                    }
                 }
             }
         }
@@ -15625,12 +15653,14 @@ mod tests {
         let before_in = app.active_session().tokens_in;
         let before_out = app.active_session().tokens_out;
 
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Ok("A real summary of the earlier turns of this session.".into()),
             usage: Some(summary_usage(9_000, 120, Some(0.25))),
             profile: "p".into(),
+            epoch,
         });
 
         assert_eq!(app.active_session().tokens_in, before_in + 9_000);
@@ -15654,12 +15684,14 @@ mod tests {
         let (mut app, sid, boundary) = app_awaiting_summary();
         let summary = "A real summary of the earlier turns of this session.";
 
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Ok(summary.into()),
             usage: Some(summary_usage(9_000, 120, Some(0.25))),
             profile: "p".into(),
+            epoch,
         });
         let after_first = app.active_session().tokens_in;
         let blocks = app.active_session().messages.len();
@@ -15688,12 +15720,14 @@ mod tests {
         // was too short to use (#378 failure path, #387 accounting).
         let (mut app, sid, boundary) = app_awaiting_summary();
 
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Err("the model returned a summary too short to be usable".into()),
             usage: Some(summary_usage(9_000, 3, Some(0.2))),
             profile: "p".into(),
+            epoch,
         });
 
         assert_eq!(app.active_session().tokens_in, 9_000);
@@ -15723,12 +15757,14 @@ mod tests {
         );
 
         // The fold itself drops the stale figure instead of keeping it.
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Ok("A real summary of the earlier turns of this session.".into()),
             usage: None,
             profile: "p".into(),
+            epoch,
         });
 
         assert_eq!(
@@ -15743,12 +15779,14 @@ mod tests {
         // Providers that report no usage must not turn into zero-token rows.
         let (mut app, sid, boundary) = app_awaiting_summary();
 
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Ok("A real summary of the earlier turns of this session.".into()),
             usage: None,
             profile: "p".into(),
+            epoch,
         });
 
         assert_eq!(app.active_session().tokens_in, 0);
@@ -15788,12 +15826,14 @@ mod tests {
         );
 
         // The summary from the cancelled run finally comes back.
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Ok("A real summary of the earlier turns of this session.".into()),
             usage: Some(summary_usage(9_000, 120, Some(0.25))),
             profile: "p".into(),
+            epoch,
         });
 
         assert_eq!(app.active_session().per_profile["p"].tokens_in, 9_000);
@@ -15822,12 +15862,14 @@ mod tests {
             "the fixture needs two tabs"
         );
 
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Ok("A real summary of the earlier turns of this session.".into()),
             usage: Some(summary_usage(9_000, 120, Some(0.25))),
             profile: "p".into(),
+            epoch,
         });
 
         let compacted = app
@@ -15849,12 +15891,14 @@ mod tests {
     fn app_after_one_compaction() -> (App, Vec<ChatBlock>, usize) {
         let (mut app, sid, boundary) = app_awaiting_summary();
         let before = app.active_session().messages.clone();
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Ok("A real summary of the earlier turns of this session.".into()),
             usage: None,
             profile: "p".into(),
+            epoch,
         });
         assert!(
             app.active_session().messages.len() < before.len(),
@@ -16051,12 +16095,14 @@ mod tests {
         // history and not about that one system line.
         let before = app.active_session().messages.clone();
 
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Ok("A real summary of the earlier turns of this session.".into()),
             usage: None,
             profile: "p".into(),
+            epoch,
         });
 
         assert_eq!(
@@ -16095,12 +16141,14 @@ mod tests {
         });
         assert_eq!(app.active_session().pending_compaction, Some(boundary));
 
+        let epoch = app.active_session().history_epoch;
         app.handle_agent_event(TuiEvent::HistoryCompacted {
             session_id: sid,
             boundary,
             summary: Ok("A real summary of the earlier turns of this session.".into()),
             usage: None,
             profile: "p".into(),
+            epoch,
         });
 
         assert!(
@@ -16146,6 +16194,66 @@ mod tests {
             None,
             "a boundary from the previous history must not arm the new one"
         );
+    }
+
+    #[test]
+    fn a_manual_compaction_that_helped_turns_the_automatic_one_back_on() {
+        // Exhausted, then Ctrl+K folded enough. The commands of that same
+        // turn fill the context again: the next turn must compact, not stay
+        // silent as an exhausted session does (#819 review).
+        let mut app = app_over_threshold(1_000, 5_000);
+        let sid = app.active_session().id;
+        app.active_session_mut().pending_llm_profile = Some("p".into());
+        app.active_session_mut().compacted_without_relief = true;
+        app.report_context_fill("p");
+        assert!(app.active_session().compaction_exhausted);
+
+        app.request_manual_compaction();
+        let boundary = app.active_session().pending_compaction.expect("armed");
+        app.apply_compaction(boundary, "A real summary of the earlier turns here.".into());
+        for tokens_in in [300, 5_000] {
+            app.handle_agent_event(TuiEvent::Agent {
+                session_id: sid,
+                event: filar_agent::AgentEvent::TokenUsage {
+                    tokens_in,
+                    tokens_out: 1,
+                    cost: None,
+                    model: None,
+                    arbiter: false,
+                },
+            });
+        }
+        app.push_message(ChatBlock::User("next".into()));
+        app.report_context_fill("p");
+        assert!(app.active_session().pending_compaction.is_some());
+    }
+
+    #[test]
+    fn a_cancelled_run_s_result_does_not_touch_a_newer_compaction() {
+        // Same boundary, older epoch: neither an old summary nor an old
+        // failure may take the place of the result being waited for (#819
+        // review). Its cost still counts.
+        for summary in [
+            Ok("A summary made for the cancelled run of this session.".to_string()),
+            Err("rate limited".to_string()),
+        ] {
+            let (mut app, sid, boundary) = app_awaiting_summary();
+            let old = app.active_session().history_epoch;
+            app.active_session_mut().history_epoch = old + 1;
+            let before = app.active_session().messages.len();
+            let spent = app.active_session().tokens_in;
+            app.handle_agent_event(TuiEvent::HistoryCompacted {
+                session_id: sid,
+                boundary,
+                summary,
+                usage: Some(summary_usage(700, 40, None)),
+                profile: "p".into(),
+                epoch: old,
+            });
+            assert_eq!(app.active_session().messages.len(), before);
+            assert_eq!(app.active_session().pending_compaction, Some(boundary));
+            assert_eq!(app.active_session().tokens_in, spent + 700);
+        }
     }
 
     #[test]

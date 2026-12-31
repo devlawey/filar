@@ -130,16 +130,21 @@ pub enum TuiEvent {
         summary: std::result::Result<String, String>,
         usage: Option<filar_agent::TokenUsage>,
         profile: String,
+        /// The session's `history_epoch` when the run was spawned: a result
+        /// of a cancelled run, or of a history since replaced, is not applied
+        /// even if a newer compaction waits at the same boundary (#819).
+        epoch: u64,
     },
 
-    /// A reactive compaction is about to be summarised — arm the session for
-    /// the result that follows.
+    /// A compaction is about to be summarised — arm the session for the
+    /// result that follows.
     ///
-    /// The threshold path arms `pending_compaction` in the app before the run
-    /// is spawned; the reactive path decides mid-run, so it has to say so.
-    /// Without this the `HistoryCompacted` that follows is rejected as stale,
-    /// the retry runs on a history the session never adopts, and every
-    /// subsequent turn overflows again (#378).
+    /// Sent for every compaction, by the threshold, by `Ctrl+K` and after an
+    /// overflow: what the app armed before the run was handed over to the run
+    /// and cleared, and the reactive path decides mid-run. Without this the
+    /// `HistoryCompacted` that follows is rejected as stale, only the run's
+    /// own copy is ever compacted, and the next turn goes out on the full
+    /// history again (#378, #819).
     ///
     /// The channel is ordered, so this always lands before the result it
     /// arms, and the stale guard in `apply_compaction` still does its job:
