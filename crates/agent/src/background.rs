@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Instant, SystemTime};
 
 use filar_core::{CoreError, Result, SecretProvider};
 use filar_transport::CommandExecutor;
@@ -47,13 +48,60 @@ impl JobState {
     }
 }
 
+/// When things happened to a job (#821). Moments, not durations: a snapshot
+/// of a quiet job stays equal to the previous one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobTimes {
+    /// When the job was started, for measuring.
+    pub started: Instant,
+    /// The same moment on the wall clock, for showing.
+    pub started_at: SystemTime,
+    /// When the job was **seen** finished or was cancelled. A remote job may
+    /// have ended any time after the poll before.
+    pub finished: Option<Instant>,
+    /// When output last arrived; for a remote job, the last poll that brought
+    /// something new.
+    pub last_output: Option<Instant>,
+    /// Remote jobs: when the agent last asked the host.
+    pub last_poll: Option<Instant>,
+}
+
+impl JobTimes {
+    /// A job started this moment.
+    pub fn starting_now() -> Self {
+        Self {
+            started: Instant::now(),
+            started_at: SystemTime::now(),
+            finished: None,
+            last_output: None,
+            last_poll: None,
+        }
+    }
+}
+
+/// Moment of a local job's last output, shared with its pipe readers.
+type OutputClock = Arc<Mutex<Option<Instant>>>;
+
+fn touch(clock: &OutputClock) {
+    *clock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
 /// Metadata stored for each job in the session registry.
 struct JobRecord {
     command: String,
+    /// What the job is for, in the model's words; may be empty.
+    explanation: String,
+    times: JobTimes,
+    /// Local jobs: written by the readers, copied to `times` on a snapshot.
+    output_clock: Option<OutputClock>,
     pid: Option<u32>,
     state: JobState,
     /// Remote jobs: last polled tail. Local jobs use `output_buf`.
     output: String,
+    /// Remote jobs: how many lines that tail was asked for.
+    polled_lines: u32,
+    /// Remote jobs: that tail was the whole log.
+    polled_whole: bool,
     log_path: Option<String>,
     local_child: Option<tokio::process::Child>,
     output_buf: Option<Arc<Mutex<String>>>,
@@ -237,11 +285,12 @@ impl Drop for ReaderGuard {
     }
 }
 
-type LocalJob = (tokio::process::Child, Arc<Mutex<String>>, Arc<AtomicUsize>);
+type LocalJob = (tokio::process::Child, Arc<Mutex<String>>, Arc<AtomicUsize>, OutputClock);
 
 async fn spawn_local_job(command: &str, secrets: &[(String, String)]) -> Result<LocalJob> {
     let output_buf = Arc::new(Mutex::new(String::new()));
     let readers_open = Arc::new(AtomicUsize::new(0));
+    let output_clock = OutputClock::default();
 
     #[cfg(windows)]
     let mut cmd = {
@@ -282,6 +331,7 @@ async fn spawn_local_job(command: &str, secrets: &[(String, String)]) -> Result<
         let buf = output_buf.clone();
         readers_open.fetch_add(1, AtomicOrdering::AcqRel);
         let guard = ReaderGuard(readers_open.clone());
+        let clock = output_clock.clone();
         tokio::spawn(async move {
             let _guard = guard;
             use tokio::io::AsyncReadExt;
@@ -290,6 +340,7 @@ async fn spawn_local_job(command: &str, secrets: &[(String, String)]) -> Result<
                 match stdout.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        touch(&clock);
                         let text = String::from_utf8_lossy(&chunk[..n]);
                         if let Ok(mut guard) = buf.lock() {
                             guard.push_str(&text);
@@ -304,6 +355,7 @@ async fn spawn_local_job(command: &str, secrets: &[(String, String)]) -> Result<
         let buf = output_buf.clone();
         readers_open.fetch_add(1, AtomicOrdering::AcqRel);
         let guard = ReaderGuard(readers_open.clone());
+        let clock = output_clock.clone();
         tokio::spawn(async move {
             let _guard = guard;
             use tokio::io::AsyncReadExt;
@@ -312,6 +364,7 @@ async fn spawn_local_job(command: &str, secrets: &[(String, String)]) -> Result<
                 match stderr.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        touch(&clock);
                         let text = String::from_utf8_lossy(&chunk[..n]);
                         if let Ok(mut guard) = buf.lock() {
                             if !guard.is_empty() && !guard.ends_with("[stderr] ") {
@@ -325,7 +378,7 @@ async fn spawn_local_job(command: &str, secrets: &[(String, String)]) -> Result<
         });
     }
 
-    Ok((child, output_buf, readers_open))
+    Ok((child, output_buf, readers_open, output_clock))
 }
 
 fn refresh_local_job(record: &mut JobRecord) {
@@ -345,6 +398,7 @@ fn refresh_local_job(record: &mut JobRecord) {
             };
             record.local_child = None;
             record.pid = None;
+            record.times.finished = Some(Instant::now());
         }
         Ok(None) => {}
         Err(e) => {
@@ -535,7 +589,7 @@ async fn poll_remote_job(
     pid: u32,
     log_path: &str,
     tail_lines: u32,
-) -> Result<(JobState, String)> {
+) -> Result<(JobState, String, bool)> {
     let log_path = sh_single_quote(log_path);
     let poll_cmd = format!(
         "if kill -0 {pid} 2>/dev/null; then echo __FILAR_STATUS__=running; else \
@@ -547,6 +601,8 @@ async fn poll_remote_job(
     let mut output = String::new();
     let mut in_output = false;
     let mut saw_finished = false;
+    // Counted here: `output` below loses leading blank lines.
+    let mut lines: u32 = 0;
 
     for line in result.stdout.lines() {
         if line.starts_with("__FILAR_STATUS__=running") {
@@ -564,6 +620,7 @@ async fn poll_remote_job(
         } else if line == "__FILAR_OUTPUT__" {
             in_output = true;
         } else if in_output {
+            lines = lines.saturating_add(1);
             if !output.is_empty() {
                 output.push('\n');
             }
@@ -575,7 +632,8 @@ async fn poll_remote_job(
         state = JobState::Failed { exit_code: -1 };
     }
 
-    Ok((state, output))
+    // Fewer lines than asked for: that was the whole log.
+    Ok((state, output, lines < tail_lines))
 }
 
 async fn cancel_remote_job(
@@ -625,6 +683,20 @@ pub async fn start_job_with_secrets(
     executor: &dyn CommandExecutor,
     secrets: Option<&dyn SecretProvider>,
 ) -> Result<String> {
+    start_job_explained(session_id, command, "", is_local, executor, secrets).await
+}
+
+/// [`start_job_with_secrets`] that also records what the job is for: a
+/// frontend shows `explanation` beside the command (#821). It is not sent to
+/// the host.
+pub async fn start_job_explained(
+    session_id: &str,
+    command: &str,
+    explanation: &str,
+    is_local: bool,
+    executor: &dyn CommandExecutor,
+    secrets: Option<&dyn SecretProvider>,
+) -> Result<String> {
     // A masked-secret marker copied from earlier output is display text,
     // not the value — reject before anything starts, with an explanation
     // for the model (#750). Remote commands hit the same gate in the
@@ -639,6 +711,8 @@ pub async fn start_job_with_secrets(
         ));
     }
     let job_id = with_session(session_id, |session| Ok(job_id_for(session)))?;
+    let times = JobTimes::starting_now();
+    let explanation = explanation.trim();
 
     let pid = if is_local {
         // Detection follows the local shell's case rules: PowerShell names
@@ -651,16 +725,22 @@ pub async fn start_job_with_secrets(
         let resolved = secrets
             .map(|p| filar_transport::referenced_secrets_for_syntax(command, p, syntax))
             .unwrap_or_default();
-        let (child, output_buf, readers_open) = spawn_local_job(command, &resolved).await?;
+        let (child, output_buf, readers_open, output_clock) =
+            spawn_local_job(command, &resolved).await?;
         let pid = child.id();
         with_session(session_id, |session| {
             session.jobs.insert(
                 job_id.clone(),
                 JobRecord {
                     command: command.to_string(),
+                    explanation: explanation.to_string(),
+                    times,
+                    output_clock: Some(output_clock),
                     pid,
                     state: JobState::Running,
                     output: String::new(),
+                    polled_lines: 0,
+                    polled_whole: false,
                     log_path: None,
                     local_child: Some(child),
                     output_buf: Some(output_buf),
@@ -679,9 +759,14 @@ pub async fn start_job_with_secrets(
                 job_id.clone(),
                 JobRecord {
                     command: command.to_string(),
+                    explanation: explanation.to_string(),
+                    times,
+                    output_clock: None,
                     pid: Some(pid),
                     state: JobState::Running,
                     output: String::new(),
+                    polled_lines: 0,
+                    polled_whole: false,
                     log_path: Some(log_path),
                     local_child: None,
                     output_buf: None,
@@ -703,6 +788,29 @@ pub async fn start_job_with_secrets(
         "Background job started.\njob_id: {job_id}{pid_line}\nstatus: running\n\
          Poll with background_job_status; cancel with cancel_background_job."
     ))
+}
+
+/// Whether a polled tail shows that a remote job wrote something since the
+/// previous poll. The model may ask for another number of lines: the same log
+/// then gives another text, and one tail is the end of the other (#821).
+/// `old_whole`: the old tail was the whole log, so any line before it is new.
+fn output_is_new(
+    old: &str,
+    (old_lines, old_whole): (u32, bool),
+    new: &str,
+    new_lines: u32,
+) -> bool {
+    if new.is_empty() || old == new {
+        return false;
+    }
+    let is_end_of = |short: &str, long: &str| {
+        !short.is_empty()
+            && long
+                .strip_suffix(short)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('\n'))
+    };
+    old_lines == new_lines
+        || !(is_end_of(new, old) || (is_end_of(old, new) && !old_whole))
 }
 
 /// Poll job status (subject to executor timeout, not job lifetime).
@@ -762,14 +870,27 @@ pub async fn job_status(
         return Err(CoreError::Other(format!("job {job_id} has no pid")));
     };
 
-    let (new_state, output) = poll_remote_job(executor, pid, &log, tail_lines).await?;
+    let (new_state, output, whole_log) = poll_remote_job(executor, pid, &log, tail_lines).await?;
 
     with_session(session_id, |session| {
         if let Some(record) = session.jobs.get_mut(job_id) {
+            let now = Instant::now();
+            record.times.last_poll = Some(now);
+            let asked = (record.polled_lines, record.polled_whole);
+            if output_is_new(&record.output, asked, &output, tail_lines) {
+                record.times.last_output = Some(now);
+            }
             record.state = new_state.clone();
-            record.output = output.clone();
+            // `tail_lines = 0` asks for the state only: the last known tail
+            // stays, for the panel and for the next comparison (#821).
+            if !output.is_empty() {
+                record.output = output.clone();
+                record.polled_lines = tail_lines;
+                record.polled_whole = whole_log;
+            }
             if !matches!(record.state, JobState::Running) {
                 record.pid = None;
+                record.times.finished = Some(now);
             }
         }
         Ok(())
@@ -850,6 +971,7 @@ pub async fn cancel_job(
                     let _ = child.start_kill();
                 }
                 record.state = JobState::Cancelled;
+                record.times.finished = Some(Instant::now());
                 record.local_child = None;
                 record.pid = None;
             }
@@ -867,6 +989,7 @@ pub async fn cancel_job(
         with_session(session_id, |session| {
             if let Some(record) = session.jobs.get_mut(job_id) {
                 record.state = JobState::Cancelled;
+                record.times.finished = Some(Instant::now());
                 record.pid = None;
             }
             Ok(())
@@ -910,6 +1033,10 @@ pub struct JobSnapshot {
     pub job_id: String,
     /// Command the job runs.
     pub command: String,
+    /// What the job is for, as the model explained it; may be empty (#821).
+    pub explanation: String,
+    /// When it started, last wrote something, was last polled, ended (#821).
+    pub times: JobTimes,
     /// Lifecycle state (for remote jobs: as of the last poll).
     pub state: JobState,
     /// Last `tail_lines` lines of output.
@@ -919,7 +1046,7 @@ pub struct JobSnapshot {
     /// `false` while a local job's output may still grow: its stdout/stderr
     /// readers have not reached EOF, even if the process already exited.
     /// A frontend keeps refreshing until this is `true`. Always `true` for
-    /// remote jobs (their output is whatever the last poll returned).
+    /// remote jobs (their output is what the last poll with output returned).
     pub output_settled: bool,
 }
 
@@ -945,6 +1072,9 @@ pub fn snapshot(session_id: &str, tail_lines: usize) -> Vec<JobSnapshot> {
             // polling before the EOF release (#749 review).
             let growing = readers_still_open(record);
             let output_tail = local_output_tail(record, tail_lines, growing);
+            if let Some(clock) = &record.output_clock {
+                record.times.last_output = *clock.lock().unwrap_or_else(|e| e.into_inner());
+            }
             let output_settled = !growing;
             let num = id
                 .strip_prefix("job-")
@@ -955,6 +1085,8 @@ pub fn snapshot(session_id: &str, tail_lines: usize) -> Vec<JobSnapshot> {
                 JobSnapshot {
                     job_id: id.clone(),
                     command: record.command.clone(),
+                    explanation: record.explanation.clone(),
+                    times: record.times,
                     state: record.state.clone(),
                     output_tail,
                     remote: record.log_path.is_some(),
@@ -1196,11 +1328,78 @@ mod tests {
         assert_eq!(cmds[0], LOG_DIR_PROBE);
         assert!(cmds[1].contains("nohup sh -c"));
         assert!(cmds.iter().any(|c| c.contains("rm -f")));
+        let times = snapshot(&sid, 10).remove(0).times;
+        assert!(times.finished.is_some() && times.last_poll == times.finished);
+        assert_eq!(times.last_output, times.last_poll, "the last poll brought new output");
     }
 
     #[test]
     fn snapshot_of_unknown_session_is_empty() {
         assert!(snapshot(&test_session(), 10).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_poll_without_lines_keeps_the_last_output_and_its_age() {
+        let sid = test_session();
+        let running = |tail: &str| {
+            ok(&format!("__FILAR_STATUS__=running\n__FILAR_OUTPUT__\n{tail}"))
+        };
+        let exec = MockExecutor {
+            responses: StdMutex::new(vec![
+                ok("__FILAR_LOGDIR__=/tmp\n"),
+                ok("__FILAR_PID__=4242\n"),
+                running("b\nc\n"),
+                running(""),
+                running("a\nb\nc\n"),
+                running("a\nb\nc\nd\n"),
+                running("\ne\n"),
+                running("a\nb\nc\nd\n\ne\n"),
+            ]),
+            commands: StdMutex::new(vec![]),
+        };
+        start_job(&sid, "sleep 9", false, &exec).await.unwrap();
+        let seen = || {
+            let jobs = snapshot(&sid, 10);
+            (jobs[0].output_tail.clone(), jobs[0].times.last_output)
+        };
+        job_status(&sid, "job-1", 2, false, &exec).await.unwrap();
+        let first = seen();
+        assert!(first.1.is_some());
+        let reply = job_status(&sid, "job-1", 0, false, &exec).await.unwrap();
+        assert!(!reply.contains("b\nc"), "the model gets what it asked for: {reply}");
+        assert_eq!(seen(), first);
+        job_status(&sid, "job-1", 50, false, &exec).await.unwrap();
+        assert_eq!(seen().1, first.1, "the log did not grow");
+        let before = Instant::now();
+        job_status(&sid, "job-1", 50, false, &exec).await.unwrap();
+        assert!(seen().1 >= Some(before), "now it did");
+        // A full tail that starts with a blank line is not the whole log.
+        let last = |lines| job_status(&sid, "job-1", lines, false, &exec);
+        last(2).await.unwrap();
+        let blank = seen().1;
+        last(50).await.unwrap();
+        assert_eq!(seen().1, blank);
+    }
+
+    #[test]
+    fn another_tail_length_is_not_new_output() {
+        let output_is_new_whole = |old: &str, asked, new: &str, lines| {
+            super::output_is_new(old, (asked, true), new, lines)
+        };
+        let output_is_new = |old: &str, asked, new: &str, lines| {
+            super::output_is_new(old, (asked, false), new, lines)
+        };
+        assert!(!output_is_new("b\nc", 2, "a\nb\nc", 3), "more of the same log");
+        assert!(!output_is_new("a\nb\nc", 3, "c", 1), "less of it");
+        assert!(!output_is_new("c", 1, "c", 1));
+        assert!(!output_is_new("c", 1, "", 1));
+        assert!(output_is_new("", 1, "c", 1), "the first output");
+        assert!(output_is_new("b\nc", 2, "b\nc\nd", 3));
+        assert!(output_is_new("c", 1, "b\ncc", 2), "a line's end is not a line");
+        // The whole log was seen, so a repeated line is output too.
+        assert!(output_is_new_whole("w", 20, "w\nw", 50));
+        assert!(!output_is_new_whole("w\nw", 50, "w", 1), "less of it");
+        assert!(output_is_new("a", 5, "a\na", 5));
     }
 
     #[test]
@@ -1233,6 +1432,7 @@ mod tests {
         assert_eq!(snaps[0].state, JobState::Running);
         assert!(snaps[0].remote);
         assert!(snaps[0].output_settled, "remote output is whatever was polled");
+        assert_eq!(snaps[0].times.last_poll, None, "nobody has asked the host yet");
     }
 
     #[cfg(unix)]
@@ -1372,6 +1572,44 @@ mod tests {
         let cmds = exec.commands.lock().unwrap().clone();
         assert_eq!(cmds[2], LOG_DIR_PROBE);
         assert!(cmds[3].contains(&format!("/dev/shm/filar-job-{sid}-job-2.log")));
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_tells_what_a_local_job_is_for_and_when_it_spoke() {
+        let sid = test_session();
+        let exec = MockExecutor {
+            responses: StdMutex::new(vec![]),
+            commands: StdMutex::new(vec![]),
+        };
+        // Quiet, then one line, then quiet until cancelled.
+        #[cfg(unix)]
+        let cmd = "sleep 0.5; echo hi; sleep 60";
+        #[cfg(windows)]
+        let cmd = "Start-Sleep -Milliseconds 500; 'hi'; Start-Sleep 60";
+        start_job_explained(&sid, cmd, " Wait for the render ", true, &exec, None)
+            .await
+            .unwrap();
+        let first = snapshot(&sid, 10).remove(0);
+        assert_eq!(first.explanation, "Wait for the render");
+        assert_eq!((first.times.last_output, first.times.finished), (None, None));
+        let deadline = Instant::now() + SETTLE_DEADLINE;
+        let spoke = loop {
+            let snap = snapshot(&sid, 10).remove(0);
+            if snap.times.last_output.is_some() && !snap.output_tail.is_empty() {
+                break snap;
+            }
+            assert!(Instant::now() < deadline, "no output");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(spoke.times.last_output > Some(first.times.started));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(snapshot(&sid, 10).remove(0), spoke, "quiet: nothing changes");
+
+        cancel_job(&sid, "job-1", true, &exec).await.unwrap();
+        let ended = snapshot(&sid, 10).remove(0).times.finished;
+        assert!(ended.is_some());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(snapshot(&sid, 10).remove(0).times.finished, ended, "frozen");
     }
 
     /// No writable candidate: an honest refusal, nothing is started or
@@ -1683,10 +1921,15 @@ mod tests {
     #[test]
     fn live_output_withholds_incomplete_secret_prefix_until_eof() {
         let record = JobRecord {
+            explanation: String::new(),
+            times: JobTimes::starting_now(),
+            output_clock: None,
             command: "job".to_string(),
             pid: None,
             state: JobState::Running,
             output: String::new(),
+            polled_lines: 0,
+            polled_whole: false,
             log_path: None,
             local_child: None,
             output_buf: Some(Arc::new(Mutex::new("hello pre".to_string()))),
@@ -1721,10 +1964,15 @@ mod tests {
         // is a proper prefix of the value, but the output is a COMPLETE
         // match and must be masked whole, not cut down to a leaked `ab`.
         let record = JobRecord {
+            explanation: String::new(),
+            times: JobTimes::starting_now(),
+            output_clock: None,
             command: "job".to_string(),
             pid: None,
             state: JobState::Running,
             output: String::new(),
+            polled_lines: 0,
+            polled_whole: false,
             log_path: None,
             local_child: None,
             output_buf: Some(Arc::new(Mutex::new("abab".to_string()))),
@@ -1752,10 +2000,15 @@ mod tests {
         // incomplete second occurrence starts inside the complete match.
         // The match is shown whole (masked); the trailing `XYZ` is withheld.
         let mut record = JobRecord {
+            explanation: String::new(),
+            times: JobTimes::starting_now(),
+            output_clock: None,
             command: "job".to_string(),
             pid: None,
             state: JobState::Running,
             output: String::new(),
+            polled_lines: 0,
+            polled_whole: false,
             log_path: None,
             local_child: None,
             output_buf: Some(Arc::new(Mutex::new("ABCXYZABCXYZ".to_string()))),

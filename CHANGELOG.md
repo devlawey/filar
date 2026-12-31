@@ -13,6 +13,8 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ### Changed
 
+- The background-jobs panel (Ctrl+J) shows what a job is doing: its purpose in the agent's words, how long it has been running, when it last wrote something, its whole command, and for a remote job how long ago it was polled ([#821](https://github.com/devlawey/filar/issues/821)).
+- The agent keeps reports out of long background waits, where a typo in the tail cost the whole wait, and makes waiting loops print progress and exit non-zero on a timeout ([#821](https://github.com/devlawey/filar/issues/821)).
 - A split tab has one key-hint bar at the bottom of the screen instead of one in each pane: it shows the keys of the focused pane, clicks on it act there, and the freed rows go to the feeds and terminals. Panes side by side now need 77×11 ([#814](https://github.com/devlawey/filar/issues/814)).
 
 ### Fixed

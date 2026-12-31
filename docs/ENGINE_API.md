@@ -716,7 +716,7 @@ variables (#749): a remote job inherits the exported variable from the
 secret-wrapped executor at spawn (the wrapper unsets it right after), a local
 job gets them via the child's environment (`background::start_job_with_secrets`
 resolves them from an optional `SecretProvider`; `start_job` is the no-secrets
-form). On Windows the job's PowerShell script initialises `$NAME` from
+form; `start_job_explained` also records what the job is for). On Windows the job's PowerShell script initialises `$NAME` from
 `$env:NAME`, so the value never appears in the `-Command` line a process
 observer could read. Reference detection follows the local shell's case
 rules (PowerShell names are case-insensitive, POSIX exact). The pairs stay
@@ -1623,6 +1623,12 @@ let _agent = builder.log_sources(sources);
   connection. Whether the store then stops the query depends on the backend
   and any proxy in front of it (VictoriaLogs documents that it does). Kinds without an adapter in the
   build are reported by `build_log_sources` and not offered.
+
+## Upgrading from `engine-v3.7.0` (unreleased)
+
+| Change | Breaks | What to do |
+|--------|--------|------------|
+| `background::JobSnapshot` gained `explanation: String` and `times: JobTimes`; new `background::{JobTimes, start_job_explained}` (#821) | `JobSnapshot` literals | Add both fields (`JobTimes::starting_now()`). `JobTimes` holds moments (`started`, `started_at`, `finished`, `last_output`, `last_poll`), so a snapshot of a quiet job equals the previous one: measure ages when drawing. A remote job's `finished` is the poll that saw it ended. `start_job` and `start_job_with_secrets` are unchanged |
 
 ## Upgrading to `engine-v3.7.0`
 

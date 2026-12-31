@@ -1054,6 +1054,8 @@ pub struct App {
     /// Operations shown in the side panel, across all tabs (#431).
     /// Refreshed from the agent's background-job registry.
     pub operations: Vec<crate::ops::Operation>,
+    /// When the ages in the side panel were last due for a redraw (#821).
+    job_clock: Option<Instant>,
     /// The shared side panel (#431).
     pub side_panel: crate::side_panel::SidePanel,
 }
@@ -1483,6 +1485,7 @@ impl App {
             replay_preview: None,
             replay_runs: HashMap::new(),
             operations: Vec::new(),
+            job_clock: None,
             side_panel: crate::side_panel::SidePanel::default(),
         }
     }
@@ -9354,6 +9357,28 @@ impl App {
         })
     }
 
+    /// Whether the ages the panel shows ("12m", "output 20s ago") are due for
+    /// a redraw: once a second, and only while a background job runs (#821).
+    /// A quiet job changes nothing else, so nothing else would redraw it.
+    pub fn job_clock_due(&mut self, now: Instant) -> bool {
+        let running = self.operations.iter().any(|op| {
+            op.hosts
+                .iter()
+                .any(|h| h.times.is_some() && h.state == crate::ops::HostOpState::Running)
+        });
+        if !running {
+            self.job_clock = None;
+            return false;
+        }
+        let due = self
+            .job_clock
+            .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1));
+        if due {
+            self.job_clock = Some(now);
+        }
+        due
+    }
+
     /// What the side panel shows right now (#438): the fleet's difference
     /// table in the fleet layer once an operation has run there, the
     /// operations tree everywhere else.
@@ -11075,9 +11100,14 @@ mod tests {
         id: &str,
         state: filar_agent::background::JobState,
     ) -> filar_agent::background::JobSnapshot {
+        static STARTED: std::sync::OnceLock<filar_agent::background::JobTimes> =
+            std::sync::OnceLock::new();
         filar_agent::background::JobSnapshot {
             job_id: id.into(),
             command: format!("run {id}"),
+            explanation: String::new(),
+            // The same job started once, however often it is looked at.
+            times: *STARTED.get_or_init(filar_agent::background::JobTimes::starting_now),
             state,
             output_tail: String::new(),
             remote: false,
@@ -11198,6 +11228,22 @@ mod tests {
         assert!(app.side_panel.open);
         app.handle_key(ctrl_key('j'));
         assert!(!app.side_panel.open);
+    }
+
+    /// #821: ages tick once a second while a job runs, and never otherwise.
+    #[test]
+    fn the_job_clock_ticks_only_while_a_job_runs() {
+        use filar_agent::background::JobState;
+        let mut app = App::new("local".into(), CommandConfirmMode::Always);
+        let now = Instant::now();
+        assert!(!app.job_clock_due(now), "no jobs");
+        app.refresh_operations_with(|_| vec![job("job-1", JobState::Running)]);
+        assert!(app.job_clock_due(now));
+        assert!(!app.job_clock_due(now + Duration::from_millis(500)));
+        assert!(app.job_clock_due(now + Duration::from_secs(1)));
+        app.refresh_operations_with(|_| vec![job("job-1", JobState::Done { exit_code: 0 })]);
+        assert!(!app.job_clock_due(now + Duration::from_secs(9)), "finished");
+        assert!(!app.operations_need_refresh());
     }
 
     /// #811: what is on screen, not only the focus flag.

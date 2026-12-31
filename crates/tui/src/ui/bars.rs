@@ -1122,6 +1122,8 @@ mod tests {
             vec![filar_agent::background::JobSnapshot {
                 job_id: "job-1".into(),
                 command: "sleep 5".into(),
+                explanation: String::new(),
+                times: filar_agent::background::JobTimes::starting_now(),
                 state: filar_agent::background::JobState::Running,
                 output_tail: String::new(),
                 remote: false,

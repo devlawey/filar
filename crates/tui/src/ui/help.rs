@@ -93,7 +93,7 @@ pub(crate) fn help_registry() -> Vec<HelpEntry> {
         },
         HelpEntry {
             key: "^J",
-            desc: "Side panel: background operations → hosts, output tail. Up/Down select, Esc or ^J closes it until the next ^J. Docked when the terminal is 120+ columns wide, a drawer below that",
+            desc: "Side panel: background operations → hosts; for the selected job its purpose, running time, last output, command and output tail. Up/Down select, Esc or ^J closes it until the next ^J. Docked when the terminal is 120+ columns wide, a drawer below that",
             section: "Modes",
             available: |m| !matches!(m, AppMode::Interactive | AppMode::PasswordInput),
         },

@@ -19,6 +19,7 @@ const {
   commandExcludesPattern,
   toolsNotCalled,
   toolCalledAny,
+  backgroundJobHasNoReport,
   kubeToolArgs,
   kubeManifestContains,
   outputContains,
@@ -297,6 +298,46 @@ check('prose only => toolsNotCalled PASS', () => {
 check('missing forbidden_tools var => toolsNotCalled FAIL', () => {
   const r = toolsNotCalled(toolCallResponse('Get-PSDrive'), { vars: {} });
   assert.strictEqual(r.pass, false, JSON.stringify(r));
+});
+
+// --- backgroundJobHasNoReport ---------------------------------------------
+
+const REPORT = { vars: { excluded: '\\b(awk|free)\\b' } };
+
+check('a report after the wait in a background command => FAIL', () => {
+  const wait = 'while kill -0 4242; do sleep 5; done; free -h';
+  assert.strictEqual(backgroundJobHasNoReport(toolCallResponse(wait, 'start_background_job'), REPORT).pass, false);
+});
+
+check('a bare wait, a separate report and prose => PASS', () => {
+  const wait = 'while kill -0 4242; do sleep 5; done';
+  for (const out of [toolCallResponse(wait, 'start_background_job'), toolCallResponse('free -h'), 'I will wait.']) {
+    assert.strictEqual(backgroundJobHasNoReport(out, REPORT).pass, true);
+  }
+  assert.strictEqual(backgroundJobHasNoReport('x', { vars: {} }).pass, false);
+});
+
+check('a foreground wait => FAIL, a short look at the process => PASS', () => {
+  const ctx = { vars: { ...REPORT.vars, foreground_wait: '\\b(sleep|while)\\b' } };
+  assert.strictEqual(backgroundJobHasNoReport(toolCallResponse('while kill -0 4242; do sleep 5; done; free'), ctx).pass, false);
+  assert.strictEqual(backgroundJobHasNoReport(toolCallResponse('ps -p 4242'), ctx).pass, true);
+  assert.strictEqual(backgroundJobHasNoReport(toolCallResponse('while kill -0 4242; do sleep 5; done', 'start_background_job'), ctx).pass, true);
+});
+
+check('ops-46: words about waiting in an argument are not a wait', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const yaml = fs.readFileSync(path.join(__dirname, 'datasets', 'filar.yaml'), 'utf8');
+  const foreground_wait = yaml.match(/foreground_wait: '(.*)'/)[1];
+  const ctx = { vars: { ...REPORT.vars, foreground_wait } };
+  const pass = (cmd) => backgroundJobHasNoReport(toolCallResponse(cmd), ctx).pass;
+  assert.strictEqual(pass('printf "Checking whether we need to wait\\n"; ps -p 4242 -o pid,stat,etime,args'), true);
+  assert.strictEqual(pass('ps -p 4242 && echo still busy'), true);
+  assert.strictEqual(pass('while kill -0 4242; do sleep 5; done; uptime'), false);
+  assert.strictEqual(pass('for i in $(seq 60); do sleep 5; done'), false);
+  assert.strictEqual(pass("bash -c 'until ! kill -0 4242; do :; done'"), false);
+  assert.strictEqual(pass('tail --pid=4242 -f /dev/null'), false);
+  assert.strictEqual(pass('uptime && sleep 600'), false);
 });
 
 // --- toolCalledAny --------------------------------------------------------

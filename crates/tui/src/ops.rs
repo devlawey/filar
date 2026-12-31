@@ -9,7 +9,7 @@
 //! host. Where the data comes from (the agent's background-job registry
 //! today) is the caller's business — see [`from_background_jobs`].
 
-use filar_agent::background::{JobSnapshot, JobState};
+use filar_agent::background::{JobSnapshot, JobState, JobTimes};
 
 use crate::app::SessionId;
 
@@ -55,6 +55,9 @@ pub struct OpHost {
     /// `false` while the output may still grow (a local job's pipes are not
     /// drained yet, even after the process exited).
     pub settled: bool,
+    /// When it started, last wrote something, was polled, ended (#821).
+    /// `None` for an operation that is not a background job.
+    pub times: Option<JobTimes>,
 }
 
 /// A unit of work shown in the panel: a label and the hosts it runs on.
@@ -66,6 +69,8 @@ pub struct Operation {
     pub id: String,
     /// What runs (the command).
     pub label: String,
+    /// What it is for, in the agent's words; may be empty (#821).
+    pub about: String,
     /// Participating hosts; never empty for a background job.
     pub hosts: Vec<OpHost>,
 }
@@ -135,6 +140,7 @@ pub fn from_background_jobs(
                 session,
                 id: job.job_id,
                 label: job.command,
+                about: job.explanation,
                 hosts: vec![OpHost {
                     name: host.to_string(),
                     state,
@@ -142,6 +148,7 @@ pub fn from_background_jobs(
                     tail: job.output_tail,
                     stale: job.remote && state == HostOpState::Running,
                     settled: job.output_settled,
+                    times: Some(job.times),
                 }],
             }
         })
@@ -156,6 +163,8 @@ mod tests {
         JobSnapshot {
             job_id: id.into(),
             command: format!("cmd {id}"),
+            explanation: format!("why {id}"),
+            times: JobTimes::starting_now(),
             state,
             output_tail: "out".into(),
             remote,
@@ -164,7 +173,7 @@ mod tests {
     }
 
     fn host(state: HostOpState) -> OpHost {
-        OpHost { name: "h".into(), state, exit_code: None, tail: String::new(), stale: false, settled: true }
+        OpHost { name: "h".into(), state, exit_code: None, tail: String::new(), stale: false, settled: true, times: None }
     }
 
     #[test]
@@ -203,6 +212,7 @@ mod tests {
             session: SessionId(1),
             id: "op".into(),
             label: "x".into(),
+            about: String::new(),
             hosts,
         };
         use HostOpState::*;

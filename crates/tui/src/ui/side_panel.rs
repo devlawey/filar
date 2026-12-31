@@ -2,7 +2,7 @@
 //!
 //! Draws whatever [`crate::side_panel::PanelContent`] the panel holds. For
 //! operations: the "operation → hosts" tree on top, the selected host's
-//! output tail below. Every state carries a glyph *and* a word, so nothing
+//! purpose, timing, command and output tail below. Every state carries a glyph *and* a word, so nothing
 //! is told apart by colour alone — the ASCII glyph set included.
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -10,12 +10,15 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
+use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use filar_agent::background::JobTimes;
 
 use crate::app::App;
 use crate::ops::{HostOpState, Operation};
 use crate::side_panel::{summary_rows, tree_rows, PanelContent, SummaryRow, TreeRow};
-use crate::ui::text::{sanitize_output, strip_emoji, wrap_text};
+use crate::ui::text::{display_command, sanitize_output, strip_emoji, wrap_line, wrap_text};
 use crate::ui::theme::Glyphs;
 
 /// Render the side panel into `area`.
@@ -25,6 +28,11 @@ pub(crate) fn render_side_panel(f: &mut Frame, app: &App, area: Rect) {
 
 /// Render with an explicit glyph set so tests can pin the ASCII fallback.
 fn render_side_panel_with_glyphs(f: &mut Frame, app: &App, area: Rect, glyphs: &Glyphs) {
+    render_side_panel_at(f, app, area, glyphs, Instant::now());
+}
+
+/// Render as of `now`: ages of background jobs are measured to it.
+fn render_side_panel_at(f: &mut Frame, app: &App, area: Rect, glyphs: &Glyphs, now: Instant) {
     f.render_widget(Clear, area);
     let focused = app.side_panel.open;
     let border = if focused {
@@ -48,7 +56,7 @@ fn render_side_panel_with_glyphs(f: &mut Frame, app: &App, area: Rect, glyphs: &
     let inner = block.inner(area);
     f.render_widget(block, area);
     match content {
-        PanelContent::Operations => render_operations(f, app, inner, glyphs),
+        PanelContent::Operations => render_operations(f, app, inner, glyphs, now),
         PanelContent::FleetSummary => render_fleet_summary(f, app, inner, glyphs),
     }
 }
@@ -365,7 +373,7 @@ fn state_style(app: &App, state: HostOpState) -> Style {
     }
 }
 
-fn render_operations(f: &mut Frame, app: &App, area: Rect, glyphs: &Glyphs) {
+fn render_operations(f: &mut Frame, app: &App, area: Rect, glyphs: &Glyphs, now: Instant) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -401,12 +409,31 @@ fn render_operations(f: &mut Frame, app: &App, area: Rect, glyphs: &Glyphs) {
         .skip(offset)
         .take(tree_h as usize)
         .map(|(i, row)| {
-            let (indent, glyph, state, text) = row_text(ops, *row, glyphs);
-            let used = indent.width() + glyph.width();
+            let (indent, glyph, state, text) = row_text(ops, *row, glyphs, now);
+            // How long a job has been running, at the right edge, so jobs
+            // are compared without selecting each (#821).
+            let age = match row {
+                TreeRow::Operation(i) if state == HostOpState::Running => ops[*i]
+                    .hosts
+                    .iter()
+                    .find_map(|h| h.times)
+                    .map(|t| format!(" {}", age_text(now.saturating_duration_since(t.started)))),
+                _ => None,
+            }
+            .unwrap_or_default();
+            let used = indent.width() + glyph.width() + age.width();
             let mut line = Line::from(vec![
                 Span::raw(indent),
                 Span::styled(glyph, state_style(app, state)),
-                Span::raw(fit(&text, width.saturating_sub(used))),
+                Span::raw(if age.is_empty() {
+                    fit(&text, width.saturating_sub(used))
+                } else {
+                    let room = width.saturating_sub(used);
+                    let text = fit(&text, room);
+                    let pad = " ".repeat(room.saturating_sub(text.width()));
+                    format!("{text}{pad}")
+                }),
+                Span::styled(age, app.theme.dim()),
             ]);
             if i == selected && app.side_panel.open {
                 line = line.style(Style::default().add_modifier(Modifier::REVERSED));
@@ -420,11 +447,16 @@ fn render_operations(f: &mut Frame, app: &App, area: Rect, glyphs: &Glyphs) {
     f.render_widget(Paragraph::new(Span::styled(sep, app.theme.muted())), chunks[1]);
 
     let (op_idx, host_idx) = rows[selected].target();
-    render_tail(f, app, chunks[2], &ops[op_idx], host_idx, glyphs);
+    render_details(f, app, chunks[2], &ops[op_idx], host_idx, glyphs, now);
 }
 
 /// Indent, glyph, state and text of a tree row.
-fn row_text(ops: &[Operation], row: TreeRow, glyphs: &Glyphs) -> (&'static str, &'static str, HostOpState, String) {
+fn row_text(
+    ops: &[Operation],
+    row: TreeRow,
+    glyphs: &Glyphs,
+    now: Instant,
+) -> (&'static str, &'static str, HostOpState, String) {
     match row {
         TreeRow::Operation(i) => {
             let op = &ops[i];
@@ -433,7 +465,12 @@ fn row_text(ops: &[Operation], row: TreeRow, glyphs: &Glyphs) -> (&'static str, 
                 "",
                 state_glyph(state, glyphs),
                 state,
-                format!(" {} {}", op.id, one_line(&op.label)),
+                // The purpose tells jobs apart; waiting loops all begin alike.
+                format!(
+                    " {} {}",
+                    op.id,
+                    one_line(if op.about.is_empty() { &op.label } else { &op.about })
+                ),
             )
         }
         TreeRow::Host(i, h) => {
@@ -442,14 +479,14 @@ fn row_text(ops: &[Operation], row: TreeRow, glyphs: &Glyphs) -> (&'static str, 
                 "  ",
                 state_glyph(host.state, glyphs),
                 host.state,
-                format!(" {} {} {}", host.name, glyphs.middle_dot, host_state_text(host)),
+                format!(" {} {} {}", host.name, glyphs.middle_dot, host_state_text(host, now)),
             )
         }
     }
 }
 
-/// "running", "done", "failed (exit 3)", "running (as of last poll)" …
-fn host_state_text(host: &crate::ops::OpHost) -> String {
+/// "running", "done", "failed (exit 3)", "running (polled 3m ago)" …
+fn host_state_text(host: &crate::ops::OpHost, now: Instant) -> String {
     let mut s = host.state.label().to_string();
     if let Some(code) = host.exit_code {
         if host.state == HostOpState::Failed {
@@ -457,12 +494,104 @@ fn host_state_text(host: &crate::ops::OpHost) -> String {
         }
     }
     if host.stale {
-        s.push_str(" (as of last poll)");
+        s.push_str(&match host.times {
+            Some(JobTimes {
+                last_poll: Some(at), ..
+            }) => format!(" (polled {} ago)", age_text(now.saturating_duration_since(at))),
+            Some(_) => " (not polled yet)".to_string(),
+            None => " (as of last poll)".to_string(),
+        });
     }
     s
 }
 
-fn render_tail(f: &mut Frame, app: &App, area: Rect, op: &Operation, host_idx: usize, glyphs: &Glyphs) {
+/// An age in the largest units that matter: `45s`, `12m`, `1h 05m`, `2d 3h`.
+fn age_text(age: Duration) -> String {
+    let secs = age.as_secs();
+    let (mins, hours) = (secs / 60, secs / 3600);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if mins < 60 {
+        format!("{mins}m")
+    } else if hours < 24 {
+        format!("{hours}h {:02}m", mins % 60)
+    } else {
+        format!("{}d {}h", hours / 24, hours % 24)
+    }
+}
+
+/// How long a job runs or ran, since when, and how long it has been silent —
+/// a quiet job must not look like a stuck panel (#821).
+fn timing_parts(host: &crate::ops::OpHost, times: &JobTimes, now: Instant) -> Vec<String> {
+    let age = |at: Instant| age_text(now.saturating_duration_since(at));
+    let started = chrono::DateTime::<chrono::Local>::from(times.started_at);
+    let mut parts = Vec::new();
+    match times.finished {
+        Some(end) => {
+            let ran = age_text(end.saturating_duration_since(times.started));
+            // A remote job's end is known only from a poll after it.
+            let word = if times.last_poll.is_some() && host.state != HostOpState::Cancelled {
+                "ran up to"
+            } else {
+                "ran"
+            };
+            parts.push(format!("{word} {ran}"));
+        }
+        None => parts.push(format!("running {}", age(times.started))),
+    }
+    let format = if chrono::Local::now().date_naive() == started.date_naive() {
+        "since %H:%M"
+    } else {
+        "since %d.%m %H:%M"
+    };
+    parts.push(started.format(format).to_string());
+    if times.finished.is_none() {
+        parts.push(match times.last_output {
+            Some(at) => format!("output {} ago", age(at)),
+            None => "no output yet".to_string(),
+        });
+    }
+    parts
+}
+
+/// `text` wrapped to `width` in at most `max` rows, a cut marked with `…`.
+fn wrapped(text: &str, width: usize, max: usize) -> Vec<String> {
+    let mut rows: Vec<String> = text
+        .lines()
+        .flat_map(|l| wrap_line(&Line::raw(l.to_string()), width.max(1)))
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect();
+    if rows.len() > max {
+        rows.truncate(max);
+        if let Some(last) = rows.last_mut() {
+            *last = if last.width() < width {
+                format!("{last}…")
+            } else {
+                fit(&format!("{last}…"), width)
+            };
+        }
+    }
+    rows
+}
+
+/// Most rows of the purpose in the details.
+const MAX_ABOUT_ROWS: usize = 3;
+
+/// The selected host: state, then for a background job what it is for, its
+/// timing and its whole command (#821), then the output tail.
+///
+/// State, timing and output come first when rows are short: the output keeps
+/// at least half of them, or all it needs; the purpose and the command share
+/// the rest.
+fn render_details(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    op: &Operation,
+    host_idx: usize,
+    glyphs: &Glyphs,
+    now: Instant,
+) {
     let Some(host) = op.hosts.get(host_idx) else {
         return;
     };
@@ -470,8 +599,9 @@ fn render_tail(f: &mut Frame, app: &App, area: Rect, op: &Operation, host_idx: u
         return;
     }
     let width = area.width as usize;
+    let height = area.height as usize;
     let glyph = state_glyph(host.state, glyphs);
-    let header = Line::from(vec![
+    let mut lines = vec![Line::from(vec![
         Span::styled(glyph.to_string(), state_style(app, host.state)),
         Span::styled(
             fit(
@@ -479,22 +609,71 @@ fn render_tail(f: &mut Frame, app: &App, area: Rect, op: &Operation, host_idx: u
                     " {} {d} {} {d} {}",
                     host.name,
                     op.id,
-                    host_state_text(host),
+                    host_state_text(host, now),
                     d = glyphs.middle_dot
                 ),
                 width.saturating_sub(glyph.width()),
             ),
             app.theme.dim(),
         ),
-    ]);
-    let body_h = area.height.saturating_sub(1) as usize;
+    ])];
     let clean = strip_emoji(&host.tail).replace('\t', "    ");
-    let all: Vec<&str> = clean.lines().collect();
-    let mut lines = vec![header];
-    if all.is_empty() {
-        lines.push(Line::from(Span::styled(" (no output yet)", app.theme.muted())));
+    let tail: Vec<&str> = clean.lines().collect();
+
+    if let Some(times) = &host.times {
+        let room = width.saturating_sub(1);
+        let sep = format!(" {} ", glyphs.middle_dot);
+        let timing = pack_hint(&timing_parts(host, times, now), &sep, room);
+        let output_rows = tail.len().max(1).min((height / 2).max(3));
+        let mut free = height.saturating_sub(lines.len() + output_rows);
+        let timing_rows = timing.len().min(free);
+        free -= timing_rows;
+        // One row goes to the rule between the details and the output.
+        let mut free = free.saturating_sub(1);
+        let about = if op.about.is_empty() {
+            Vec::new()
+        } else {
+            // A row is left for the command: the purpose is in the tree too.
+            let max = free.saturating_sub(1).min(MAX_ABOUT_ROWS);
+            wrapped(&display_command(&op.about), room, max)
+        };
+        free -= about.len();
+        let command = wrapped(
+            // As the confirmation window shows it: characters are never
+            // dropped from a command, or it would read as another one.
+            &format!("$ {}", display_command(&op.label)),
+            room,
+            free,
+        );
+        let details = about.len() + command.len();
+        lines.extend(about.into_iter().map(|r| Line::raw(format!(" {r}"))));
+        lines.extend(
+            timing
+                .into_iter()
+                .take(timing_rows)
+                .map(|r| Line::styled(format!(" {r}"), app.theme.dim())),
+        );
+        lines.extend(
+            command
+                .into_iter()
+                .map(|r| Line::styled(format!(" {r}"), app.theme.muted())),
+        );
+        if details > 0 {
+            let rule = glyphs.separator.repeat(width / glyphs.separator.width().max(1));
+            lines.push(Line::styled(rule, app.theme.muted()));
+        }
+    }
+
+    let body_h = height.saturating_sub(lines.len());
+    if tail.is_empty() {
+        let text = if host.state == HostOpState::Running {
+            " (no output yet)"
+        } else {
+            " (no output)"
+        };
+        lines.push(Line::from(Span::styled(text, app.theme.muted())));
     } else {
-        for l in &all[all.len().saturating_sub(body_h)..] {
+        for l in &tail[tail.len().saturating_sub(body_h)..] {
             lines.push(Line::from(Span::raw(fit(&format!(" {l}"), width))));
         }
     }
@@ -506,11 +685,10 @@ fn one_line(s: &str) -> String {
     // Tabs and control characters never reach a span (#799).
     let shown = crate::ui::text::display_command(s);
     let first = shown.lines().next().unwrap_or("");
-    let cleaned = strip_emoji(first);
     if shown.lines().nth(1).is_some() {
-        format!("{cleaned} …")
+        format!("{first} …")
     } else {
-        cleaned
+        first.to_string()
     }
 }
 
@@ -552,10 +730,12 @@ mod tests {
         assert_eq!(one_line("a\tb"), "a       b");
         assert_eq!(one_line("cat << EOF\r\nx\nEOF"), "cat << EOF …");
         assert_eq!(one_line("uptime\n"), "uptime");
+        // A purpose in any script stays readable in the tree (#821).
+        assert_eq!(one_line("等待任务完成"), "等待任务完成");
     }
 
         fn host(name: &str, state: HostOpState, exit: Option<i32>, tail: &str) -> OpHost {
-        OpHost { name: name.into(), state, exit_code: exit, tail: tail.into(), stale: false, settled: true }
+        OpHost { name: name.into(), state, exit_code: exit, tail: tail.into(), stale: false, settled: true, times: None }
     }
 
     fn app_with_ops() -> App {
@@ -565,24 +745,28 @@ mod tests {
                 session: SessionId(1),
                 id: "job-1".into(),
                 label: "tail -f /var/log/syslog".into(),
+                about: String::new(),
                 hosts: vec![host("web-01", HostOpState::Running, None, "line a\nline b")],
             },
             Operation {
                 session: SessionId(1),
                 id: "job-2".into(),
                 label: "make".into(),
+                about: String::new(),
                 hosts: vec![host("web-01", HostOpState::Done, Some(0), "")],
             },
             Operation {
                 session: SessionId(1),
                 id: "job-3".into(),
                 label: "false".into(),
+                about: String::new(),
                 hosts: vec![host("db", HostOpState::Failed, Some(1), "")],
             },
             Operation {
                 session: SessionId(1),
                 id: "job-4".into(),
                 label: "sleep 99".into(),
+                about: String::new(),
                 hosts: vec![host("db", HostOpState::Cancelled, None, "")],
             },
         ];
@@ -628,9 +812,9 @@ mod tests {
         let text = render(&app, 40, 20, &Glyphs::UNICODE);
         assert!(text.contains("line a"), "{text}");
         assert!(text.contains("line b"), "{text}");
-        app.side_panel.selected = 2; // job-2, no output
+        app.side_panel.selected = 2; // job-2, finished without output
         let text = render(&app, 40, 20, &Glyphs::UNICODE);
-        assert!(text.contains("(no output yet)"), "{text}");
+        assert!(text.contains("(no output)"), "{text}");
     }
 
     #[test]
@@ -640,6 +824,153 @@ mod tests {
         app.side_panel.selected = 0;
         let text = render(&app, 60, 20, &Glyphs::UNICODE);
         assert!(text.contains("as of last poll"), "{text}");
+    }
+
+    // ── What a background job is doing (#821) ───────────────────────
+
+    const LOOP: &str = "for i in $(seq 1 400); do\n  pgrep -x render >/dev/null || exit 0\n  \
+        echo \"waiting $i/400\"; sleep 5\ndone\necho timeout; exit 3";
+
+    /// One job started `now - 12 min`; returns the app and `now`.
+    fn app_with_job(edit: impl FnOnce(&mut Operation, Instant)) -> (App, Instant) {
+        let mut times = JobTimes::starting_now();
+        let now = times.started + Duration::from_secs(12 * 60 + 5);
+        times.last_output = Some(now - Duration::from_secs(20));
+        let mut op = Operation {
+            session: SessionId(1),
+            id: "job-4".into(),
+            label: LOOP.into(),
+            about: "Жду окончания рендера".into(),
+            hosts: vec![OpHost {
+                times: Some(times),
+                ..host("local", HostOpState::Running, None, "waiting 143/400\nwaiting 144/400")
+            }],
+        };
+        edit(&mut op, now);
+        let mut app = App::new("test".into(), CommandConfirmMode::Always);
+        app.operations = vec![op];
+        (app, now)
+    }
+
+    fn render_at(app: &App, w: u16, h: u16, glyphs: &Glyphs, now: Instant) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| render_side_panel_at(f, app, f.area(), glyphs, now)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n")
+            .collect()
+    }
+
+    #[test]
+    fn a_running_job_shows_its_purpose_timing_command_and_output() {
+        let (app, now) = app_with_job(|_, _| {});
+        let text = render_at(&app, 44, 30, &Glyphs::UNICODE, now);
+        let row = text.lines().find(|l| l.contains("▸ job-4")).unwrap();
+        assert!(row.contains("job-4 Жду окончания рендера"), "{text}");
+        assert!(row.trim_end().ends_with("12m"), "the age is on the row: {row}");
+        assert!(text.contains("running 12m · since "), "{text}");
+        assert!(text.contains("output 20s ago"), "{text}");
+        for part in ["$ for i in $(seq 1 400); do", "pgrep -x render", "echo timeout; exit 3"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(text.contains("waiting 144/400"), "{text}");
+        assert!(!text.contains('…'), "nothing is cut here: {text}");
+    }
+
+    #[test]
+    fn a_silent_job_says_for_how_long_it_runs() {
+        let (app, now) = app_with_job(|op, _| {
+            op.hosts[0].tail.clear();
+            op.hosts[0].times.as_mut().unwrap().last_output = None;
+        });
+        let text = render_at(&app, 60, 24, &Glyphs::ASCII, now);
+        assert!(text.contains("running 12m") && text.contains("no output yet"), "{text}");
+        assert!(!text.contains('·') && !text.contains('─'), "ASCII only: {text}");
+    }
+
+    #[test]
+    fn a_remote_job_says_when_it_was_polled() {
+        let (mut app, now) = app_with_job(|op, now| {
+            op.hosts[0].stale = true;
+            op.hosts[0].times.as_mut().unwrap().last_poll = Some(now - Duration::from_secs(185));
+        });
+        let text = render_at(&app, 60, 24, &Glyphs::UNICODE, now);
+        assert!(text.contains("running (polled 3m ago)"), "{text}");
+        app.operations[0].hosts[0].times.as_mut().unwrap().last_poll = None;
+        let text = render_at(&app, 60, 24, &Glyphs::UNICODE, now);
+        assert!(text.contains("running (not polled yet)"), "{text}");
+    }
+
+    #[test]
+    fn a_finished_job_shows_how_long_it_ran_and_stops_counting() {
+        let (mut app, now) = app_with_job(|op, now| {
+            op.hosts[0].state = HostOpState::Failed;
+            op.hosts[0].exit_code = Some(2);
+            op.hosts[0].times.as_mut().unwrap().finished = Some(now);
+        });
+        let later = now + Duration::from_secs(3600);
+        let text = render_at(&app, 60, 24, &Glyphs::UNICODE, later);
+        assert!(text.contains("failed (exit 2)"), "{text}");
+        assert!(text.contains("ran 12m · since "), "{text}");
+        assert!(!text.contains(" ago") && !text.contains("1h"), "{text}");
+        // The end of a remote job is only known to lie before the poll.
+        app.operations[0].hosts[0].times.as_mut().unwrap().last_poll = Some(now);
+        let text = render_at(&app, 60, 24, &Glyphs::UNICODE, later);
+        assert!(text.contains("ran up to 12m"), "{text}");
+    }
+
+    #[test]
+    fn a_job_without_a_purpose_is_named_by_its_command() {
+        let (app, now) = app_with_job(|op, _| op.about.clear());
+        let text = render_at(&app, 60, 24, &Glyphs::UNICODE, now);
+        assert!(text.contains("job-4 for i in $(seq 1 400); do …"), "{text}");
+    }
+
+    #[test]
+    fn few_rows_keep_state_and_output_and_mark_the_cut_command() {
+        let long: String = (0..60).map(|i| format!("out {i}\n")).collect();
+        let (app, now) = app_with_job(|op, _| op.hosts[0].tail = long);
+        for (w, h) in [(38, 6), (38, 9), (38, 14), (44, 24), (80, 10)] {
+            let text = render_at(&app, w, h, &Glyphs::UNICODE, now);
+            assert!(text.contains("local · job-4 · running"), "{w}x{h}: {text}");
+            assert!(text.contains("out 59"), "{w}x{h}: the newest output: {text}");
+            if !text.contains("exit 3") && text.contains("$ for") {
+                assert!(text.contains('…'), "{w}x{h}: a cut is marked: {text}");
+            }
+        }
+        // Output keeps at least half of the rows under the tree.
+        let text = render_at(&app, 44, 24, &Glyphs::UNICODE, now);
+        assert!(text.matches("out ").count() >= 10, "{text}");
+    }
+
+    #[test]
+    fn a_command_keeps_every_character_and_one_row_of_its_own() {
+        let (app, now) = app_with_job(|op, _| op.label = "cat '/tmp/日志.txt'".into());
+        let text = render_at(&app, 60, 24, &Glyphs::UNICODE, now);
+        // A wide character takes two cells, the second one reads as a space.
+        assert!(text.contains("日 志 .txt"), "{text}");
+        // A long purpose does not push the command out.
+        let (app, now) = app_with_job(|op, _| op.about = "очень длинная цель ".repeat(20));
+        for h in 10..24 {
+            let text = render_at(&app, 40, h, &Glyphs::UNICODE, now);
+            if text.contains("────") && text.matches("очень длинная").count() > 1 {
+                assert!(text.contains("$ for i in"), "{h}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn control_characters_of_a_purpose_never_reach_the_screen() {
+        let (app, now) = app_with_job(|op, _| op.about = "a\x1b[31mb\tc".into());
+        let text = render_at(&app, 60, 24, &Glyphs::UNICODE, now);
+        assert!(text.contains("^[[31m") && !text.contains('\x1b'), "{text}");
+    }
+
+    #[test]
+    fn ages_are_short() {
+        for (secs, text) in [(0, "0s"), (59, "59s"), (60, "1m"), (3900, "1h 05m"), (97_200, "1d 3h")] {
+            assert_eq!(age_text(Duration::from_secs(secs)), text);
+        }
     }
 
     #[test]
