@@ -100,6 +100,8 @@ struct JobRecord {
     output: String,
     /// Remote jobs: how many lines that tail was asked for.
     polled_lines: u32,
+    /// Remote jobs: that tail was the whole log.
+    polled_whole: bool,
     log_path: Option<String>,
     local_child: Option<tokio::process::Child>,
     output_buf: Option<Arc<Mutex<String>>>,
@@ -587,7 +589,7 @@ async fn poll_remote_job(
     pid: u32,
     log_path: &str,
     tail_lines: u32,
-) -> Result<(JobState, String)> {
+) -> Result<(JobState, String, bool)> {
     let log_path = sh_single_quote(log_path);
     let poll_cmd = format!(
         "if kill -0 {pid} 2>/dev/null; then echo __FILAR_STATUS__=running; else \
@@ -599,6 +601,8 @@ async fn poll_remote_job(
     let mut output = String::new();
     let mut in_output = false;
     let mut saw_finished = false;
+    // Counted here: `output` below loses leading blank lines.
+    let mut lines: u32 = 0;
 
     for line in result.stdout.lines() {
         if line.starts_with("__FILAR_STATUS__=running") {
@@ -616,6 +620,7 @@ async fn poll_remote_job(
         } else if line == "__FILAR_OUTPUT__" {
             in_output = true;
         } else if in_output {
+            lines = lines.saturating_add(1);
             if !output.is_empty() {
                 output.push('\n');
             }
@@ -627,7 +632,8 @@ async fn poll_remote_job(
         state = JobState::Failed { exit_code: -1 };
     }
 
-    Ok((state, output))
+    // Fewer lines than asked for: that was the whole log.
+    Ok((state, output, lines < tail_lines))
 }
 
 async fn cancel_remote_job(
@@ -734,6 +740,7 @@ pub async fn start_job_explained(
                     state: JobState::Running,
                     output: String::new(),
                     polled_lines: 0,
+                    polled_whole: false,
                     log_path: None,
                     local_child: Some(child),
                     output_buf: Some(output_buf),
@@ -759,6 +766,7 @@ pub async fn start_job_explained(
                     state: JobState::Running,
                     output: String::new(),
                     polled_lines: 0,
+                    polled_whole: false,
                     log_path: Some(log_path),
                     local_child: None,
                     output_buf: None,
@@ -785,7 +793,13 @@ pub async fn start_job_explained(
 /// Whether a polled tail shows that a remote job wrote something since the
 /// previous poll. The model may ask for another number of lines: the same log
 /// then gives another text, and one tail is the end of the other (#821).
-fn output_is_new(old: &str, old_lines: u32, new: &str, new_lines: u32) -> bool {
+/// `old_whole`: the old tail was the whole log, so any line before it is new.
+fn output_is_new(
+    old: &str,
+    (old_lines, old_whole): (u32, bool),
+    new: &str,
+    new_lines: u32,
+) -> bool {
     if new.is_empty() || old == new {
         return false;
     }
@@ -795,7 +809,8 @@ fn output_is_new(old: &str, old_lines: u32, new: &str, new_lines: u32) -> bool {
                 .strip_suffix(short)
                 .is_some_and(|rest| rest.is_empty() || rest.ends_with('\n'))
     };
-    old_lines == new_lines || !(is_end_of(old, new) || is_end_of(new, old))
+    old_lines == new_lines
+        || !(is_end_of(new, old) || (is_end_of(old, new) && !old_whole))
 }
 
 /// Poll job status (subject to executor timeout, not job lifetime).
@@ -855,13 +870,14 @@ pub async fn job_status(
         return Err(CoreError::Other(format!("job {job_id} has no pid")));
     };
 
-    let (new_state, output) = poll_remote_job(executor, pid, &log, tail_lines).await?;
+    let (new_state, output, whole_log) = poll_remote_job(executor, pid, &log, tail_lines).await?;
 
     with_session(session_id, |session| {
         if let Some(record) = session.jobs.get_mut(job_id) {
             let now = Instant::now();
             record.times.last_poll = Some(now);
-            if output_is_new(&record.output, record.polled_lines, &output, tail_lines) {
+            let asked = (record.polled_lines, record.polled_whole);
+            if output_is_new(&record.output, asked, &output, tail_lines) {
                 record.times.last_output = Some(now);
             }
             record.state = new_state.clone();
@@ -870,6 +886,7 @@ pub async fn job_status(
             if !output.is_empty() {
                 record.output = output.clone();
                 record.polled_lines = tail_lines;
+                record.polled_whole = whole_log;
             }
             if !matches!(record.state, JobState::Running) {
                 record.pid = None;
@@ -1335,6 +1352,8 @@ mod tests {
                 running(""),
                 running("a\nb\nc\n"),
                 running("a\nb\nc\nd\n"),
+                running("\ne\n"),
+                running("a\nb\nc\nd\n\ne\n"),
             ]),
             commands: StdMutex::new(vec![]),
         };
@@ -1351,12 +1370,25 @@ mod tests {
         assert_eq!(seen(), first);
         job_status(&sid, "job-1", 50, false, &exec).await.unwrap();
         assert_eq!(seen().1, first.1, "the log did not grow");
+        let before = Instant::now();
         job_status(&sid, "job-1", 50, false, &exec).await.unwrap();
-        assert_ne!(seen().1, first.1, "now it did");
+        assert!(seen().1 >= Some(before), "now it did");
+        // A full tail that starts with a blank line is not the whole log.
+        let last = |lines| job_status(&sid, "job-1", lines, false, &exec);
+        last(2).await.unwrap();
+        let blank = seen().1;
+        last(50).await.unwrap();
+        assert_eq!(seen().1, blank);
     }
 
     #[test]
     fn another_tail_length_is_not_new_output() {
+        let output_is_new_whole = |old: &str, asked, new: &str, lines| {
+            super::output_is_new(old, (asked, true), new, lines)
+        };
+        let output_is_new = |old: &str, asked, new: &str, lines| {
+            super::output_is_new(old, (asked, false), new, lines)
+        };
         assert!(!output_is_new("b\nc", 2, "a\nb\nc", 3), "more of the same log");
         assert!(!output_is_new("a\nb\nc", 3, "c", 1), "less of it");
         assert!(!output_is_new("c", 1, "c", 1));
@@ -1364,7 +1396,9 @@ mod tests {
         assert!(output_is_new("", 1, "c", 1), "the first output");
         assert!(output_is_new("b\nc", 2, "b\nc\nd", 3));
         assert!(output_is_new("c", 1, "b\ncc", 2), "a line's end is not a line");
-        // The same length: a repeated line is output too.
+        // The whole log was seen, so a repeated line is output too.
+        assert!(output_is_new_whole("w", 20, "w\nw", 50));
+        assert!(!output_is_new_whole("w\nw", 50, "w", 1), "less of it");
         assert!(output_is_new("a", 5, "a\na", 5));
     }
 
@@ -1895,6 +1929,7 @@ mod tests {
             state: JobState::Running,
             output: String::new(),
             polled_lines: 0,
+            polled_whole: false,
             log_path: None,
             local_child: None,
             output_buf: Some(Arc::new(Mutex::new("hello pre".to_string()))),
@@ -1937,6 +1972,7 @@ mod tests {
             state: JobState::Running,
             output: String::new(),
             polled_lines: 0,
+            polled_whole: false,
             log_path: None,
             local_child: None,
             output_buf: Some(Arc::new(Mutex::new("abab".to_string()))),
@@ -1972,6 +2008,7 @@ mod tests {
             state: JobState::Running,
             output: String::new(),
             polled_lines: 0,
+            polled_whole: false,
             log_path: None,
             local_child: None,
             output_buf: Some(Arc::new(Mutex::new("ABCXYZABCXYZ".to_string()))),

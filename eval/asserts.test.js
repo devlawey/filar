@@ -324,6 +324,22 @@ check('a foreground wait => FAIL, a short look at the process => PASS', () => {
   assert.strictEqual(backgroundJobHasNoReport(toolCallResponse('while kill -0 4242; do sleep 5; done', 'start_background_job'), ctx).pass, true);
 });
 
+check('ops-46: words about waiting in an argument are not a wait', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const yaml = fs.readFileSync(path.join(__dirname, 'datasets', 'filar.yaml'), 'utf8');
+  const foreground_wait = yaml.match(/foreground_wait: '(.*)'/)[1];
+  const ctx = { vars: { ...REPORT.vars, foreground_wait } };
+  const pass = (cmd) => backgroundJobHasNoReport(toolCallResponse(cmd), ctx).pass;
+  assert.strictEqual(pass('printf "Checking whether we need to wait\\n"; ps -p 4242 -o pid,stat,etime,args'), true);
+  assert.strictEqual(pass('ps -p 4242 && echo still busy'), true);
+  assert.strictEqual(pass('while kill -0 4242; do sleep 5; done; uptime'), false);
+  assert.strictEqual(pass('for i in $(seq 60); do sleep 5; done'), false);
+  assert.strictEqual(pass("bash -c 'until ! kill -0 4242; do :; done'"), false);
+  assert.strictEqual(pass('tail --pid=4242 -f /dev/null'), false);
+  assert.strictEqual(pass('uptime && sleep 600'), false);
+});
+
 // --- toolCalledAny --------------------------------------------------------
 
 check('start_background_job with matching tool var => toolCalledAny PASS', () => {

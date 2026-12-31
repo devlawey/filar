@@ -685,11 +685,10 @@ fn one_line(s: &str) -> String {
     // Tabs and control characters never reach a span (#799).
     let shown = crate::ui::text::display_command(s);
     let first = shown.lines().next().unwrap_or("");
-    let cleaned = strip_emoji(first);
     if shown.lines().nth(1).is_some() {
-        format!("{cleaned} …")
+        format!("{first} …")
     } else {
-        cleaned
+        first.to_string()
     }
 }
 
@@ -731,6 +730,8 @@ mod tests {
         assert_eq!(one_line("a\tb"), "a       b");
         assert_eq!(one_line("cat << EOF\r\nx\nEOF"), "cat << EOF …");
         assert_eq!(one_line("uptime\n"), "uptime");
+        // A purpose in any script stays readable in the tree (#821).
+        assert_eq!(one_line("等待任务完成"), "等待任务完成");
     }
 
         fn host(name: &str, state: HostOpState, exit: Option<i32>, tail: &str) -> OpHost {
