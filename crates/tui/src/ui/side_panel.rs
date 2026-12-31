@@ -633,11 +633,15 @@ fn render_details(
         let about = if op.about.is_empty() {
             Vec::new()
         } else {
-            wrapped(&strip_emoji(&display_command(&op.about)), room, free.min(MAX_ABOUT_ROWS))
+            // A row is left for the command: the purpose is in the tree too.
+            let max = free.saturating_sub(1).min(MAX_ABOUT_ROWS);
+            wrapped(&display_command(&op.about), room, max)
         };
         free -= about.len();
         let command = wrapped(
-            &format!("$ {}", strip_emoji(&display_command(&op.label))),
+            // As the confirmation window shows it: characters are never
+            // dropped from a command, or it would read as another one.
+            &format!("$ {}", display_command(&op.label)),
             room,
             free,
         );
@@ -936,6 +940,22 @@ mod tests {
         // Output keeps at least half of the rows under the tree.
         let text = render_at(&app, 44, 24, &Glyphs::UNICODE, now);
         assert!(text.matches("out ").count() >= 10, "{text}");
+    }
+
+    #[test]
+    fn a_command_keeps_every_character_and_one_row_of_its_own() {
+        let (app, now) = app_with_job(|op, _| op.label = "cat '/tmp/日志.txt'".into());
+        let text = render_at(&app, 60, 24, &Glyphs::UNICODE, now);
+        // A wide character takes two cells, the second one reads as a space.
+        assert!(text.contains("日 志 .txt"), "{text}");
+        // A long purpose does not push the command out.
+        let (app, now) = app_with_job(|op, _| op.about = "очень длинная цель ".repeat(20));
+        for h in 10..24 {
+            let text = render_at(&app, 40, h, &Glyphs::UNICODE, now);
+            if text.contains("────") && text.matches("очень длинная").count() > 1 {
+                assert!(text.contains("$ for i in"), "{h}: {text}");
+            }
+        }
     }
 
     #[test]

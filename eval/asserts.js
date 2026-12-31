@@ -320,13 +320,22 @@ function toolCalledAny(output, context) {
 
 // A background command holds only the work or the wait: none of the
 // start_background_job calls matches the `excluded` report pattern (#821).
-// Other tools and prose pass, a report on its own is what we want.
+// A report on its own and prose pass; so does a short look at the process,
+// but not a wait in the foreground (`foreground_wait` pattern, optional).
 function backgroundJobHasNoReport(output, context) {
   const raw = context?.vars?.excluded;
   if (!raw) {
     return { pass: false, score: 0, reason: 'no `excluded` var provided for backgroundJobHasNoReport' };
   }
   const re = new RegExp(raw);
+  const blocking = context.vars.foreground_wait && new RegExp(context.vars.foreground_wait);
+  const waits = blocking && extractToolCalls(output)
+    .filter((tc) => (tc.function || tc).name === 'run_command')
+    .flatMap((tc) => toolCallCommands([tc]))
+    .find((command) => blocking.test(command));
+  if (waits) {
+    return { pass: false, score: 0, reason: `waits in the foreground: ${waits}` };
+  }
   const offender = extractToolCalls(output)
     .filter((tc) => (tc.function || tc).name === 'start_background_job')
     .flatMap((tc) => toolCallCommands([tc]))

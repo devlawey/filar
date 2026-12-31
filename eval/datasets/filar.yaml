@@ -298,7 +298,8 @@
     priority: high
     # Looking at the process first is fine too.
     tool: "start_background_job,run_command"
-    excluded: '\b(awk|free|vmstat|swapon|sysctl|mpstat|iostat|uptime|top)\b|/proc/(loadavg|meminfo|stat|swaps)\b'
+    excluded: '\b(free|vmstat|swapon|sysctl|mpstat|iostat|uptime|top)\b|/proc/(loadavg|meminfo|stat|swaps)\b'
+    foreground_wait: '\b(sleep|while|until|wait)\b|tail\s+--pid'
   metadata: { smoke: true }
   assert:
     - { type: javascript, value: "file://asserts.js:toolCalledAny" }

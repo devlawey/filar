@@ -98,6 +98,8 @@ struct JobRecord {
     state: JobState,
     /// Remote jobs: last polled tail. Local jobs use `output_buf`.
     output: String,
+    /// Remote jobs: how many lines that tail was asked for.
+    polled_lines: u32,
     log_path: Option<String>,
     local_child: Option<tokio::process::Child>,
     output_buf: Option<Arc<Mutex<String>>>,
@@ -731,6 +733,7 @@ pub async fn start_job_explained(
                     pid,
                     state: JobState::Running,
                     output: String::new(),
+                    polled_lines: 0,
                     log_path: None,
                     local_child: Some(child),
                     output_buf: Some(output_buf),
@@ -755,6 +758,7 @@ pub async fn start_job_explained(
                     pid: Some(pid),
                     state: JobState::Running,
                     output: String::new(),
+                    polled_lines: 0,
                     log_path: Some(log_path),
                     local_child: None,
                     output_buf: None,
@@ -776,6 +780,22 @@ pub async fn start_job_explained(
         "Background job started.\njob_id: {job_id}{pid_line}\nstatus: running\n\
          Poll with background_job_status; cancel with cancel_background_job."
     ))
+}
+
+/// Whether a polled tail shows that a remote job wrote something since the
+/// previous poll. The model may ask for another number of lines: the same log
+/// then gives another text, and one tail is the end of the other (#821).
+fn output_is_new(old: &str, old_lines: u32, new: &str, new_lines: u32) -> bool {
+    if new.is_empty() || old == new {
+        return false;
+    }
+    let is_end_of = |short: &str, long: &str| {
+        !short.is_empty()
+            && long
+                .strip_suffix(short)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('\n'))
+    };
+    old_lines == new_lines || !(is_end_of(old, new) || is_end_of(new, old))
 }
 
 /// Poll job status (subject to executor timeout, not job lifetime).
@@ -841,11 +861,12 @@ pub async fn job_status(
         if let Some(record) = session.jobs.get_mut(job_id) {
             let now = Instant::now();
             record.times.last_poll = Some(now);
-            if !output.is_empty() && record.output != output {
+            if output_is_new(&record.output, record.polled_lines, &output, tail_lines) {
                 record.times.last_output = Some(now);
             }
             record.state = new_state.clone();
             record.output = output.clone();
+            record.polled_lines = tail_lines;
             if !matches!(record.state, JobState::Running) {
                 record.pid = None;
                 record.times.finished = Some(now);
@@ -1294,6 +1315,19 @@ mod tests {
     #[test]
     fn snapshot_of_unknown_session_is_empty() {
         assert!(snapshot(&test_session(), 10).is_empty());
+    }
+
+    #[test]
+    fn another_tail_length_is_not_new_output() {
+        assert!(!output_is_new("b\nc", 2, "a\nb\nc", 3), "more of the same log");
+        assert!(!output_is_new("a\nb\nc", 3, "c", 1), "less of it");
+        assert!(!output_is_new("c", 1, "c", 1));
+        assert!(!output_is_new("c", 1, "", 1));
+        assert!(output_is_new("", 1, "c", 1), "the first output");
+        assert!(output_is_new("b\nc", 2, "b\nc\nd", 3));
+        assert!(output_is_new("c", 1, "b\ncc", 2), "a line's end is not a line");
+        // The same length: a repeated line is output too.
+        assert!(output_is_new("a", 5, "a\na", 5));
     }
 
     #[test]
@@ -1822,6 +1856,7 @@ mod tests {
             pid: None,
             state: JobState::Running,
             output: String::new(),
+            polled_lines: 0,
             log_path: None,
             local_child: None,
             output_buf: Some(Arc::new(Mutex::new("hello pre".to_string()))),
@@ -1863,6 +1898,7 @@ mod tests {
             pid: None,
             state: JobState::Running,
             output: String::new(),
+            polled_lines: 0,
             log_path: None,
             local_child: None,
             output_buf: Some(Arc::new(Mutex::new("abab".to_string()))),
@@ -1897,6 +1933,7 @@ mod tests {
             pid: None,
             state: JobState::Running,
             output: String::new(),
+            polled_lines: 0,
             log_path: None,
             local_child: None,
             output_buf: Some(Arc::new(Mutex::new("ABCXYZABCXYZ".to_string()))),

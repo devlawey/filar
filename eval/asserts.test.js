@@ -317,6 +317,13 @@ check('a bare wait, a separate report and prose => PASS', () => {
   assert.strictEqual(backgroundJobHasNoReport('x', { vars: {} }).pass, false);
 });
 
+check('a foreground wait => FAIL, a short look at the process => PASS', () => {
+  const ctx = { vars: { ...REPORT.vars, foreground_wait: '\\b(sleep|while)\\b' } };
+  assert.strictEqual(backgroundJobHasNoReport(toolCallResponse('while kill -0 4242; do sleep 5; done; free'), ctx).pass, false);
+  assert.strictEqual(backgroundJobHasNoReport(toolCallResponse('ps -p 4242'), ctx).pass, true);
+  assert.strictEqual(backgroundJobHasNoReport(toolCallResponse('while kill -0 4242; do sleep 5; done', 'start_background_job'), ctx).pass, true);
+});
+
 // --- toolCalledAny --------------------------------------------------------
 
 check('start_background_job with matching tool var => toolCalledAny PASS', () => {
