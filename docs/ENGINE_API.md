@@ -1536,8 +1536,11 @@ file's name. A symbolic link is resolved first and stays a link.
 |---|---|
 | `Replaced { path, leftovers }` | Done; show `leftovers` to the user |
 | `Changed` | The file is no longer `original`, compared byte by byte. Nothing replaced; ask, then repeat with `allow_changed` |
-| `WouldLose(MetadataLoss)` | The owner, the permissions or hard links would be lost; `describe()` says what. Nothing replaced; ask, then repeat with `allow_metadata_loss`. Without the old group the new file gives its group no more than "others" had, and setuid/setgid are dropped |
-| `Err(ReplaceError)` | Failed or cancelled, the old content is in place; `leftovers` names what could not be removed |
+| `WouldLose(MetadataLoss)` | The owner, the permissions or hard links would be lost; `describe()` says what. Nothing replaced; ask, then repeat with `allow_metadata_loss`. Without the old group, the new group and "others" each get only what both had, and setuid/setgid are dropped |
+| `Err(ReplaceError)` | Failed or cancelled; `leftovers` names what could not be removed. The old content is in place, with one exception: over SFTP the old file steps aside for the rename, and if it then can be neither replaced nor put back, the error text names the `.filar-old-<id>` that holds it |
+
+The file is compared once more right before the rename. A change that lands
+between the two is lost: neither POSIX nor SFTP offers them as one step.
 
 Not carried over and not detected: ACLs, extended attributes, the SELinux
 context. Over SFTP the number of hard links is not known, so it is not reported.

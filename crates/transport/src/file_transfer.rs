@@ -449,7 +449,15 @@ impl FileTransfer for LocalFileTransfer {
         let real = tokio::fs::canonicalize(path)
             .await
             .map_err(|e| io_context("resolve", path, e))?;
-        Ok(strip_verbatim(&real.to_string_lossy()))
+        // A lossy name would be another file's.
+        let real = real.to_str().ok_or_else(|| {
+            io_context(
+                "resolve",
+                path,
+                io::Error::new(io::ErrorKind::InvalidData, "the real path is not valid UTF-8"),
+            )
+        })?;
+        Ok(strip_verbatim(real))
     }
 
     #[cfg(unix)]
