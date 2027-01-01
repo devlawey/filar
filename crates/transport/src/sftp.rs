@@ -25,7 +25,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::file_transfer::{
-    DirEntry, EntryKind, FileTransfer, Metadata, PathStyle, TransferReader, TransferWriter,
+    DirEntry, EntryKind, FileOwner, FileTransfer, Metadata, PathStyle, TransferReader, TransferWriter,
 };
 use crate::ssh::{connect_authenticated, request_subsystem, SshHandler, SshTransportConfig};
 
@@ -326,6 +326,66 @@ impl FileTransfer for SftpFileTransfer {
             .await
             .map_err(|e| self.err("chmod", path, e))
     }
+
+    async fn canonicalize(&self, path: &str) -> Result<String> {
+        let real = self
+            .sftp
+            .canonicalize(path)
+            .await
+            .map_err(|e| self.err("resolve", path, e))?;
+        // Some servers only tidy the path up: a link must not be taken for
+        // the file it points to.
+        let attrs = self
+            .sftp
+            .symlink_metadata(real.as_str())
+            .await
+            .map_err(|e| self.err("stat", &real, e))?;
+        if attrs.file_type() == FileType::Symlink {
+            return Err(CoreError::Other(format!(
+                "{}: the server does not resolve the link {path}",
+                self.host
+            )));
+        }
+        Ok(real)
+    }
+
+    async fn owner(&self, path: &str) -> Result<Option<FileOwner>> {
+        let a = self
+            .sftp
+            .metadata(path)
+            .await
+            .map_err(|e| self.err("stat", path, e))?;
+        Ok(a.uid.zip(a.gid).map(|(uid, gid)| FileOwner {
+            uid,
+            gid,
+            links: None,
+        }))
+    }
+
+    async fn set_owner(&self, path: &str, uid: u32, gid: u32) -> Result<()> {
+        let mut attrs = FileAttributes::empty();
+        attrs.uid = Some(uid);
+        attrs.gid = Some(gid);
+        self.sftp
+            .set_metadata(path, attrs)
+            .await
+            .map_err(|e| self.err("chown", path, e))
+    }
+
+    async fn open_write_private(&self, path: &str) -> Result<TransferWriter> {
+        let mut attrs = FileAttributes::empty();
+        attrs.permissions = Some(0o600);
+        let f = self
+            .sftp
+            .open_with_flags_and_attributes(
+                path,
+                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+                attrs,
+            )
+            .await
+            .map_err(|e| self.err("create", path, e))?;
+        Ok(Box::new(f))
+    }
 }
 
 #[cfg(test)]
@@ -458,6 +518,28 @@ mod tests {
             ft.open_write(&b).await.is_err(),
             "open_write must be exclusive"
         );
+        // Replacing keeps the mode and writes through a link (#824).
+        ft.set_permissions(&b, 0o640).await.expect("chmod");
+        let outcome = crate::replace_content(
+            &ft,
+            crate::Replacement {
+                path: &b,
+                original: b"old",
+                content: b"old, edited",
+                allow_changed: false,
+                allow_metadata_loss: false,
+            },
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("replace");
+        assert!(
+            matches!(&outcome, crate::ReplaceOutcome::Replaced { leftovers, .. } if leftovers.is_empty()),
+            "{outcome:?}"
+        );
+        let after = ft.stat(&b).await.expect("stat").expect("exists");
+        assert_eq!((after.mode, after.size), (Some(0o640), 11));
+
         ft.set_permissions(&a, 0o600).await.expect("chmod");
         assert_eq!(
             ft.stat(&a).await.expect("stat").expect("exists").mode,

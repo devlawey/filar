@@ -463,7 +463,7 @@ async fn advance(done: &AtomicU64, size: u64, total: u64, observer: &dyn CopyObs
 
 /// `Some(path)` when `path` still exists (or its existence cannot be ruled
 /// out): a part the user must be told about.
-async fn still_there(dst: &dyn FileTransfer, path: &str) -> Option<String> {
+pub(crate) async fn still_there(dst: &dyn FileTransfer, path: &str) -> Option<String> {
     match dst.stat(path).await {
         Ok(None) => None,
         Err(e) if is_not_found(&e) => None,
@@ -471,7 +471,7 @@ async fn still_there(dst: &dyn FileTransfer, path: &str) -> Option<String> {
     }
 }
 
-fn is_not_found(e: &CoreError) -> bool {
+pub(crate) fn is_not_found(e: &CoreError) -> bool {
     matches!(e, CoreError::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
 }
 

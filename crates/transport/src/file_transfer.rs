@@ -43,6 +43,17 @@ pub struct Metadata {
     pub mode: Option<u32>,
 }
 
+/// Who a file belongs to, as the side reports it (#824).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileOwner {
+    /// Numeric user id.
+    pub uid: u32,
+    /// Numeric group id.
+    pub gid: u32,
+    /// Number of names (hard links), when the side tells; SFTP does not.
+    pub links: Option<u64>,
+}
+
 /// One entry of a directory listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
@@ -217,6 +228,30 @@ pub trait FileTransfer: Send + Sync {
     /// (Windows) accept the call and do nothing.
     async fn set_permissions(&self, path: &str, mode: u32) -> Result<()>;
 
+    /// Full path of the file `path` leads to, symbolic links resolved (#824).
+    /// Default: unsupported.
+    async fn canonicalize(&self, path: &str) -> Result<String> {
+        Err(unsupported("resolve", path))
+    }
+
+    /// Owner of `path`, following symlinks; `None` when the side has no such
+    /// notion (Windows) or does not tell. Default: `None`.
+    async fn owner(&self, _path: &str) -> Result<Option<FileOwner>> {
+        Ok(None)
+    }
+
+    /// Give the file `path` to another user and group. Default: unsupported.
+    async fn set_owner(&self, path: &str, _uid: u32, _gid: u32) -> Result<()> {
+        Err(unsupported("chown", path))
+    }
+
+    /// [`open_write`](Self::open_write) for a file that only its owner may
+    /// access from the moment it exists (mode `0600`). Without POSIX modes
+    /// (Windows) the folder's access rules apply. Default: unsupported.
+    async fn open_write_private(&self, path: &str) -> Result<TransferWriter> {
+        Err(unsupported("create", path))
+    }
+
     /// Files this side had to leave behind since the last call (e.g. a
     /// replaced file it could not remove after a `rename`), by full path.
     /// The user must see them (AGENTS.md, #531); the copy engine moves them
@@ -224,6 +259,14 @@ pub trait FileTransfer: Send + Sync {
     fn take_leftovers(&self) -> Vec<String> {
         Vec::new()
     }
+}
+
+fn unsupported(op: &str, path: &str) -> CoreError {
+    io_context(
+        op,
+        path,
+        io::Error::new(io::ErrorKind::Unsupported, "not supported by this side"),
+    )
 }
 
 /// Wrap an I/O error with the operation and path, keeping its kind.
@@ -239,6 +282,18 @@ impl LocalFileTransfer {
     /// Create a local file transfer side.
     pub fn new() -> Self {
         Self
+    }
+}
+
+/// `\\?\C:\dir` → `C:\dir`, `\\?\UNC\server\share` → `\\server\share`: the
+/// form Windows path resolution returns is not the one users know.
+fn strip_verbatim(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if is_windows_absolute(rest) => rest.to_string(),
+        _ => path.to_string(),
     }
 }
 
@@ -389,6 +444,53 @@ impl FileTransfer for LocalFileTransfer {
             Ok(())
         }
     }
+
+    async fn canonicalize(&self, path: &str) -> Result<String> {
+        let real = tokio::fs::canonicalize(path)
+            .await
+            .map_err(|e| io_context("resolve", path, e))?;
+        // A lossy name would be another file's.
+        let real = real.to_str().ok_or_else(|| {
+            io_context(
+                "resolve",
+                path,
+                io::Error::new(io::ErrorKind::InvalidData, "the real path is not valid UTF-8"),
+            )
+        })?;
+        Ok(strip_verbatim(real))
+    }
+
+    #[cfg(unix)]
+    async fn owner(&self, path: &str) -> Result<Option<FileOwner>> {
+        use std::os::unix::fs::MetadataExt;
+        let md = tokio::fs::metadata(path)
+            .await
+            .map_err(|e| io_context("stat", path, e))?;
+        Ok(Some(FileOwner {
+            uid: md.uid(),
+            gid: md.gid(),
+            links: Some(md.nlink()),
+        }))
+    }
+
+    #[cfg(unix)]
+    async fn set_owner(&self, path: &str, uid: u32, gid: u32) -> Result<()> {
+        // Not through a link: the path is a file the caller has just created.
+        std::os::unix::fs::lchown(path, Some(uid), Some(gid))
+            .map_err(|e| io_context("chown", path, e))
+    }
+
+    async fn open_write_private(&self, path: &str) -> Result<TransferWriter> {
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let f = options
+            .open(path)
+            .await
+            .map_err(|e| io_context("create", path, e))?;
+        Ok(Box::new(f))
+    }
 }
 
 #[cfg(test)]
@@ -404,6 +506,14 @@ mod tests {
 
     fn s(p: &std::path::Path) -> String {
         p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn verbatim_windows_paths_read_as_usual_ones() {
+        assert_eq!(strip_verbatim(r"\\?\C:\a b\f"), r"C:\a b\f");
+        assert_eq!(strip_verbatim(r"\\?\UNC\srv\share\f"), r"\\srv\share\f");
+        assert_eq!(strip_verbatim(r"\\?\Volume{1}\f"), r"\\?\Volume{1}\f");
+        assert_eq!(strip_verbatim("/etc/hosts"), "/etc/hosts");
     }
 
     #[test]

@@ -1488,7 +1488,7 @@ files never goes through it. The change is additive; nothing to migrate.
 
 | Item | What it is |
 |------|------------|
-| `FileTransfer` | `path_style`, `home_dir`, `list_dir`, `stat` (follows symlinks, `Ok(None)` if missing), `open_read` / `open_write` (boxed tokio `AsyncRead` / `AsyncWrite`; `open_write` is exclusive — an existing file or a symlink at the path is `AlreadyExists`, never followed; `shutdown` the writer, drop it to close), `rename` (replaces the target), `remove_file`, `create_dir`, `set_permissions` (no-op without POSIX modes) |
+| `FileTransfer` | `path_style`, `home_dir`, `list_dir`, `stat` (follows symlinks, `Ok(None)` if missing), `open_read` / `open_write` (boxed tokio `AsyncRead` / `AsyncWrite`; `open_write` is exclusive — an existing file or a symlink at the path is `AlreadyExists`, never followed; `shutdown` the writer, drop it to close), `rename` (replaces the target), `remove_file`, `create_dir`, `set_permissions` (no-op without POSIX modes). With default bodies (#824): `canonicalize` (symlinks resolved), `owner` (`FileOwner` with uid, gid and, locally, the number of hard links; `None` without POSIX owners), `set_owner`, `open_write_private` (like `open_write`, mode `0600` from the start) |
 | `SftpFileTransfer` | An SSH host over the standard `sftp` subsystem of sshd — nothing installed remotely. `SshExecutor::open_sftp()` opens it on the executor's existing connection (the shell, its cwd and a running command are untouched); `SftpFileTransfer::connect(target, cfg, secrets)` opens a connection of its own with the same host-key check and secret sources. `close()` closes the channel, and the connection only when it owns one. A server without the subsystem fails fast with an error naming it. `rename` over an existing file: SFTPv3 has no replacing rename, so on that refusal (both ends files) the old file steps aside as `<name>.filar-old-<id>` (`sftp::OLD_SUFFIX` + a short unique id, so a copy left by a failed cleanup never blocks the next replacement), the new one takes the name, the old one is removed — or put back if taking the name fails |
 | `LocalFileTransfer` | The client's own disk. Always compiled (no `local` feature needed). On Windows, `list_dir("")` lists the drives |
 | `DirEntry`, `Metadata`, `EntryKind` | Listing entries: kind (`File`/`Dir`/`Symlink`/`Other`, symlinks not followed in listings), size, mtime, POSIX mode |
@@ -1524,6 +1524,27 @@ Errors keep the `io::ErrorKind` (`NotFound`, `PermissionDenied`, …) inside
 Remote writes are allowed only on an explicit user action (AGENTS.md,
 invariant 1 and its #531 exception); an embedder must not let the model drive
 `open_write`, `rename` or `remove_file` on a remote side.
+
+### Replacing a file's content — `replace_content` (#824)
+
+`replace_content(ft, Replacement { path, original, content, allow_changed,
+allow_metadata_loss }, cancel)` writes new content to an **existing regular
+file**: into `<name>.filar-part` (private from the start), which then takes the
+file's name. A symbolic link is resolved first and stays a link.
+
+| Outcome | Meaning |
+|---|---|
+| `Replaced { path, leftovers }` | Done; show `leftovers` to the user |
+| `Changed` | The file is no longer `original`, compared byte by byte. Nothing replaced; ask, then repeat with `allow_changed` |
+| `WouldLose(MetadataLoss)` | The owner, the permissions or hard links would be lost; `describe()` says what. Nothing replaced; ask, then repeat with `allow_metadata_loss`. Without the old group, the new group and "others" each get only what both had, and setuid/setgid are dropped |
+| `Err(ReplaceError)` | Failed or cancelled; `leftovers` names what could not be removed. The old content is in place, with one exception: over SFTP the old file steps aside for the rename, and if it then can be neither replaced nor put back, the error text names the `.filar-old-<id>` that holds it |
+
+The file is compared once more right before the rename. A change that lands
+between the two is lost: neither POSIX nor SFTP offers them as one step.
+
+Not carried over and not detected: ACLs, extended attributes, the SELinux
+context. Over SFTP the number of hard links is not known, so it is not reported.
+As with copying, call it only on an explicit user action (#531).
 
 ## Command safety rating — `RiskScorer` (2.0.7)
 
@@ -1623,6 +1644,12 @@ let _agent = builder.log_sources(sources);
   connection. Whether the store then stops the query depends on the backend
   and any proxy in front of it (VictoriaLogs documents that it does). Kinds without an adapter in the
   build are reported by `build_log_sources` and not offered.
+
+## Upgrading to the next engine version (unreleased)
+
+| Change | Breaks | What to do |
+|--------|--------|------------|
+| `FileTransfer` gained `canonicalize`, `owner`, `set_owner`, `open_write_private`, all with default bodies; new `FileOwner`, `replace_content()`, `Replacement`, `ReplaceOutcome`, `ReplaceError`, `MetadataLoss` (#824) | Nothing — additive, `Metadata` is unchanged | An implementation of your own needs the four methods only to be used with `replace_content()`; the defaults report "not supported" |
 
 ## Upgrading to `engine-v3.8.1`
 

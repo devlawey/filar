@@ -15,6 +15,8 @@
 //!   file panels and the copy engine; [`LocalFileTransfer`] is the local one,
 //!   [`SftpFileTransfer`] the SSH one.
 //! - [`copy()`] — copy engine between two [`FileTransfer`] sides.
+//! - [`replace_content()`] — new content for an existing file, keeping its
+//!   owner, permissions and links.
 
 mod auth;
 #[cfg(feature = "kube")]
@@ -33,6 +35,7 @@ pub mod net;
 pub mod readonly;
 pub mod readonly_powershell;
 pub mod readonly_net;
+pub mod replace;
 pub mod secret;
 pub mod sftp;
 pub mod ssh;
@@ -82,7 +85,7 @@ pub use db::mysql::{MysqlExecutor, MysqlOptions};
 pub use db::postgres::{PostgresExecutor, PostgresOptions};
 pub use error::{is_auth_rejected, is_connection_lost, is_device_timeout};
 pub use file_transfer::{
-    DirEntry, EntryKind, FileTransfer, LocalFileTransfer, Metadata, PathStyle, TransferReader,
+    DirEntry, EntryKind, FileOwner, FileTransfer, LocalFileTransfer, Metadata, PathStyle, TransferReader,
     TransferWriter,
 };
 #[cfg(feature = "local")]
@@ -102,6 +105,7 @@ pub use secret::{
     mask_spans, match_spans, powershell_quote, referenced_secrets, referenced_secrets_for_syntax,
     SecretSubstitutingExecutor, ShellSyntax,
 };
+pub use replace::{replace_content, MetadataLoss, ReplaceError, ReplaceOutcome, Replacement};
 pub use sftp::SftpFileTransfer;
 pub use ssh::{SshExecutor, SshSession, SshTransportConfig};
 #[cfg(feature = "winrm")]
