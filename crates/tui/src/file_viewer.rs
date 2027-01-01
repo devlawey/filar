@@ -6,6 +6,7 @@
 //! and live only in memory: they are never written to disk, logged, exported
 //! or sent to the model, so every `Debug` here leaves them out.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -70,7 +71,7 @@ impl std::fmt::Debug for Document {
 /// Characters a reader cannot see but should know about: they hide or reorder
 /// text. The joiners (U+200C, U+200D) are left alone, scripts need them.
 fn is_invisible(c: char) -> bool {
-    matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
 /// One line as it is drawn: control and invisible characters become visible
@@ -196,43 +197,99 @@ impl Document {
             return Box::new(std::iter::empty());
         }
         match &self.body {
-            Body::Text { text, .. } => {
-                let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-                let base = range.start;
-                Box::new(text[range].char_indices().filter_map(move |(i, _)| {
-                    let at = base + i;
-                    match_len(&text[at..], &needle).map(|n| at..at + n)
-                }))
-            }
+            Body::Text { text, .. } => Box::new(find_text(text, query, range)),
             Body::Hex(bytes) => {
-                let needle = query.as_bytes().to_vec();
-                Box::new(range.filter_map(move |at| {
-                    let end = at + needle.len();
-                    bytes
-                        .get(at..end)
-                        .is_some_and(|w| w.eq_ignore_ascii_case(&needle))
-                        .then_some(at..end)
-                }))
+                let mut matcher = Matcher::new(query.bytes().map(|b| b.to_ascii_lowercase()).collect());
+                let len = query.len();
+                Box::new(
+                    bytes[range.start..]
+                        .iter()
+                        .enumerate()
+                        .filter(move |(_, b)| matcher.feed(b.to_ascii_lowercase()))
+                        .map(move |(i, _)| range.start + i + 1 - len..range.start + i + 1)
+                        .take_while(move |m| m.start < range.end),
+                )
             }
         }
     }
 }
 
-/// Length of the match of `needle` (lowercase) at the start of `text`.
-fn match_len(text: &str, needle: &[char]) -> Option<usize> {
-    let mut matched = 0;
-    for (i, c) in text.char_indices() {
-        for l in c.to_lowercase() {
-            if needle.get(matched) != Some(&l) {
-                return None;
+/// Knuth–Morris–Pratt: looks at every item once, whatever the query. A pasted
+/// query must not freeze the search of a large file.
+struct Matcher<T> {
+    needle: Vec<T>,
+    /// For each prefix, the length of its longest border.
+    border: Vec<usize>,
+    matched: usize,
+}
+
+impl<T: PartialEq + Copy> Matcher<T> {
+    fn new(needle: Vec<T>) -> Self {
+        let mut border = vec![0; needle.len()];
+        let mut k = 0;
+        for i in 1..needle.len() {
+            while k > 0 && needle[i] != needle[k] {
+                k = border[k - 1];
             }
-            matched += 1;
+            if needle[i] == needle[k] {
+                k += 1;
+            }
+            border[i] = k;
         }
-        if matched == needle.len() {
-            return Some(i + c.len_utf8());
+        Self {
+            needle,
+            border,
+            matched: 0,
         }
     }
-    None
+
+    /// Take the next item; `true` when a match ends with it.
+    fn feed(&mut self, item: T) -> bool {
+        if self.needle.is_empty() {
+            return false;
+        }
+        if self.matched == self.needle.len() {
+            self.matched = self.border[self.matched - 1];
+        }
+        while self.matched > 0 && self.needle[self.matched] != item {
+            self.matched = self.border[self.matched - 1];
+        }
+        if self.needle[self.matched] == item {
+            self.matched += 1;
+        }
+        self.matched == self.needle.len()
+    }
+}
+
+/// Matches of `query` in `text`, case-insensitive, that start in `range`
+/// (`range.start` must be a character boundary). They may overlap.
+fn find_text<'a>(
+    text: &'a str,
+    query: &str,
+    range: Range<usize>,
+) -> impl Iterator<Item = Range<usize>> + 'a {
+    let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    let len = needle.len();
+    let mut matcher = Matcher::new(needle);
+    // Starts of the last `len` lowercase characters; `None` inside a character
+    // whose lowercase form is longer.
+    let mut recent: VecDeque<Option<usize>> = VecDeque::with_capacity(len + 1);
+    let base = range.start;
+    text[base..]
+        .char_indices()
+        .filter_map(move |(i, c)| {
+            let mut found = None;
+            for (n, l) in c.to_lowercase().enumerate() {
+                recent.push_back((n == 0).then_some(base + i));
+                if recent.len() > len {
+                    recent.pop_front();
+                }
+                // Only a match that ends with the whole character counts.
+                found = matcher.feed(l).then(|| recent.front().copied().flatten()).flatten();
+            }
+            found.map(|start| start..base + i + c.len_utf8())
+        })
+        .take_while(move |m| m.start < range.end)
 }
 
 /// Progress of a read, sent while it goes on.
@@ -244,12 +301,17 @@ pub type ReadProgress<'a> = &'a (dyn Fn(u64, u64) + Send + Sync);
 /// Folders, devices, pipes and sockets are refused before they are opened:
 /// opening a pipe would wait for a writer. The reported size is not trusted,
 /// `/proc` files report 0.
+///
+/// `cancel` stops it, but a request to open the file is let finish: an SFTP
+/// handle whose reply nobody waits for would stay open on the server.
 pub async fn read_limited(
     ft: &dyn FileTransfer,
     path: &str,
     limit: usize,
     progress: ReadProgress<'_>,
+    cancel: &CancellationToken,
 ) -> Result<(Vec<u8>, u64, bool), String> {
+    let cancelled = || "cancelled".to_string();
     let meta = ft
         .stat(path)
         .await
@@ -262,14 +324,18 @@ pub async fn read_limited(
             return Err("it is not a regular file (a device, pipe or socket)".into())
         }
     }
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
     let mut reader = ft.open_read(path).await.map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = reader
-            .read(&mut buf)
-            .await
-            .map_err(|e| format!("read {path}: {e}"))?;
+        let n = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled()),
+            n = reader.read(&mut buf) => n.map_err(|e| format!("read {path}: {e}"))?,
+        };
         if n == 0 {
             return Ok((bytes, meta.size, false));
         }
@@ -287,8 +353,9 @@ pub async fn read_document(
     ft: &dyn FileTransfer,
     path: &str,
     progress: ReadProgress<'_>,
+    cancel: &CancellationToken,
 ) -> Result<Arc<Document>, String> {
-    let (bytes, size, truncated) = read_limited(ft, path, VIEW_LIMIT, progress).await?;
+    let (bytes, size, truncated) = read_limited(ft, path, VIEW_LIMIT, progress, cancel).await?;
     let legacy = crate::ui::theme::Glyphs::detect().is_ascii();
     // Megabytes of text take a while to prepare: off the event loop.
     tokio::task::spawn_blocking(move || Arc::new(Document::new(bytes, size, truncated, legacy)))
@@ -783,6 +850,7 @@ mod tests {
         assert!(!row.chars().any(char::is_control), "{row:?}");
         assert!(row.starts_with("a^[[31mred^G"), "{row}");
         assert!(row.contains("\\x9b5m<U+202E>z"), "{row}");
+        assert_eq!(display_line("a\u{61c}b\u{ad}", false), "a<U+061C>b<U+00AD>");
     }
 
     #[test]
@@ -893,6 +961,96 @@ mod tests {
     }
 
     #[test]
+    fn a_repetitive_query_does_not_freeze_the_search() {
+        // Restarting at every character would take about 10^10 comparisons.
+        let text = "a".repeat(1 << 20);
+        let query = format!("{}b", "a".repeat(1 << 14));
+        assert!(find_text(&text, &query, 0..text.len()).next().is_none());
+        let found: Vec<_> = find_text("aaa", "AA", 0..3).collect();
+        assert_eq!(found, vec![0..2, 1..3]);
+        // `İ` is two characters in lowercase: no match inside it.
+        let found: Vec<_> = find_text("iİi", "i", 0..4).collect();
+        assert_eq!(found, vec![0..1, 3..4]);
+        assert_eq!(find_text("xaby", "ab", 0..2).count(), 1, "may end past the range");
+        assert_eq!(find_text("xaby", "ab", 0..1).count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_open_is_let_finish_and_nothing_is_read() {
+        use filar_transport::{DirEntry, LocalFileTransfer, PathStyle, TransferReader, TransferWriter};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        type R<T> = filar_core::Result<T>;
+        /// Opens slowly; the reader tells when it was closed.
+        struct Slow(tokio::sync::Notify, tokio::sync::Notify, Arc<AtomicBool>);
+        struct Reader(Arc<AtomicBool>);
+        impl Drop for Reader {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        impl tokio::io::AsyncRead for Reader {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                panic!("read after the cancellation");
+            }
+        }
+        #[async_trait::async_trait]
+        impl FileTransfer for Slow {
+            fn path_style(&self) -> PathStyle {
+                PathStyle::Posix
+            }
+            async fn home_dir(&self) -> R<String> {
+                unreachable!()
+            }
+            async fn list_dir(&self, _: &str) -> R<Vec<DirEntry>> {
+                unreachable!()
+            }
+            async fn stat(&self, _: &str) -> R<Option<filar_transport::Metadata>> {
+                Ok(Some(filar_transport::Metadata {
+                    kind: EntryKind::File,
+                    size: 1,
+                    modified: None,
+                    mode: None,
+                }))
+            }
+            async fn open_read(&self, _: &str) -> R<TransferReader> {
+                self.0.notify_one();
+                self.1.notified().await;
+                Ok(Box::new(Reader(self.2.clone())))
+            }
+            async fn open_write(&self, p: &str) -> R<TransferWriter> {
+                LocalFileTransfer::new().open_write(p).await
+            }
+            async fn rename(&self, _: &str, _: &str) -> R<()> {
+                unreachable!()
+            }
+            async fn remove_file(&self, _: &str) -> R<()> {
+                unreachable!()
+            }
+            async fn create_dir(&self, _: &str) -> R<()> {
+                unreachable!()
+            }
+            async fn set_permissions(&self, _: &str, _: u32) -> R<()> {
+                unreachable!()
+            }
+        }
+        let closed = Arc::new(AtomicBool::new(false));
+        let ft = Arc::new(Slow(Default::default(), Default::default(), closed.clone()));
+        let cancel = CancellationToken::new();
+        let (side, token) = (ft.clone(), cancel.clone());
+        let task =
+            tokio::spawn(async move { read_limited(&*side, "/f", 9, &|_, _| {}, &token).await });
+        ft.0.notified().await;
+        cancel.cancel();
+        ft.1.notify_one();
+        assert_eq!(task.await.unwrap(), Err("cancelled".into()));
+        assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn closing_keys_and_search_line() {
         for code in [KeyCode::Esc, KeyCode::F(3), KeyCode::Char('q'), KeyCode::Char('й')] {
             assert!(viewer(b"x", 10, 3).handle_key(key(code)));
@@ -938,7 +1096,7 @@ mod tests {
         let read = |path: String, limit| {
             let ft = &ft;
             let none = &none;
-            async move { read_limited(ft, &path, limit, none).await }
+            async move { read_limited(ft, &path, limit, none, &CancellationToken::new()).await }
         };
         assert_eq!(read(p("f"), 10).await.unwrap(), (b"0123456789".to_vec(), 10, false));
         assert_eq!(read(p("link"), 4).await.unwrap(), (b"0123".to_vec(), 10, true));

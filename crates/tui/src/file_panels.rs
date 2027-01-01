@@ -439,6 +439,11 @@ impl SecretPrompt {
         self.input.chars().count()
     }
 
+    /// Add pasted text, up to its first line end.
+    pub fn paste(&mut self, text: &str) {
+        self.input.push_str(text.lines().next().unwrap_or(""));
+    }
+
     /// Whether the target logs in with a key (asks for its passphrase).
     pub fn is_key(&self) -> bool {
         matches!(self.target.auth, filar_core::SshAuth::Key { .. })

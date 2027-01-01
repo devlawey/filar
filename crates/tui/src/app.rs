@@ -4622,6 +4622,12 @@ impl App {
     ///   without logging or entering input history.
     /// - Other modes (Interactive, Thinking): no-op — handled elsewhere.
     pub fn paste_text(&mut self, text: &str) {
+        // A panel's masked prompt is on top of everything in the panels: a
+        // pasted password goes nowhere else (#826 review).
+        if let Some(prompt) = self.file_panels.as_mut().and_then(|fp| fp.prompt.as_mut()) {
+            prompt.paste(text);
+            return;
+        }
         // Under the file viewer the chat input is not visible (#823).
         if let Some(viewer) = self.file_panels.as_mut().and_then(|fp| fp.viewer.as_mut()) {
             viewer.paste(text);
@@ -6405,8 +6411,13 @@ impl App {
     pub fn handle_mouse(&mut self, m: crossterm::event::MouseEvent) {
         use crossterm::event::{MouseButton, MouseEventKind};
 
-        // The file viewer (#823) covers the screen: it takes the mouse unless
-        // another window is over it.
+        // Over the other pane of a split (#730): that pane's zones.
+        if self.route_mouse_to_pane(&m) {
+            return;
+        }
+
+        // The file viewer (#823) covers its pane: it takes the mouse there
+        // unless another window is over it.
         if !self.help_overlay_visible && !self.host_select_visible {
             if let Some(viewer) = self.file_panels.as_mut().and_then(|fp| fp.viewer.as_mut()) {
                 match m.kind {
@@ -6416,11 +6427,6 @@ impl App {
                 }
                 return;
             }
-        }
-
-        // Over the other pane of a split (#730): that pane's zones.
-        if self.route_mouse_to_pane(&m) {
-            return;
         }
 
         // When the help overlay is visible, consume all mouse events.
@@ -20161,6 +20167,23 @@ mod tests {
         assert_eq!(viewer(&app).expect("viewer").top, 3);
         app.paste_text("pasted");
         assert!(app.input.is_empty(), "nothing lands in the hidden input");
+        // A password prompt over an open search line takes the paste alone.
+        app.handle_key(code_key(KeyCode::Char('/')));
+        if let Some(fp) = app.file_panels.as_mut() {
+            let generation = fp.right.generation;
+            fp.apply(crate::file_panels::PanelEvent::NeedSecret {
+                side: crate::file_panels::Side::Right,
+                generation,
+                target: make_ssh_target("web1"),
+                retry: false,
+            });
+        }
+        app.paste_text("pass-word\n");
+        let fp = app.file_panels.as_mut().expect("panels");
+        assert_eq!(fp.prompt.take().expect("prompt").typed_len(), 9);
+        assert_eq!(viewer(&app).expect("viewer").search_input.as_deref(), Some(""));
+        assert!(app.input.is_empty());
+        app.handle_key(code_key(KeyCode::Esc)); // the search line
         app.handle_key(code_key(KeyCode::F(3)));
         assert!(viewer(&app).is_none() && app.file_panels.is_some());
         app.handle_key(code_key(KeyCode::Esc));
