@@ -21,6 +21,14 @@ pub(crate) fn render_file_panels(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(fp) = app.file_panels.as_mut() else {
         return;
     };
+    if let Some(viewer) = fp.viewer.as_mut() {
+        super::file_viewer::render_file_viewer(f, theme, viewer, area);
+        // The other panel may still be connecting and ask for its secret.
+        if let Some(prompt) = fp.prompt.as_ref() {
+            render_prompt(f, theme, prompt, area);
+        }
+        return;
+    }
     f.render_widget(Clear, area);
     f.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
 
@@ -374,14 +382,20 @@ fn render_prompt(f: &mut Frame, theme: &crate::ui::Theme, prompt: &SecretPrompt,
 
 /// The longest key hint that fits the width.
 fn fit_hint(width: usize) -> String {
-    const VARIANTS: [&str; 5] = [
-        " Tab panel  Enter open  Bksp up  Space mark  F5/c copy  F7/m folder  r refresh  Ctrl+O host  Esc close ",
-        " Tab  Enter  Bksp  Space mark  F5/c copy  F7/m folder  r  ^O host  Esc ",
-        " Tab  Enter  Bksp  Space  F5/c copy  F7/m folder  Esc ",
+    const VARIANTS: [&str; 6] = [
+        " Tab panel  Enter open  Bksp up  Space mark  F3/v view  F5/c copy  F7/m folder  r refresh  Ctrl+O host  Esc close ",
+        " Tab  Enter  Bksp  Space  F3/v view  F5/c copy  F7/m folder  r  ^O host  Esc ",
+        " Tab  Space  F3/v view  F5/c copy  F7/m folder  Esc ",
+        " F3 view  F5 copy  F7 folder  ^O host  Esc ",
         " Tab  Enter  Bksp  r  ^O host  Esc ",
         " Esc ",
     ];
-    VARIANTS
+    first_fitting(&VARIANTS, width)
+}
+
+/// The first of `variants` (longest first) that fits `width` columns.
+pub(crate) fn first_fitting(variants: &[&str], width: usize) -> String {
+    variants
         .iter()
         .find(|v| v.chars().count() <= width)
         .map(|v| v.to_string())
@@ -389,7 +403,7 @@ fn fit_hint(width: usize) -> String {
 }
 
 /// Cut `s` to `max` columns with an ellipsis at the end.
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     if s.width() <= max {
         return s.to_string();
     }
@@ -408,7 +422,7 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 /// Cut `s` to `max` columns keeping its end (paths: the tail matters).
-fn truncate_left(s: &str, max: usize) -> String {
+pub(crate) fn truncate_left(s: &str, max: usize) -> String {
     if s.width() <= max {
         return s.to_string();
     }
@@ -428,7 +442,7 @@ fn truncate_left(s: &str, max: usize) -> String {
 }
 
 /// Pad with spaces to `width` display columns (format! pads by chars).
-fn pad_to(s: &str, width: usize) -> String {
+pub(crate) fn pad_to(s: &str, width: usize) -> String {
     let w = s.width();
     if w >= width {
         s.to_string()

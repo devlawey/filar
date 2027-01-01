@@ -11,6 +11,10 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ## [Unreleased]
 
+### Added
+
+- File panels (Ctrl+G): `F3` or `v` views the file under the cursor, local or on an SSH host, with scrolling, line wrapping, search and a hex dump for binary files. The first 8 MB are read over SFTP and kept only in memory; control characters are shown, not obeyed. While the panels are open `F3` no longer opens the session list ([#823](https://github.com/devlawey/filar/issues/823)).
+
 ## [3.8.1] - 2026-12-31
 
 ### Changed

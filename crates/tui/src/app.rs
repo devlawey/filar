@@ -4622,6 +4622,11 @@ impl App {
     ///   without logging or entering input history.
     /// - Other modes (Interactive, Thinking): no-op — handled elsewhere.
     pub fn paste_text(&mut self, text: &str) {
+        // Under the file viewer the chat input is not visible (#823).
+        if let Some(viewer) = self.file_panels.as_mut().and_then(|fp| fp.viewer.as_mut()) {
+            viewer.paste(text);
+            return;
+        }
         match self.mode {
             AppMode::Normal | AppMode::Confirming => {
                 let clean: String = text
@@ -5481,8 +5486,12 @@ impl App {
             return;
         }
 
-        // F3 toggles the session-selection overlay — same availability as F1/F2.
-        if key.code == KeyCode::F(3) && self.mode != AppMode::PasswordInput {
+        // F3 toggles the session-selection overlay — same availability as F1/F2,
+        // except over the file panels, where it views a file (#823).
+        if key.code == KeyCode::F(3)
+            && self.mode != AppMode::PasswordInput
+            && self.file_panels.is_none()
+        {
             if self.in_fleet() && !self.session_select_visible {
                 self.fleet_refusal(FleetRefusal::SessionRestore);
                 return;
@@ -6395,6 +6404,19 @@ impl App {
     /// all modes except `Interactive` and `PasswordInput`.
     pub fn handle_mouse(&mut self, m: crossterm::event::MouseEvent) {
         use crossterm::event::{MouseButton, MouseEventKind};
+
+        // The file viewer (#823) covers the screen: it takes the mouse unless
+        // another window is over it.
+        if !self.help_overlay_visible && !self.host_select_visible {
+            if let Some(viewer) = self.file_panels.as_mut().and_then(|fp| fp.viewer.as_mut()) {
+                match m.kind {
+                    MouseEventKind::ScrollUp => viewer.wheel(true),
+                    MouseEventKind::ScrollDown => viewer.wheel(false),
+                    _ => {}
+                }
+                return;
+            }
+        }
 
         // Over the other pane of a split (#730): that pane's zones.
         if self.route_mouse_to_pane(&m) {
@@ -20112,6 +20134,39 @@ mod tests {
             .host_select_rows()
             .iter()
             .any(|r| matches!(r, HostSelectRow::Group { .. })));
+    }
+
+    /// In the panels F3 views a file, outside it lists the sessions (#823);
+    /// the wheel and a paste stay in the viewer.
+    #[test]
+    fn f3_belongs_to_the_panels_while_they_are_open() {
+        use crossterm::event::{KeyCode, MouseEvent, MouseEventKind};
+        let mut app = app_ready_to_copy();
+        app.handle_key(code_key(KeyCode::F(3)));
+        assert!(!app.session_select_visible);
+        let viewer = |app: &App| app.file_panels.as_ref().and_then(|fp| fp.viewer.clone());
+        assert_eq!(viewer(&app).expect("viewer").path, "/src/a.txt");
+        let text = "line\n".repeat(100);
+        if let Some(v) = app.file_panels.as_mut().and_then(|fp| fp.viewer.as_mut()) {
+            v.state = crate::file_viewer::ViewState::Ready(std::sync::Arc::new(
+                crate::file_viewer::Document::new(text.into_bytes(), 500, false, false),
+            ));
+        }
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 1,
+            row: 1,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert_eq!(viewer(&app).expect("viewer").top, 3);
+        app.paste_text("pasted");
+        assert!(app.input.is_empty(), "nothing lands in the hidden input");
+        app.handle_key(code_key(KeyCode::F(3)));
+        assert!(viewer(&app).is_none() && app.file_panels.is_some());
+        app.handle_key(code_key(KeyCode::Esc));
+        assert!(app.file_panels.is_none());
+        app.handle_key(code_key(KeyCode::F(3)));
+        assert!(app.session_select_visible);
     }
 
     // ── Copy from the file panels (#536) ───────────────────────────────

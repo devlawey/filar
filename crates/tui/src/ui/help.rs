@@ -142,6 +142,12 @@ pub(crate) fn help_registry() -> Vec<HelpEntry> {
             available: |m| m == AppMode::Normal,
         },
         HelpEntry {
+            key: "^G: F3 / v",
+            desc: "File panels: view the file under the cursor (w wrap, / search, n / N next, Esc back)",
+            section: "Files",
+            available: |m| m == AppMode::Normal,
+        },
+        HelpEntry {
             key: "^G: F5 / c",
             desc: "File panels: copy marked (or the one under the cursor) to the other panel — asks first",
             section: "Files",
