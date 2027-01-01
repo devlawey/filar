@@ -335,23 +335,38 @@ impl Buffer {
         "\n"
     }
 
-    /// Insert `text` at the cursor; its line ends become those of the file.
-    fn insert(&mut self, text: &str, typing: bool) {
+    /// `text` as it goes into the file: control characters dropped, line ends
+    /// those of the file.
+    fn prepare(&self, text: &str) -> String {
         let text: String = text
             .replace("\r\n", "\n")
             .replace('\r', "\n")
             .chars()
             .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
             .collect();
-        if text.is_empty() {
-            return;
-        }
-        let text = if text.contains('\n') {
+        if text.contains('\n') {
             text.replace('\n', self.eol())
         } else {
             text
-        };
-        self.edit(self.cursor, 0, &text, typing);
+        }
+    }
+
+    /// `range` widened to whole characters: a search may match only the
+    /// accent of a letter, and the cursor must not stand between the two.
+    fn whole(&self, range: Range<usize>) -> Range<usize> {
+        let line = self.range(self.line_at(range.start));
+        let mut out = range.clone();
+        for (o, g) in self.text[line.clone()].grapheme_indices(true) {
+            let (from, to) = (line.start + o, line.start + o + g.len());
+            if from >= range.end {
+                break;
+            }
+            if from <= range.start && range.start < to {
+                out.start = from;
+            }
+            out.end = out.end.max(to);
+        }
+        out
     }
 
     /// Start of the character before the cursor (a line end counts as one).
@@ -492,6 +507,8 @@ pub struct SaveJob {
     pub original: FileBytes,
     /// The content to write.
     pub content: FileBytes,
+    /// The host the file was read from, the only one to write to.
+    pub host: String,
     /// The user agreed to overwrite somebody else's change.
     pub allow_changed: bool,
     /// The user agreed to lose the owner, permissions or hard links.
@@ -545,6 +562,11 @@ pub struct FileEditor {
     pub path: String,
     /// The host is tagged `prod`.
     pub prod: bool,
+    /// Which host the text came from (see `PanelConn::identity` in the
+    /// runner): it is saved only there.
+    host: String,
+    /// The whole question was on screen at the last draw: it may be answered.
+    pub dialog_fits: bool,
     /// Number of the editor; answers for another one are dropped.
     pub generation: u64,
     /// State.
@@ -600,6 +622,8 @@ impl FileEditor {
             label,
             path,
             prod,
+            host: String::new(),
+            dialog_fits: true,
             generation,
             state: EditorState::Loading,
             dialog: None,
@@ -621,8 +645,9 @@ impl FileEditor {
         (editor, cancel)
     }
 
-    /// The file was read.
-    pub fn loaded(&mut self, result: Result<FileBytes, String>, legacy: bool) {
+    /// The file was read from `host`.
+    pub fn loaded(&mut self, host: String, result: Result<FileBytes, String>, legacy: bool) {
+        self.host = host;
         self.state = match result.and_then(|b| Buffer::new(&b.0, legacy).map(|t| (b, t))) {
             Ok((bytes, mut buffer)) => {
                 let line = self.start_line.min(buffer.line_count() - 1);
@@ -646,6 +671,17 @@ impl FileEditor {
     /// Whether there is something to save.
     pub fn modified(&self) -> bool {
         self.buffer().is_some_and(|b| b.differs(&self.original.0))
+    }
+
+    /// The connection to the host came back, or did not.
+    pub fn connection(&mut self, result: Result<(), &str>) {
+        let message = match (&self.state, result) {
+            (EditorState::Open(_), Ok(())) => "Connected again: F2 saves".to_string(),
+            (EditorState::Open(_), Err(e)) => format!("No connection, F2 tries again: {e}"),
+            (_, Ok(())) => "Connected again: Esc, then F4 opens the file".to_string(),
+            (_, Err(e)) => format!("No connection, Esc, then r tries again: {e}"),
+        };
+        self.message = Some((message, result.is_err()));
     }
 
     /// Current search match.
@@ -702,9 +738,11 @@ impl FileEditor {
         let EditorState::Open(b) = &mut self.state else {
             return;
         };
-        // Line ends may double on the way in.
-        let grows = text.len() + text.matches(['\n', '\r']).count();
-        if b.size() + grows > EDIT_LIMIT {
+        let text = b.prepare(text);
+        if text.is_empty() {
+            return;
+        }
+        if b.size() + text.len() > EDIT_LIMIT {
             self.message = Some((
                 format!(
                     "Too much: a file over {} cannot be edited",
@@ -714,7 +752,7 @@ impl FileEditor {
             ));
             return;
         }
-        b.insert(text, typing);
+        b.edit(b.cursor, 0, &text, typing);
         self.hit = None;
     }
 
@@ -745,6 +783,7 @@ impl FileEditor {
         EditorAction::Save(SaveJob {
             original: self.original.clone(),
             content: FileBytes(content.into()),
+            host: self.host.clone(),
             allow_changed: self.allow_changed,
             allow_metadata_loss: self.allow_metadata_loss,
             cancel,
@@ -795,6 +834,11 @@ impl FileEditor {
 
     /// Keys of an open question.
     fn dialog_key(&mut self, dialog: EditorDialog, key: KeyEvent) -> EditorAction {
+        // What is being agreed to must have been readable.
+        if !self.dialog_fits && key.code != KeyCode::Esc {
+            self.dialog = Some(dialog);
+            return EditorAction::None;
+        }
         let yes = matches!(key.code, KeyCode::Char('y' | 'Y' | 'н' | 'Н'));
         match &dialog {
             EditorDialog::Save { closing, .. } => {
@@ -961,6 +1005,7 @@ impl FileEditor {
         let around = ahead.is_none();
         match ahead.or_else(|| find_text(&b.text, &self.query, 0..from).next()) {
             Some(hit) => {
+                let hit = b.whole(hit);
                 b.go(hit.start);
                 self.hit = Some(hit);
                 self.message = around.then(|| ("Search continued from the top".into(), false));
@@ -988,7 +1033,7 @@ mod tests {
 
     fn editor(text: &str) -> FileEditor {
         let (mut e, _) = FileEditor::new("web1".into(), "/etc/app.conf".into(), false, 0, 1);
-        e.loaded(Ok(FileBytes(text.as_bytes().into())), false);
+        e.loaded("root@web1:22".into(), Ok(FileBytes(text.as_bytes().into())), false);
         e.set_view(40, 10);
         e
     }
@@ -1156,6 +1201,7 @@ mod tests {
         let job = save(&mut e);
         assert_eq!((&*job.original.0, &*job.content.0), (&b"a\nb\n"[..], &b"xa\nb\n"[..]));
         assert!(!job.allow_changed && !job.allow_metadata_loss);
+        assert_eq!(job.host, "root@web1:22");
         let r = e.saved(done());
         assert!(matches!(r, SaveResult::Saved { close: false, .. }));
         assert!(!e.modified());
@@ -1248,6 +1294,27 @@ mod tests {
         typed(&mut e, "ab");
         assert_eq!(e.buffer().unwrap().size(), EDIT_LIMIT, "no growing past the limit");
         assert!(e.message.is_some());
+        // Exactly up to the limit is fine, with the line ends as written.
+        let mut e = editor(&format!("a\n{}", "x".repeat(EDIT_LIMIT - 3)));
+        e.paste("\r\n");
+        assert_eq!(e.buffer().unwrap().size(), EDIT_LIMIT);
+        let mut e = editor(&format!("a\r\n{}", "x".repeat(EDIT_LIMIT - 4)));
+        e.paste("\n");
+        assert_eq!(e.buffer().unwrap().size(), EDIT_LIMIT - 1, "a CRLF would not fit");
+    }
+
+    #[test]
+    fn a_question_that_does_not_fit_cannot_be_agreed_to() {
+        let mut e = editor("a");
+        typed(&mut e, "x");
+        e.handle_key(key(KeyCode::F(2)));
+        e.dialog_fits = false;
+        for c in [KeyCode::Char('y'), KeyCode::Enter, KeyCode::Char('n')] {
+            assert!(matches!(e.handle_key(key(c)), EditorAction::None));
+            assert!(e.dialog.is_some());
+        }
+        e.handle_key(key(KeyCode::Esc));
+        assert!(e.dialog.is_none());
     }
 
     #[test]
@@ -1262,6 +1329,15 @@ mod tests {
         press(&mut e, &[KeyCode::F(7), KeyCode::Enter]);
         assert_eq!(e.buffer().unwrap().position(), (0, 0));
         assert!(e.message.as_ref().unwrap().0.contains("from the top"));
+        // An accent is found with the letter it sits on.
+        let mut e = editor("xe\u{301}y");
+        e.handle_key(ctrl('f'));
+        typed(&mut e, "\u{301}");
+        e.handle_key(key(KeyCode::Enter));
+        assert_eq!(e.buffer().unwrap().cursor, 1);
+        assert_eq!(e.hit(), Some(&(1..4)));
+        press(&mut e, &[KeyCode::Delete]);
+        assert_eq!(text(&e), "xy");
     }
 
     #[test]

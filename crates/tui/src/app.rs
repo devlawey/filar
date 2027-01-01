@@ -3975,6 +3975,22 @@ impl App {
         self.file_panels.as_ref().is_some_and(|fp| fp.editor.is_some())
     }
 
+    /// Whether a window that takes the keys first is drawn over the file
+    /// panels (the order is that of [`handle_key`](Self::handle_key)).
+    fn window_over_panels(&self) -> bool {
+        self.help_overlay_visible
+            || self.audit_view.is_some()
+            || self.host_select_visible
+            || self.session_select_visible
+            || self.save_overlay_visible
+            || self.replay_preview.is_some()
+            || self.replay_window_active()
+            || self.kube_namespace_select.is_some()
+            || self.kube_pod_select.is_some()
+            || self.pending_chat_password.is_some()
+            || self.debug_proposal.is_some()
+    }
+
     /// Whether a copy's "replace?" question is asked now. It waits while a
     /// file is edited: a typed letter must not answer it (#825).
     pub fn copy_question_due(&self) -> bool {
@@ -4644,6 +4660,10 @@ impl App {
     ///   without logging or entering input history.
     /// - Other modes (Interactive, Thinking): no-op — handled elsewhere.
     pub fn paste_text(&mut self, text: &str) {
+        // Nor does a paste reach the panels under another window.
+        if self.file_panels.is_some() && self.window_over_panels() {
+            return;
+        }
         // A panel's masked prompt is on top of everything in the panels: a
         // pasted password goes nowhere else (#826 review).
         if let Some(prompt) = self.file_panels.as_mut().and_then(|fp| fp.prompt.as_mut()) {
@@ -20237,6 +20257,7 @@ mod tests {
         if let Some(fp) = app.file_panels.as_mut() {
             fp.apply(crate::file_panels::PanelEvent::EditLoaded {
                 generation,
+                host: String::new(),
                 result: Ok(crate::file_editor::FileBytes(b"".as_slice().into())),
             });
         }
@@ -20245,6 +20266,10 @@ mod tests {
         app.copy_requests.clear();
         app.handle_key(code_key(KeyCode::Char('a')));
         app.paste_text("b\nc");
+        // Under the help window the text is out of sight.
+        app.handle_key(code_key(KeyCode::F(1)));
+        app.paste_text("unseen");
+        app.handle_key(code_key(KeyCode::Esc));
         assert!(app.copy_requests.is_empty(), "the letter did not answer");
         assert!(app.input.is_empty());
         let mode = app.confirm_mode;

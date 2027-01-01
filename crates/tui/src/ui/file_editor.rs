@@ -124,8 +124,8 @@ pub(crate) fn render_file_editor(
         );
     }
 
-    if let Some(dialog) = &e.dialog {
-        render_dialog(f, theme, e, dialog, area);
+    if let Some(dialog) = e.dialog.clone() {
+        e.dialog_fits = render_dialog(f, theme, e, &dialog, area);
     } else if let (Some((x, y)), None) = (cursor, &e.search_input) {
         if y < body.height as usize {
             f.set_cursor_position((body.x + x as u16, body.y + y as u16));
@@ -153,7 +153,14 @@ fn describe(b: &Buffer, modified: bool) -> String {
     parts.join("  ")
 }
 
-fn render_dialog(f: &mut Frame, theme: &super::Theme, e: &FileEditor, dialog: &EditorDialog, area: Rect) {
+/// Returns whether the whole question fits; if not, it cannot be agreed to.
+fn render_dialog(
+    f: &mut Frame,
+    theme: &super::Theme,
+    e: &FileEditor,
+    dialog: &EditorDialog,
+    area: Rect,
+) -> bool {
     let width = 72.min(area.width.saturating_sub(2)).max(1);
     let inner = width.saturating_sub(4).max(1) as usize;
     let plain = Style::default().fg(theme.fg);
@@ -200,10 +207,16 @@ fn render_dialog(f: &mut Frame, theme: &super::Theme, e: &FileEditor, dialog: &E
     for (text, style) in lines {
         rows.extend(wrap_line(&Line::from(Span::styled(text, style)), inner));
     }
-    let keys = wrap_line(&Line::from(Span::styled(keys, theme.muted())), inner);
-    // The keys stay on screen whatever the height.
+    let mut keys = wrap_line(&Line::from(Span::styled(keys, theme.muted())), inner);
+    let fits = rows.len() + keys.len() + 2 <= area.height as usize;
+    if !fits {
+        keys = vec![Line::from(Span::styled(
+            truncate("Enlarge the terminal to answer   Esc back", inner),
+            theme.warning_fg(),
+        ))];
+    }
     let room = (area.height as usize).saturating_sub(2 + keys.len());
-    rows.truncate(room.max(1));
+    rows.truncate(room);
     if rows.len() < room {
         rows.push(Line::from(""));
     }
@@ -217,6 +230,7 @@ fn render_dialog(f: &mut Frame, theme: &super::Theme, e: &FileEditor, dialog: &E
         .style(Style::default().bg(theme.bg))
         .title(title);
     f.render_widget(Paragraph::new(rows).block(block), rect);
+    fits
 }
 
 #[cfg(test)]
@@ -228,7 +242,7 @@ mod tests {
 
     fn editor(text: &str, prod: bool) -> FileEditor {
         let (mut e, _) = FileEditor::new("web1".into(), "/etc/app/server.conf".into(), prod, 0, 1);
-        e.loaded(Ok(FileBytes(text.as_bytes().into())), false);
+        e.loaded(String::new(), Ok(FileBytes(text.as_bytes().into())), false);
         e
     }
 
@@ -284,9 +298,11 @@ mod tests {
         e.dialog = Some(EditorDialog::Loss(vec!["owner 33:33 becomes 0:0".into()]));
         let all = draw(&mut e, 80, 12).0.join("\n");
         assert!(all.contains("owner 33:33 becomes 0:0") && all.contains("y save anyway"));
-        // However low the terminal, the keys can be read.
+        assert!(e.dialog_fits);
+        // Where the warning does not fit, it cannot be agreed to.
         let all = draw(&mut e, 80, 4).0.join("\n");
-        assert!(all.contains("y save anyway"), "{all}");
+        assert!(!all.contains("y save anyway") && all.contains("Enlarge"), "{all}");
+        assert!(!e.dialog_fits);
     }
 
     #[test]

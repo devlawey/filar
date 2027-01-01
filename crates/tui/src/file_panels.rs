@@ -309,6 +309,8 @@ pub enum PanelEvent {
     EditLoaded {
         /// Number of the editor.
         generation: u64,
+        /// The host it was read from.
+        host: String,
         /// The content (its `Debug` shows only the size), or why not.
         result: Result<FileBytes, String>,
     },
@@ -621,7 +623,7 @@ impl FilePanels {
                 p.prod = prod;
                 // The listing follows from the same request.
                 p.status = PanelStatus::Loading;
-                self.tell_editor(side, "Connected again: F2 saves".into(), false);
+                self.tell_editor(side, Ok(()));
             }
             PanelEvent::DirCreated {
                 side,
@@ -655,9 +657,13 @@ impl FilePanels {
                     };
                 }
             }
-            PanelEvent::EditLoaded { generation, result } => {
+            PanelEvent::EditLoaded {
+                generation,
+                host,
+                result,
+            } => {
                 if let Some((_, e)) = self.editor.as_mut().filter(|(_, e)| e.generation == generation) {
-                    e.loaded(result, crate::ui::theme::Glyphs::detect().is_ascii());
+                    e.loaded(host, result, crate::ui::theme::Glyphs::detect().is_ascii());
                 }
             }
             PanelEvent::Saved { generation, result } => {
@@ -711,7 +717,7 @@ impl FilePanels {
                     return;
                 }
                 p.status = PanelStatus::Error(error.clone());
-                self.tell_editor(side, format!("No connection, F2 tries again: {error}"), true);
+                self.tell_editor(side, Err(&error));
             }
             PanelEvent::Listed {
                 side,
@@ -1193,11 +1199,11 @@ impl FilePanels {
         self.list(side, parent);
     }
 
-    /// Message in the editor of a file of `side`, if one is open: the panel
-    /// itself cannot be seen then.
-    fn tell_editor(&mut self, side: Side, message: String, problem: bool) {
+    /// Tell the editor of a file of `side`, if one is open, how connecting
+    /// went: the panel itself cannot be seen then.
+    fn tell_editor(&mut self, side: Side, result: Result<(), &str>) {
         if let Some((_, e)) = self.editor.as_mut().filter(|(s, _)| *s == side) {
-            e.message = Some((message, problem));
+            e.connection(result);
         }
     }
 
@@ -1276,7 +1282,7 @@ pub fn check_folder_name(style: PathStyle, name: &str) -> Result<(), String> {
 }
 
 /// `path` is `dir` itself or lies below it.
-fn is_within(style: PathStyle, path: &str, dir: &str) -> bool {
+pub(crate) fn is_within(style: PathStyle, path: &str, dir: &str) -> bool {
     let mut cur = Some(path.to_string());
     while let Some(c) = cur {
         if c == dir {
@@ -1712,6 +1718,7 @@ mod tests {
         assert_eq!(path, "/srv/b");
         fp.apply(PanelEvent::EditLoaded {
             generation,
+            host: String::new(),
             result: Ok(FileBytes(b"text".as_slice().into())),
         });
         fp.handle_key(key(KeyCode::Char('x')));
@@ -1786,6 +1793,12 @@ mod tests {
             prod: false,
         });
         assert!(message(&fp).0.contains("F2 saves"));
+        // A file that never opened cannot be saved: no such promise.
+        if let Some((_, e)) = fp.editor.as_mut() {
+            e.loaded(String::new(), Err("connection lost".into()), false);
+            e.connection(Ok(()));
+        }
+        assert!(!message(&fp).0.contains("F2"));
         // Without an editor the user decides when to reconnect.
         fp.editor = None;
         fp.apply(PanelEvent::Lost { side: Side::Left });
@@ -1821,6 +1834,7 @@ mod tests {
         let generation = fp.editor.as_ref().unwrap().1.generation;
         fp.apply(PanelEvent::EditLoaded {
             generation,
+            host: String::new(),
             result: Ok(FileBytes(text.as_bytes().into())),
         });
         let (_, e) = fp.editor.as_ref().unwrap();
