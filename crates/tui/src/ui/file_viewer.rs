@@ -204,7 +204,9 @@ fn clip(
     let mut run = String::new();
     let mut run_found = false;
     for (g, o, _) in cells {
-        let is_found = hit.as_ref().is_some_and(|h| h.contains(&o));
+        let is_found = hit
+            .as_ref()
+            .is_some_and(|h| o < h.end && o + g.len().max(1) > h.start);
         if is_found != run_found && !run.is_empty() {
             let style = if run_found { found } else { plain };
             spans.push(Span::styled(std::mem::take(&mut run), style));
@@ -325,5 +327,8 @@ mod tests {
         assert_eq!(l.spans.len(), 3);
         assert_eq!(l.spans[1].content, "needle");
         assert_eq!(l.spans[1].style, hit);
+        // An accent found on its own marks the letter it sits on.
+        let l = clip("xe\u{301}", 0, 20, Some(2..4), st, hit, st);
+        assert_eq!((l.spans[1].content.as_ref(), l.spans[1].style), ("e\u{301}", hit));
     }
 }
