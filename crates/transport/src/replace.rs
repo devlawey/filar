@@ -8,6 +8,10 @@
 //! overwritten. When any of that cannot be kept, nothing is replaced and the
 //! caller learns what would be lost — it may ask the user and allow it.
 //!
+//! The last look at the file is taken right before the new one takes its name.
+//! Neither POSIX nor SFTP can do both in one step, so a change that lands
+//! between the two is still lost; the window is one request wide.
+//!
 //! Extended attributes, ACLs and the SELinux context are not carried over, and
 //! this is not detected. The content never appears in errors or logs.
 
@@ -147,12 +151,11 @@ pub async fn replace_content(
     // The real file: renaming over a link would replace the link itself.
     let prepared = async {
         let real = ft.canonicalize(what.path).await.map_err(|e| e.to_string())?;
-        let meta = regular_file(ft, &real).await?;
-        let owner = ft.owner(&real).await.map_err(|e| e.to_string())?;
+        regular_file(ft, &real).await?;
         let same = what.allow_changed || unchanged(ft, &real, what.original, cancel).await?;
-        Ok::<_, String>((real, meta, owner, same))
+        Ok::<_, String>((real, same))
     };
-    let (real, meta, owner, same) = prepared.await.map_err(plain)?;
+    let (real, same) = prepared.await.map_err(plain)?;
     if !same {
         return Ok(ReplaceOutcome::Changed);
     }
@@ -170,7 +173,7 @@ pub async fn replace_content(
             })
         }
     }
-    let stop = match write_part(ft, &what, &real, &part, &meta, owner, cancel).await {
+    let stop = match write_part(ft, &what, &real, &part, cancel).await {
         Ok(None) => match ft.rename(&part, &real).await {
             Ok(()) => {
                 return Ok(ReplaceOutcome::Replaced {
@@ -205,8 +208,6 @@ async fn write_part(
     what: &Replacement<'_>,
     real: &str,
     part: &str,
-    meta: &Metadata,
-    owner: Option<FileOwner>,
     cancel: &CancellationToken,
 ) -> Result<Option<ReplaceOutcome>, String> {
     check(cancel)?;
@@ -225,7 +226,10 @@ async fn write_part(
     drop(writer);
     written.map_err(|e| format!("write {part}: {e}"))?;
 
-    let loss = carry_over(ft, part, meta, owner).await?;
+    // As they are now, not as they were before the write.
+    let meta = regular_file(ft, real).await?;
+    let owner = ft.owner(real).await.map_err(|e| e.to_string())?;
+    let loss = carry_over(ft, part, &meta, owner).await?;
     if !loss.is_empty() && !what.allow_metadata_loss {
         return Ok(Some(ReplaceOutcome::WouldLose(loss)));
     }
@@ -233,6 +237,11 @@ async fn write_part(
     regular_file(ft, real).await?;
     if !what.allow_changed && !unchanged(ft, real, what.original, cancel).await? {
         return Ok(Some(ReplaceOutcome::Changed));
+    }
+    // The part's name is known to others: another save or copy of the same
+    // file may have put its own there. Also proves the write arrived.
+    if !unchanged(ft, part, what.content, cancel).await? {
+        return Err(format!("{part} was changed by another save or copy of this file"));
     }
     check(cancel)?;
     Ok(None)
@@ -315,8 +324,10 @@ async fn carry_over(
         mode &= !0o6000;
     }
     if !same_group {
-        // Another group gets no more than everybody had.
-        mode &= !0o070 | ((old_mode & 0o007) << 3);
+        // Another group gets no more than everybody had, and everybody, now
+        // with the old group among them, no more than that group had.
+        let both = (old_mode >> 3) & old_mode & 0o007;
+        mode = (mode & !0o077) | (both << 3) | both;
     }
     if let Err(e) = ft.set_permissions(part, mode).await {
         tracing::warn!(path = %part, error = %e, "could not set permissions");
@@ -414,6 +425,10 @@ mod tests {
         fail_remove: bool,
         /// Appended to the file when the part is created: someone else's edit.
         edit_meanwhile: Option<String>,
+        /// Mode the file gets when the part is created.
+        chmod_meanwhile: Option<u32>,
+        /// Written to the part when it gets its permissions: another save.
+        steal_part: Option<String>,
         cancel_on_write: Option<CancellationToken>,
         /// Modes the part had after each step.
         modes: Mutex<Vec<u32>>,
@@ -491,6 +506,10 @@ mod tests {
             if let Some(s) = &self.edit_meanwhile {
                 std::fs::write(path.trim_end_matches(PART_SUFFIX), s).expect("edit");
             }
+            if let Some(m) = self.chmod_meanwhile {
+                let file = path.trim_end_matches(PART_SUFFIX);
+                self.inner.set_permissions(file, m).await?;
+            }
             if let Some(c) = &self.cancel_on_write {
                 c.cancel();
             }
@@ -516,6 +535,9 @@ mod tests {
                 return Err(CoreError::Other("chmod refused".into()));
             }
             self.inner.set_permissions(path, mode).await?;
+            if let Some(s) = &self.steal_part {
+                std::fs::write(path, s).expect("steal");
+            }
             self.note_mode(path).await;
             Ok(())
         }
@@ -740,6 +762,47 @@ mod tests {
             assert_eq!(run(&ft, what(&f, "old", "new")).await, Ok(ReplaceOutcome::Changed));
             assert_eq!(read(&f), "theirs");
             assert_eq!(d.names(), vec!["f"]);
+        }
+
+        #[tokio::test]
+        async fn permissions_tightened_during_the_write_are_kept() {
+            let d = Dir::new();
+            let f = d.file("f", "old");
+            chmod(&f, 0o644);
+            let ft = Fake {
+                chmod_meanwhile: Some(0o600),
+                ..Fake::owned(1000, 1000)
+            };
+            replaced(run(&ft, what(&f, "old", "new")).await);
+            assert_eq!((read(&f).as_str(), mode(&f)), ("new", 0o600));
+        }
+
+        #[tokio::test]
+        async fn somebody_elses_part_is_not_installed() {
+            let d = Dir::new();
+            let f = d.file("f", "old");
+            let ft = Fake {
+                steal_part: Some("theirs".into()),
+                ..Fake::owned(1000, 1000)
+            };
+            let e = run(&ft, what(&f, "old", "new")).await.expect_err("stolen");
+            assert!(e.error.contains("another save"), "{e}");
+            assert_eq!(read(&f), "old");
+        }
+
+        #[tokio::test]
+        async fn members_of_a_lost_group_get_no_more_than_before() {
+            let d = Dir::new();
+            let f = d.file("f", "old");
+            chmod(&f, 0o604);
+            let ft = Fake {
+                no_chown: true,
+                ..Fake::owned(1000, 50)
+            };
+            let Ok(ReplaceOutcome::WouldLose(loss)) = run(&ft, what(&f, "old", "new")).await else {
+                panic!("must ask");
+            };
+            assert_eq!(loss.mode, Some((0o604, 0o600)));
         }
 
         #[tokio::test]
