@@ -126,32 +126,33 @@ impl std::fmt::Display for ReplaceError {
 
 impl std::error::Error for ReplaceError {}
 
+/// Error text of a replacement stopped by the caller.
+const CANCELLED: &str = "cancelled";
+
 /// Replace the content of an existing regular file.
 ///
-/// `cancel` stops it until the new file takes the old one's name.
+/// `cancel` stops it until the new file takes the old one's name. Reading and
+/// writing stop at once; a short request already sent (opening a file, above
+/// all) is let finish, so that no handle stays open on the server.
 pub async fn replace_content(
     ft: &dyn FileTransfer,
     what: Replacement<'_>,
     cancel: &CancellationToken,
 ) -> Result<ReplaceOutcome, ReplaceError> {
     let plain = |error: String| ReplaceError {
+        cancelled: error == CANCELLED,
         error,
         leftovers: Vec::new(),
-        cancelled: false,
     };
     // The real file: renaming over a link would replace the link itself.
     let prepared = async {
         let real = ft.canonicalize(what.path).await.map_err(|e| e.to_string())?;
         let meta = regular_file(ft, &real).await?;
         let owner = ft.owner(&real).await.map_err(|e| e.to_string())?;
-        let same = what.allow_changed || unchanged(ft, &real, what.original).await?;
+        let same = what.allow_changed || unchanged(ft, &real, what.original, cancel).await?;
         Ok::<_, String>((real, meta, owner, same))
     };
-    let (real, meta, owner, same) = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(ReplaceError { cancelled: true, ..plain("cancelled".into()) }),
-        r = prepared => r.map_err(plain)?,
-    };
+    let (real, meta, owner, same) = prepared.await.map_err(plain)?;
     if !same {
         return Ok(ReplaceOutcome::Changed);
     }
@@ -169,12 +170,7 @@ pub async fn replace_content(
             })
         }
     }
-    let result = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(None),
-        r = write_part(ft, &what, &real, &part, &meta, owner) => r.map_err(Some),
-    };
-    let stop = match result {
+    let stop = match write_part(ft, &what, &real, &part, &meta, owner, cancel).await {
         Ok(None) => match ft.rename(&part, &real).await {
             Ok(()) => {
                 return Ok(ReplaceOutcome::Replaced {
@@ -185,11 +181,7 @@ pub async fn replace_content(
             Err(e) => Err(plain(e.to_string())),
         },
         Ok(Some(outcome)) => Ok(outcome),
-        Err(Some(error)) => Err(plain(error)),
-        Err(None) => Err(ReplaceError {
-            cancelled: true,
-            ..plain("cancelled".into())
-        }),
+        Err(error) => Err(plain(error)),
     };
     // Nothing was replaced: the part must go, or the user must know of it.
     let mut leftovers = ft.take_leftovers();
@@ -215,14 +207,20 @@ async fn write_part(
     part: &str,
     meta: &Metadata,
     owner: Option<FileOwner>,
+    cancel: &CancellationToken,
 ) -> Result<Option<ReplaceOutcome>, String> {
+    check(cancel)?;
     // Private from its first moment: the old file may be readable by few.
     let mut writer = ft.open_write_private(part).await.map_err(|e| e.to_string())?;
-    let written = async {
+    let write = async {
         writer.write_all(what.content).await?;
         writer.shutdown().await
-    }
-    .await;
+    };
+    let written = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(CANCELLED.into()),
+        w = write => w,
+    };
     // Closed before the rename: Windows and some SFTP servers need it.
     drop(writer);
     written.map_err(|e| format!("write {part}: {e}"))?;
@@ -233,10 +231,18 @@ async fn write_part(
     }
     // Once more, now that the slow part is over.
     regular_file(ft, real).await?;
-    if !what.allow_changed && !unchanged(ft, real, what.original).await? {
+    if !what.allow_changed && !unchanged(ft, real, what.original, cancel).await? {
         return Ok(Some(ReplaceOutcome::Changed));
     }
+    check(cancel)?;
     Ok(None)
+}
+
+fn check(cancel: &CancellationToken) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        return Err(CANCELLED.into());
+    }
+    Ok(())
 }
 
 /// Metadata of `path`, which must be a regular file.
@@ -251,14 +257,21 @@ async fn regular_file(ft: &dyn FileTransfer, path: &str) -> Result<Metadata, Str
 
 /// Whether the file still holds exactly `original`. Size and time are not
 /// enough: SFTP times are whole seconds.
-async fn unchanged(ft: &dyn FileTransfer, path: &str, original: &[u8]) -> Result<bool, String> {
+async fn unchanged(
+    ft: &dyn FileTransfer,
+    path: &str,
+    original: &[u8],
+    cancel: &CancellationToken,
+) -> Result<bool, String> {
+    check(cancel)?;
     let reader = ft.open_read(path).await.map_err(|e| e.to_string())?;
     let mut now = Vec::with_capacity(original.len() + 1);
-    reader
-        .take(original.len() as u64 + 1)
-        .read_to_end(&mut now)
-        .await
-        .map_err(|e| format!("read {path}: {e}"))?;
+    let mut reader = reader.take(original.len() as u64 + 1);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(CANCELLED.into()),
+        r = reader.read_to_end(&mut now) => r.map_err(|e| format!("read {path}: {e}"))?,
+    };
     Ok(now == original)
 }
 
@@ -480,8 +493,6 @@ mod tests {
             }
             if let Some(c) = &self.cancel_on_write {
                 c.cancel();
-                // Give way, so that the cancellation is seen.
-                tokio::task::yield_now().await;
             }
             Ok(if self.fail_write { Box::new(Broken) } else { w })
         }
@@ -760,6 +771,11 @@ mod tests {
                 .expect_err("cancelled");
             assert!(e.cancelled);
             assert_eq!((read(&f).as_str(), d.names().len()), ("old", 1));
+            // Cancelled before it began: not even a part file.
+            let e = replace_content(&LocalFileTransfer::new(), what(&f, "old", "new"), &cancel)
+                .await
+                .expect_err("cancelled");
+            assert!(e.cancelled);
         }
 
         #[tokio::test]
