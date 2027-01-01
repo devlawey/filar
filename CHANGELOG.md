@@ -11,6 +11,8 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 ## [Unreleased]
 
+## [3.8.2] - 2027-01-01
+
 ### Added
 
 - File panels (Ctrl+G): `F3` or `v` views the file under the cursor, local or on an SSH host, with scrolling, line wrapping, search and a hex dump for binary files. The first 8 MB are read over SFTP and kept only in memory; control characters are shown, not obeyed. While the panels are open `F3` no longer opens the session list ([#823](https://github.com/devlawey/filar/issues/823)).
@@ -1704,7 +1706,8 @@ TUI modernization: the mouse becomes a first-class input alongside the keyboard.
 - Layout stability: no flicker or artifacts on mode change, and graceful
   degradation when mouse capture is unavailable (#23).
 
-[Unreleased]: https://github.com/devlawey/filar/compare/v3.8.1...HEAD
+[Unreleased]: https://github.com/devlawey/filar/compare/v3.8.2...HEAD
+[3.8.2]: https://github.com/devlawey/filar/compare/v3.8.1...v3.8.2
 [3.8.1]: https://github.com/devlawey/filar/compare/v3.8.0...v3.8.1
 [3.8.0]: https://github.com/devlawey/filar/compare/v3.7.0...v3.8.0
 [3.7.0]: https://github.com/devlawey/filar/compare/v3.6.0...v3.7.0

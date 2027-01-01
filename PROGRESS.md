@@ -16871,3 +16871,10 @@ CLI audit verify проверен на пустом журнале. Полный
 - Прогнано на Linux (tmux, SSH на localhost, root и обычный пользователь). Не
   проверено: conhost, Windows Terminal (AltGr, Ctrl+V), macOS.
 - Веха 3.8.2 закончена. Далее — релиз, с engine-тегом: менялся `crates/transport`.
+
+## 2027-01-01 — подготовка релиза 3.8.2
+
+Закрыты #823–825. В engine-v3.8.2 добавлены replace_content и методы FileTransfer с реализациями по умолчанию.
+Windows: cargo build --workspace и cargo test --workspace прошли (3268 успешно, 47 пропущено).
+CLI audit verify проверен на пустом журнале. Ручной smoke, включая F3/F4, пропущен по согласованному исключению:
+недоступны управление рабочим столом Windows и стенд macOS. Далее — проверка обеих сборок на GitHub.
