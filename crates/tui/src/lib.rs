@@ -18,6 +18,8 @@ pub mod db_exec;
 pub mod event;
 /// File panels (Ctrl+G): two-pane browsing of local and SSH filesystems.
 pub mod file_panels;
+/// Viewer of one file, opened from the file panels (F3).
+pub mod file_viewer;
 /// Tracing layer that mirrors WARN/ERROR log records into the chat.
 pub mod log_layer;
 pub mod ops;

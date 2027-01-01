@@ -429,7 +429,7 @@ pub(crate) fn display_command(s: &str) -> String {
 /// Conservative whitelist of renderable characters: ASCII, Cyrillic, Latin,
 /// punctuation, arrows, math and box drawing. Everything else is treated as
 /// unsupported by a legacy Windows console.
-fn is_renderable(c: char) -> bool {
+pub(crate) fn is_renderable(c: char) -> bool {
     let cp = c as u32;
     c == '\n' || c == '\t'
         || ((0x20..=0x024F).contains(&cp)   // ASCII + Latin + Latin Extended

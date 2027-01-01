@@ -2256,6 +2256,38 @@ fn drive_file_panels(
                     }));
                 });
             }
+            PanelRequest::View {
+                side,
+                path,
+                generation,
+                cancel,
+            } => {
+                use crate::file_panels::PanelEvent;
+                let tx = ctx.tx.clone();
+                let Some(conn) = sides[side_index(side)].clone() else {
+                    let _ = tx.send(PanelMsg::Event(PanelEvent::ViewLoaded {
+                        generation,
+                        result: Err("the panel lost its connection — refresh it (r)".into()),
+                    }));
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let progress = |read, total| {
+                        let _ = tx.send(PanelMsg::Event(PanelEvent::ViewProgress {
+                            generation,
+                            read,
+                            total,
+                        }));
+                    };
+                    // After a cancellation the viewer is gone and the answer
+                    // is dropped by its number.
+                    let result =
+                        crate::file_viewer::read_document(&*conn.ft, &path, &progress, &cancel).await;
+                    let _ = tx.send(PanelMsg::Event(PanelEvent::ViewLoaded { generation, result }));
+                    // The panel may have let go of the source meanwhile.
+                    conn.close();
+                });
+            }
             PanelRequest::List {
                 side,
                 path,

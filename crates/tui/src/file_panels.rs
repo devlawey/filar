@@ -9,12 +9,14 @@
 //! the panels (it keeps going in the background, listed under Ctrl+J).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use filar_transport::{CopyEvent, CopyReport, CopySource, DirEntry, EntryKind, PathStyle};
 
 use crate::app::SessionId;
+use crate::file_viewer::{Document, FileViewer, ViewState};
 
 /// Most entries a panel shows; more are cut with a visible warning.
 pub const MAX_PANEL_ENTRIES: usize = 5000;
@@ -199,6 +201,17 @@ pub enum PanelRequest {
         /// New folder's name (already checked).
         name: String,
     },
+    /// Read file `path` of the source open for `side` for the viewer (#823).
+    View {
+        /// Panel.
+        side: Side,
+        /// Full path.
+        path: String,
+        /// Number of the viewer waiting for it.
+        generation: u64,
+        /// Cancelled when the viewer closes.
+        cancel: tokio_util::sync::CancellationToken,
+    },
     /// Open an SSH target whose secret the user just typed (no saved one).
     OpenTarget {
         /// Panel.
@@ -247,6 +260,22 @@ pub enum PanelEvent {
         name: String,
         /// What went wrong, if anything.
         result: Result<(), String>,
+    },
+    /// The viewer's file is being read (#823).
+    ViewProgress {
+        /// Number of the viewer.
+        generation: u64,
+        /// Bytes read.
+        read: u64,
+        /// Reported size.
+        total: u64,
+    },
+    /// The viewer's file was read — or could not be.
+    ViewLoaded {
+        /// Number of the viewer.
+        generation: u64,
+        /// The document (its `Debug` has no content), or the error text.
+        result: Result<Arc<Document>, String>,
     },
     /// No saved secret for the target: ask for it (masked).
     NeedSecret {
@@ -410,6 +439,11 @@ impl SecretPrompt {
         self.input.chars().count()
     }
 
+    /// Add pasted text, up to its first line end.
+    pub fn paste(&mut self, text: &str) {
+        self.input.push_str(text.lines().next().unwrap_or(""));
+    }
+
     /// Whether the target logs in with a key (asks for its passphrase).
     pub fn is_key(&self) -> bool {
         matches!(self.target.auth, filar_core::SshAuth::Key { .. })
@@ -431,6 +465,8 @@ pub struct FilePanels {
     pub prompt: Option<SecretPrompt>,
     /// Open question (copy confirmation).
     pub dialog: Option<PanelDialog>,
+    /// File viewer over the panels (#823).
+    pub viewer: Option<FileViewer>,
     /// One-line notice under the panels (why a copy cannot start, …).
     pub notice: Option<String>,
     next_generation: u64,
@@ -452,6 +488,7 @@ impl FilePanels {
             requests: Vec::new(),
             prompt: None,
             dialog: None,
+            viewer: None,
             notice: None,
             next_generation: 1,
         }
@@ -543,6 +580,23 @@ impl FilePanels {
                 }
                 Err(e) => self.notice = Some(format!("Could not create {name}: {e}")),
             },
+            PanelEvent::ViewProgress {
+                generation,
+                read,
+                total,
+            } => {
+                if let Some(v) = self.viewer.as_mut().filter(|v| v.generation == generation) {
+                    v.state = ViewState::Loading { read, total };
+                }
+            }
+            PanelEvent::ViewLoaded { generation, result } => {
+                if let Some(v) = self.viewer.as_mut().filter(|v| v.generation == generation) {
+                    v.state = match result {
+                        Ok(doc) => ViewState::Ready(doc),
+                        Err(e) => ViewState::Failed(e),
+                    };
+                }
+            }
             PanelEvent::NeedSecret {
                 side,
                 generation,
@@ -621,6 +675,12 @@ impl FilePanels {
             self.prompt_key(key);
             return PanelsAction::None;
         }
+        if let Some(viewer) = self.viewer.as_mut() {
+            if viewer.handle_key(key) {
+                self.viewer = None;
+            }
+            return PanelsAction::None;
+        }
         if let Some(PanelDialog::NewFolder { .. }) = self.dialog {
             self.new_folder_key(key);
             return PanelsAction::None;
@@ -669,11 +729,48 @@ impl FilePanels {
             KeyCode::Backspace => self.go_up(side),
             KeyCode::Char('r' | 'R' | 'к' | 'К') => self.refresh(side),
             KeyCode::Char(' ') | KeyCode::Insert => self.toggle_mark(side),
+            KeyCode::F(3) | KeyCode::Char('v' | 'V' | 'м' | 'М') => self.open_viewer(side),
             KeyCode::F(5) | KeyCode::Char('c' | 'C' | 'с' | 'С') => self.plan_copy(),
             KeyCode::F(7) | KeyCode::Char('m' | 'M' | 'ь' | 'Ь') => self.open_new_folder(side),
             _ => {}
         }
         PanelsAction::None
+    }
+
+    /// Open the file under the cursor in the viewer (#823) — or say why not.
+    /// Marks are for copying and do not count here.
+    fn open_viewer(&mut self, side: Side) {
+        let p = self.panel(side);
+        let picked = match p.current() {
+            _ if p.source.is_none() => Err("Choose a host for this panel first (Ctrl+O)".to_string()),
+            _ if !p.browsable() => Err("The panel is not ready".to_string()),
+            Some(Row::Entry(e)) => match e.metadata.kind {
+                EntryKind::Dir => Err(format!("{} is a folder: Enter opens it", e.name)),
+                EntryKind::Other => Err(format!(
+                    "{} is not a regular file (a device, pipe or socket)",
+                    e.name
+                )),
+                // A link is resolved, and its target checked, when it is read.
+                EntryKind::File | EntryKind::Symlink => Ok(p.style.join(&p.path, &e.name)),
+            },
+            _ => Err("Put the cursor on a file to view it".to_string()),
+        };
+        match picked {
+            Err(why) => self.notice = Some(why),
+            Ok(path) => {
+                let label = p.label.clone();
+                let generation = self.next_generation;
+                self.next_generation += 1;
+                let (viewer, cancel) = FileViewer::new(side, label, path.clone(), generation);
+                self.viewer = Some(viewer);
+                self.requests.push(PanelRequest::View {
+                    side,
+                    path,
+                    generation,
+                    cancel,
+                });
+            }
+        }
     }
 
     /// Ask for the name of a new folder in `side`'s directory (#546) — or
@@ -1370,6 +1467,63 @@ mod tests {
             fp.requests.pop(),
             Some(PanelRequest::List { path, .. }) if path == "/"
         ));
+    }
+
+    #[test]
+    fn f3_views_the_file_under_the_cursor_and_returns_to_it() {
+        for open in [KeyCode::F(3), KeyCode::Char('v'), KeyCode::Char('м')] {
+            let mut fp = opened(
+                Side::Left,
+                "/srv",
+                vec![entry("a", EntryKind::File), entry("b", EntryKind::File)],
+            );
+            fp.left.marked.insert("a".into());
+            fp.left.read_only = true; // reading is allowed there
+            fp.left.cursor = 2;
+            fp.handle_key(key(open));
+            let Some(PanelRequest::View { path, generation, cancel, .. }) = fp.requests.pop() else {
+                panic!("no view request");
+            };
+            assert_eq!(path, "/srv/b", "the cursor counts, not the marks");
+            // An answer for another file is dropped.
+            fp.apply(PanelEvent::ViewLoaded {
+                generation: generation + 1,
+                result: Err("other".into()),
+            });
+            assert!(matches!(
+                fp.viewer.as_ref().unwrap().state,
+                ViewState::Loading { .. }
+            ));
+            fp.apply(PanelEvent::ViewLoaded {
+                generation,
+                result: Ok(Arc::new(Document::new(b"x".to_vec(), 1, false, false))),
+            });
+            assert!(fp.viewer.as_ref().unwrap().document().is_some());
+            assert_eq!(fp.handle_key(key(KeyCode::Esc)), PanelsAction::None);
+            assert!(fp.viewer.is_none() && cancel.is_cancelled());
+            assert_eq!(fp.left.cursor, 2);
+            // A late answer opens nothing.
+            fp.apply(PanelEvent::ViewLoaded {
+                generation,
+                result: Err("late".into()),
+            });
+            assert!(fp.viewer.is_none());
+        }
+    }
+
+    #[test]
+    fn f3_refuses_folders_special_files_and_the_parent_row() {
+        let mut fp = opened(
+            Side::Left,
+            "/srv",
+            vec![entry("d", EntryKind::Dir), entry("pipe", EntryKind::Other)],
+        );
+        for (cursor, why) in [(0, "cursor on a file"), (1, "is a folder"), (2, "not a regular file")] {
+            fp.left.cursor = cursor;
+            fp.handle_key(key(KeyCode::F(3)));
+            assert!(fp.viewer.is_none() && fp.requests.is_empty());
+            assert!(fp.notice.as_deref().unwrap().contains(why), "{:?}", fp.notice);
+        }
     }
 
     #[test]

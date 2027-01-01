@@ -33,6 +33,7 @@ mod audit_view;
 mod chat;
 mod confirm;
 mod file_panels;
+mod file_viewer;
 mod help;
 mod host_select;
 mod input;
@@ -52,7 +53,7 @@ pub mod split;
 #[allow(unused_imports)]
 pub(crate) use chat::scrollbar_content_len;
 pub mod layout_cache;
-mod text;
+pub(crate) mod text;
 pub(crate) use text::{cell_to_char_col, legacy_source_col, replace_emoji_line};
 pub mod theme;
 

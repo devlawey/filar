@@ -4622,6 +4622,17 @@ impl App {
     ///   without logging or entering input history.
     /// - Other modes (Interactive, Thinking): no-op — handled elsewhere.
     pub fn paste_text(&mut self, text: &str) {
+        // A panel's masked prompt is on top of everything in the panels: a
+        // pasted password goes nowhere else (#826 review).
+        if let Some(prompt) = self.file_panels.as_mut().and_then(|fp| fp.prompt.as_mut()) {
+            prompt.paste(text);
+            return;
+        }
+        // Under the file viewer the chat input is not visible (#823).
+        if let Some(viewer) = self.file_panels.as_mut().and_then(|fp| fp.viewer.as_mut()) {
+            viewer.paste(text);
+            return;
+        }
         match self.mode {
             AppMode::Normal | AppMode::Confirming => {
                 let clean: String = text
@@ -5481,8 +5492,12 @@ impl App {
             return;
         }
 
-        // F3 toggles the session-selection overlay — same availability as F1/F2.
-        if key.code == KeyCode::F(3) && self.mode != AppMode::PasswordInput {
+        // F3 toggles the session-selection overlay — same availability as F1/F2,
+        // except over the file panels, where it views a file (#823).
+        if key.code == KeyCode::F(3)
+            && self.mode != AppMode::PasswordInput
+            && self.file_panels.is_none()
+        {
             if self.in_fleet() && !self.session_select_visible {
                 self.fleet_refusal(FleetRefusal::SessionRestore);
                 return;
@@ -6399,6 +6414,19 @@ impl App {
         // Over the other pane of a split (#730): that pane's zones.
         if self.route_mouse_to_pane(&m) {
             return;
+        }
+
+        // The file viewer (#823) covers its pane: it takes the mouse there
+        // unless another window is over it.
+        if !self.help_overlay_visible && !self.host_select_visible {
+            if let Some(viewer) = self.file_panels.as_mut().and_then(|fp| fp.viewer.as_mut()) {
+                match m.kind {
+                    MouseEventKind::ScrollUp => viewer.wheel(true),
+                    MouseEventKind::ScrollDown => viewer.wheel(false),
+                    _ => {}
+                }
+                return;
+            }
         }
 
         // When the help overlay is visible, consume all mouse events.
@@ -20112,6 +20140,56 @@ mod tests {
             .host_select_rows()
             .iter()
             .any(|r| matches!(r, HostSelectRow::Group { .. })));
+    }
+
+    /// In the panels F3 views a file, outside it lists the sessions (#823);
+    /// the wheel and a paste stay in the viewer.
+    #[test]
+    fn f3_belongs_to_the_panels_while_they_are_open() {
+        use crossterm::event::{KeyCode, MouseEvent, MouseEventKind};
+        let mut app = app_ready_to_copy();
+        app.handle_key(code_key(KeyCode::F(3)));
+        assert!(!app.session_select_visible);
+        let viewer = |app: &App| app.file_panels.as_ref().and_then(|fp| fp.viewer.clone());
+        assert_eq!(viewer(&app).expect("viewer").path, "/src/a.txt");
+        let text = "line\n".repeat(100);
+        if let Some(v) = app.file_panels.as_mut().and_then(|fp| fp.viewer.as_mut()) {
+            v.state = crate::file_viewer::ViewState::Ready(std::sync::Arc::new(
+                crate::file_viewer::Document::new(text.into_bytes(), 500, false, false),
+            ));
+        }
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 1,
+            row: 1,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert_eq!(viewer(&app).expect("viewer").top, 3);
+        app.paste_text("pasted");
+        assert!(app.input.is_empty(), "nothing lands in the hidden input");
+        // A password prompt over an open search line takes the paste alone.
+        app.handle_key(code_key(KeyCode::Char('/')));
+        if let Some(fp) = app.file_panels.as_mut() {
+            let generation = fp.right.generation;
+            fp.apply(crate::file_panels::PanelEvent::NeedSecret {
+                side: crate::file_panels::Side::Right,
+                generation,
+                target: make_ssh_target("web1"),
+                retry: false,
+            });
+        }
+        app.paste_text("pass-word\n");
+        let fp = app.file_panels.as_mut().expect("panels");
+        assert_eq!(fp.prompt.take().expect("prompt").typed_len(), 9);
+        assert_eq!(viewer(&app).expect("viewer").search_input.as_deref(), Some(""));
+        assert!(app.input.is_empty());
+        app.handle_key(code_key(KeyCode::Esc)); // the search line
+        app.handle_key(code_key(KeyCode::F(3)));
+        assert!(viewer(&app).is_none() && app.file_panels.is_some());
+        app.handle_key(code_key(KeyCode::Esc));
+        assert!(app.file_panels.is_none());
+        app.handle_key(code_key(KeyCode::F(3)));
+        assert!(app.session_select_visible);
     }
 
     // ── Copy from the file panels (#536) ───────────────────────────────
