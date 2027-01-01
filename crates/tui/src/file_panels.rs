@@ -16,6 +16,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use filar_transport::{CopyEvent, CopyReport, CopySource, DirEntry, EntryKind, PathStyle};
 
 use crate::app::SessionId;
+use crate::file_editor::{EditorAction, FileBytes, FileEditor, SaveJob, SaveResult};
 use crate::file_viewer::{Document, FileViewer, ViewState};
 
 /// Most entries a panel shows; more are cut with a visible warning.
@@ -84,6 +85,8 @@ pub struct Panel {
     pub label: String,
     /// Writes refused on this source (read-only host group, #419).
     pub read_only: bool,
+    /// The host is tagged `prod`.
+    pub prod: bool,
     /// Path conventions of the source.
     pub style: PathStyle,
     /// Directory shown.
@@ -112,6 +115,7 @@ impl Panel {
             source: None,
             label: String::new(),
             read_only: false,
+            prod: false,
             style: PathStyle::Posix,
             path: String::new(),
             entries: Vec::new(),
@@ -212,6 +216,28 @@ pub enum PanelRequest {
         /// Cancelled when the viewer closes.
         cancel: tokio_util::sync::CancellationToken,
     },
+    /// Read file `path` of the source open for `side` for the editor (#825).
+    Edit {
+        /// Panel.
+        side: Side,
+        /// Full path.
+        path: String,
+        /// Number of the editor waiting for it.
+        generation: u64,
+        /// Cancelled when the editor closes.
+        cancel: tokio_util::sync::CancellationToken,
+    },
+    /// Write the edited file: the user has just confirmed it.
+    Save {
+        /// Panel.
+        side: Side,
+        /// Full path.
+        path: String,
+        /// Number of the editor.
+        generation: u64,
+        /// What to write (its `Debug` has no content).
+        job: SaveJob,
+    },
     /// Open an SSH target whose secret the user just typed (no saved one).
     OpenTarget {
         /// Panel.
@@ -238,6 +264,8 @@ pub enum PanelEvent {
         style: PathStyle,
         /// Writes refused.
         read_only: bool,
+        /// The host is tagged `prod`.
+        prod: bool,
     },
     /// A listing (or its failure).
     Listed {
@@ -277,6 +305,25 @@ pub enum PanelEvent {
         /// The document (its `Debug` has no content), or the error text.
         result: Result<Arc<Document>, String>,
     },
+    /// The editor's file was read — or cannot be edited (#825).
+    EditLoaded {
+        /// Number of the editor.
+        generation: u64,
+        /// The content (its `Debug` shows only the size), or why not.
+        result: Result<FileBytes, String>,
+    },
+    /// The edited file was written — or not.
+    Saved {
+        /// Number of the editor.
+        generation: u64,
+        /// How it ended.
+        result: Result<filar_transport::ReplaceOutcome, filar_transport::ReplaceError>,
+    },
+    /// The connection of `side` is gone; the runner has dropped it.
+    Lost {
+        /// Panel.
+        side: Side,
+    },
     /// No saved secret for the target: ask for it (masked).
     NeedSecret {
         /// Panel.
@@ -304,6 +351,8 @@ pub enum PanelEvent {
 pub enum PanelsAction {
     /// Nothing more.
     None,
+    /// Paste the clipboard (Ctrl+V in the editor).
+    Paste,
     /// Close the panels.
     Close,
     /// Open the host overlay to choose the source of the active panel.
@@ -467,6 +516,10 @@ pub struct FilePanels {
     pub dialog: Option<PanelDialog>,
     /// File viewer over the panels (#823).
     pub viewer: Option<FileViewer>,
+    /// File editor over the panels (#825).
+    pub editor: Option<(Side, FileEditor)>,
+    /// Lines for the tab's feed, taken by the runner.
+    pub feed: Vec<String>,
     /// One-line notice under the panels (why a copy cannot start, …).
     pub notice: Option<String>,
     next_generation: u64,
@@ -489,6 +542,8 @@ impl FilePanels {
             prompt: None,
             dialog: None,
             viewer: None,
+            editor: None,
+            feed: Vec::new(),
             notice: None,
             next_generation: 1,
         }
@@ -554,6 +609,7 @@ impl FilePanels {
                 label,
                 style,
                 read_only,
+                prod,
             } => {
                 let p = self.panel_mut(side);
                 if p.generation != generation {
@@ -562,8 +618,10 @@ impl FilePanels {
                 p.label = label;
                 p.style = style;
                 p.read_only = read_only;
+                p.prod = prod;
                 // The listing follows from the same request.
                 p.status = PanelStatus::Loading;
+                self.tell_editor(side, "Connected again: F2 saves".into(), false);
             }
             PanelEvent::DirCreated {
                 side,
@@ -597,6 +655,34 @@ impl FilePanels {
                     };
                 }
             }
+            PanelEvent::EditLoaded { generation, result } => {
+                if let Some((_, e)) = self.editor.as_mut().filter(|(_, e)| e.generation == generation) {
+                    e.loaded(result, crate::ui::theme::Glyphs::detect().is_ascii());
+                }
+            }
+            PanelEvent::Saved { generation, result } => {
+                let Some((side, e)) = self.editor.as_mut().filter(|(_, e)| e.generation == generation)
+                else {
+                    return;
+                };
+                let side = *side;
+                if let SaveResult::Saved { feed, close } = e.saved(result) {
+                    if close {
+                        self.editor = None;
+                        self.notice = Some(feed.clone());
+                    }
+                    self.feed.push(feed);
+                    // Size and time in the listing, the cursor stays.
+                    self.refresh(side);
+                }
+            }
+            // While a file is being edited, connect again at once: the user
+            // should be able to save. Otherwise `r` does it.
+            PanelEvent::Lost { side } => {
+                if self.editor.as_ref().is_some_and(|(s, _)| *s == side) {
+                    self.refresh(side);
+                }
+            }
             PanelEvent::NeedSecret {
                 side,
                 generation,
@@ -624,7 +710,8 @@ impl FilePanels {
                 if p.generation != generation {
                     return;
                 }
-                p.status = PanelStatus::Error(error);
+                p.status = PanelStatus::Error(error.clone());
+                self.tell_editor(side, format!("No connection, F2 tries again: {error}"), true);
             }
             PanelEvent::Listed {
                 side,
@@ -674,6 +761,43 @@ impl FilePanels {
         if self.prompt.is_some() {
             self.prompt_key(key);
             return PanelsAction::None;
+        }
+        if let Some((side, editor)) = self.editor.as_mut() {
+            let side = *side;
+            if key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('v' | 'V' | 'м' | 'М'))
+            {
+                return PanelsAction::Paste;
+            }
+            match editor.handle_key(key) {
+                EditorAction::None => {}
+                EditorAction::Close => self.editor = None,
+                EditorAction::Save(job) => {
+                    let (path, generation) = (editor.path.clone(), editor.generation);
+                    self.requests.push(PanelRequest::Save {
+                        side,
+                        path,
+                        generation,
+                        job,
+                    });
+                }
+            }
+            return PanelsAction::None;
+        }
+        // F4 in the viewer edits the same file at the same place.
+        if let Some(v) = self.viewer.as_mut() {
+            if key.code == KeyCode::F(4) && v.search_input.is_none() {
+                let (side, path, line) = (v.side, v.path.clone(), v.line_position().0);
+                match self.open_editor(side, path, line.saturating_sub(1)) {
+                    Ok(()) => self.viewer = None,
+                    Err(why) => {
+                        if let Some(v) = self.viewer.as_mut() {
+                            v.message = Some(why);
+                        }
+                    }
+                }
+                return PanelsAction::None;
+            }
         }
         if let Some(viewer) = self.viewer.as_mut() {
             if viewer.handle_key(key) {
@@ -730,6 +854,14 @@ impl FilePanels {
             KeyCode::Char('r' | 'R' | 'к' | 'К') => self.refresh(side),
             KeyCode::Char(' ') | KeyCode::Insert => self.toggle_mark(side),
             KeyCode::F(3) | KeyCode::Char('v' | 'V' | 'м' | 'М') => self.open_viewer(side),
+            KeyCode::F(4) | KeyCode::Char('e' | 'E' | 'у' | 'У') => {
+                let opened = self
+                    .picked_file(side)
+                    .and_then(|path| self.open_editor(side, path, 0));
+                if let Err(why) = opened {
+                    self.notice = Some(why);
+                }
+            }
             KeyCode::F(5) | KeyCode::Char('c' | 'C' | 'с' | 'С') => self.plan_copy(),
             KeyCode::F(7) | KeyCode::Char('m' | 'M' | 'ь' | 'Ь') => self.open_new_folder(side),
             _ => {}
@@ -737,28 +869,36 @@ impl FilePanels {
         PanelsAction::None
     }
 
-    /// Open the file under the cursor in the viewer (#823) — or say why not.
+    /// Full path of the file under the cursor — or why it cannot be opened.
     /// Marks are for copying and do not count here.
-    fn open_viewer(&mut self, side: Side) {
+    fn picked_file(&self, side: Side) -> Result<String, String> {
         let p = self.panel(side);
-        let picked = match p.current() {
-            _ if p.source.is_none() => Err("Choose a host for this panel first (Ctrl+O)".to_string()),
-            _ if !p.browsable() => Err("The panel is not ready".to_string()),
-            Some(Row::Entry(e)) => match e.metadata.kind {
-                EntryKind::Dir => Err(format!("{} is a folder: Enter opens it", e.name)),
-                EntryKind::Other => Err(format!(
-                    "{} is not a regular file (a device, pipe or socket)",
-                    e.name
-                )),
-                // A link is resolved, and its target checked, when it is read.
-                EntryKind::File | EntryKind::Symlink => Ok(p.style.join(&p.path, &e.name)),
-            },
-            _ => Err("Put the cursor on a file to view it".to_string()),
+        if p.source.is_none() {
+            return Err("Choose a host for this panel first (Ctrl+O)".into());
+        }
+        if !p.browsable() {
+            return Err("The panel is not ready".into());
+        }
+        let Some(Row::Entry(e)) = p.current() else {
+            return Err("Put the cursor on a file first".into());
         };
-        match picked {
+        match e.metadata.kind {
+            EntryKind::Dir => Err(format!("{} is a folder: Enter opens it", e.name)),
+            EntryKind::Other => Err(format!(
+                "{} is not a regular file (a device, pipe or socket)",
+                e.name
+            )),
+            // A link is resolved, and its target checked, when it is read.
+            EntryKind::File | EntryKind::Symlink => Ok(p.style.join(&p.path, &e.name)),
+        }
+    }
+
+    /// Open the file under the cursor in the viewer (#823) — or say why not.
+    fn open_viewer(&mut self, side: Side) {
+        match self.picked_file(side) {
             Err(why) => self.notice = Some(why),
             Ok(path) => {
-                let label = p.label.clone();
+                let label = self.panel(side).label.clone();
                 let generation = self.next_generation;
                 self.next_generation += 1;
                 let (viewer, cancel) = FileViewer::new(side, label, path.clone(), generation);
@@ -771,6 +911,30 @@ impl FilePanels {
                 });
             }
         }
+    }
+
+    /// Open `path` of `side` in the editor at line `line` (#825) — unless the
+    /// host takes no writes.
+    fn open_editor(&mut self, side: Side, path: String, line: usize) -> Result<(), String> {
+        let p = self.panel(side);
+        if p.read_only {
+            return Err(format!(
+                "{} is read-only: its files can be viewed (F3), not edited",
+                p.label
+            ));
+        }
+        let (label, prod) = (p.label.clone(), p.prod);
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        let (editor, cancel) = FileEditor::new(label, path.clone(), prod, line, generation);
+        self.editor = Some((side, editor));
+        self.requests.push(PanelRequest::Edit {
+            side,
+            path,
+            generation,
+            cancel,
+        });
+        Ok(())
     }
 
     /// Ask for the name of a new folder in `side`'s directory (#546) — or
@@ -1027,6 +1191,21 @@ impl FilePanels {
         };
         self.panel_mut(side).focus_after_load = Some(child);
         self.list(side, parent);
+    }
+
+    /// Message in the editor of a file of `side`, if one is open: the panel
+    /// itself cannot be seen then.
+    fn tell_editor(&mut self, side: Side, message: String, problem: bool) {
+        if let Some((_, e)) = self.editor.as_mut().filter(|(s, _)| *s == side) {
+            e.message = Some((message, problem));
+        }
+    }
+
+    /// Open a source again whose last opening or listing failed.
+    pub fn reopen_if_failed(&mut self, side: Side) {
+        if matches!(self.panel(side).status, PanelStatus::Error(_)) {
+            self.refresh(side);
+        }
     }
 
     /// Re-list the current directory, or re-open a source whose opening failed.
@@ -1375,6 +1554,7 @@ mod tests {
             label: "local".into(),
             style: PathStyle::Posix,
             read_only: false,
+            prod: false,
         });
         fp.apply(PanelEvent::Listed {
             side,
@@ -1511,6 +1691,142 @@ mod tests {
         }
     }
 
+    fn press(fp: &mut FilePanels, codes: &[KeyCode]) {
+        for c in codes {
+            fp.handle_key(key(*c));
+        }
+    }
+
+    /// `b` of `/srv` open in the editor, with an unsaved `x` typed.
+    fn editing(open: KeyCode) -> FilePanels {
+        let mut fp = opened(
+            Side::Left,
+            "/srv",
+            vec![entry("a", EntryKind::File), entry("b", EntryKind::File)],
+        );
+        fp.left.cursor = 2;
+        fp.handle_key(key(open));
+        let Some(PanelRequest::Edit { path, generation, .. }) = fp.requests.pop() else {
+            panic!("no edit request");
+        };
+        assert_eq!(path, "/srv/b");
+        fp.apply(PanelEvent::EditLoaded {
+            generation,
+            result: Ok(FileBytes(b"text".as_slice().into())),
+        });
+        fp.handle_key(key(KeyCode::Char('x')));
+        fp
+    }
+
+    #[test]
+    fn f4_edits_and_a_confirmed_save_reaches_the_runner() {
+        for open in [KeyCode::F(4), KeyCode::Char('e'), KeyCode::Char('у')] {
+            let mut fp = editing(open);
+            press(&mut fp, &[KeyCode::F(2)]);
+            assert!(fp.requests.is_empty(), "nothing is written before the answer");
+            press(&mut fp, &[KeyCode::Char('y')]);
+            let Some(PanelRequest::Save { side, path, generation, job }) = fp.requests.pop() else {
+                panic!("no save request");
+            };
+            assert_eq!((side, path.as_str()), (Side::Left, "/srv/b"));
+            assert_eq!(&*job.content.0, b"xtext");
+            fp.apply(PanelEvent::Saved {
+                generation,
+                result: Ok(filar_transport::ReplaceOutcome::Replaced {
+                    path,
+                    leftovers: vec![],
+                }),
+            });
+            assert_eq!(fp.feed, vec!["File edited: local:/srv/b (5 bytes)"]);
+            assert!(matches!(fp.requests.pop(), Some(PanelRequest::List { .. })), "re-listed");
+            assert_eq!(fp.left.focus_after_load.as_deref(), Some("b"));
+            press(&mut fp, &[KeyCode::Esc]);
+            assert!(fp.editor.is_none());
+        }
+    }
+
+    #[test]
+    fn a_lost_connection_keeps_the_text_and_reconnects() {
+        let mut fp = editing(KeyCode::F(4));
+        press(&mut fp, &[KeyCode::F(2), KeyCode::Enter]);
+        let Some(PanelRequest::Save { generation, .. }) = fp.requests.pop() else {
+            panic!("no save request");
+        };
+        fp.apply(PanelEvent::Saved {
+            generation,
+            result: Err(filar_transport::ReplaceError {
+                error: "connection lost".into(),
+                leftovers: vec![],
+                cancelled: false,
+            }),
+        });
+        fp.apply(PanelEvent::Lost { side: Side::Left });
+        assert!(matches!(
+            fp.requests.pop(),
+            Some(PanelRequest::List { side: Side::Left, .. })
+        ));
+        assert!(fp.editor.as_ref().unwrap().1.modified());
+        let message = |fp: &FilePanels| fp.editor.as_ref().unwrap().1.message.clone().unwrap();
+        let generation = fp.left.generation;
+        fp.apply(PanelEvent::OpenFailed {
+            side: Side::Left,
+            generation,
+            error: "no route".into(),
+        });
+        assert!(message(&fp).1 && message(&fp).0.contains("no route"));
+        fp.reopen_if_failed(Side::Left);
+        let generation = fp.left.generation;
+        fp.requests.clear();
+        fp.apply(PanelEvent::Opened {
+            side: Side::Left,
+            generation,
+            label: "local".into(),
+            style: PathStyle::Posix,
+            read_only: false,
+            prod: false,
+        });
+        assert!(message(&fp).0.contains("F2 saves"));
+        // Without an editor the user decides when to reconnect.
+        fp.editor = None;
+        fp.apply(PanelEvent::Lost { side: Side::Left });
+        assert!(fp.requests.is_empty());
+    }
+
+    #[test]
+    fn a_read_only_host_is_viewed_but_not_edited() {
+        let mut fp = opened(Side::Left, "/srv", vec![entry("a", EntryKind::File)]);
+        fp.left.read_only = true;
+        fp.left.cursor = 1;
+        press(&mut fp, &[KeyCode::F(4)]);
+        assert!(fp.editor.is_none() && fp.requests.is_empty());
+        assert!(fp.notice.as_deref().unwrap().contains("F3"));
+        press(&mut fp, &[KeyCode::F(3), KeyCode::F(4)]);
+        assert!(fp.editor.is_none());
+        let v = fp.viewer.as_ref().expect("the viewer stays");
+        assert!(v.message.as_deref().unwrap().contains("read-only"));
+    }
+
+    #[test]
+    fn f4_in_the_viewer_edits_at_the_same_line() {
+        let mut fp = opened(Side::Left, "/srv", vec![entry("a", EntryKind::File)]);
+        fp.left.cursor = 1;
+        press(&mut fp, &[KeyCode::F(3)]);
+        let text = "line\n".repeat(100);
+        if let Some(v) = fp.viewer.as_mut() {
+            v.state = ViewState::Ready(Arc::new(Document::new(text.clone().into(), 500, false, false)));
+            v.set_view(80, 10);
+        }
+        press(&mut fp, &[KeyCode::Down, KeyCode::Down, KeyCode::F(4)]);
+        assert!(fp.viewer.is_none());
+        let generation = fp.editor.as_ref().unwrap().1.generation;
+        fp.apply(PanelEvent::EditLoaded {
+            generation,
+            result: Ok(FileBytes(text.as_bytes().into())),
+        });
+        let (_, e) = fp.editor.as_ref().unwrap();
+        assert_eq!(e.buffer().unwrap().position(), (2, 0));
+    }
+
     #[test]
     fn f3_refuses_folders_special_files_and_the_parent_row() {
         let mut fp = opened(
@@ -1641,6 +1957,7 @@ mod tests {
             label: "local".into(),
             style: PathStyle::Windows,
             read_only: false,
+            prod: false,
         });
         fp.apply(PanelEvent::Listed {
             side: Side::Left,
@@ -1776,6 +2093,7 @@ mod tests {
             label: "web1".into(),
             style: PathStyle::Posix,
             read_only: false,
+            prod: false,
         });
         fp.apply(PanelEvent::Listed {
             side: Side::Right,

@@ -77,7 +77,7 @@ fn is_invisible(c: char) -> bool {
 /// One line as it is drawn: control and invisible characters become visible
 /// stand-ins, tabs become spaces. With `legacy` (the old Windows console)
 /// characters it cannot draw become `?` of the same width.
-fn display_line(line: &str, legacy: bool) -> String {
+pub(crate) fn display_line(line: &str, legacy: bool) -> String {
     let marked = if line.chars().any(|c| is_invisible(c) || (legacy && !is_renderable(c))) {
         let mut out = String::with_capacity(line.len());
         for c in line.chars() {
@@ -263,7 +263,7 @@ impl<T: PartialEq + Copy> Matcher<T> {
 
 /// Matches of `query` in `text`, case-insensitive, that start in `range`
 /// (`range.start` must be a character boundary). They may overlap.
-fn find_text<'a>(
+pub(crate) fn find_text<'a>(
     text: &'a str,
     query: &str,
     range: Range<usize>,
