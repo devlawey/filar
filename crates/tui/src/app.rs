@@ -3970,6 +3970,33 @@ impl App {
         self.open_host_select();
     }
 
+    /// Whether a file is open in the editor of the panels (#825).
+    pub fn editing_file(&self) -> bool {
+        self.file_panels.as_ref().is_some_and(|fp| fp.editor.is_some())
+    }
+
+    /// Whether a window that takes the keys first is drawn over the file
+    /// panels (the order is that of [`handle_key`](Self::handle_key)).
+    fn window_over_panels(&self) -> bool {
+        self.help_overlay_visible
+            || self.audit_view.is_some()
+            || self.host_select_visible
+            || self.session_select_visible
+            || self.save_overlay_visible
+            || self.replay_preview.is_some()
+            || self.replay_window_active()
+            || self.kube_namespace_select.is_some()
+            || self.kube_pod_select.is_some()
+            || self.pending_chat_password.is_some()
+            || self.debug_proposal.is_some()
+    }
+
+    /// Whether a copy's "replace?" question is asked now. It waits while a
+    /// file is edited: a typed letter must not answer it (#825).
+    pub fn copy_question_due(&self) -> bool {
+        !self.editing_file() && self.file_copies.iter().any(|c| c.asking.is_some())
+    }
+
     /// A key while the file panels are open.
     fn file_panels_key(&mut self, key: crossterm::event::KeyEvent) {
         use crate::file_panels::PanelsAction;
@@ -3978,6 +4005,7 @@ impl App {
         };
         match fp.handle_key(key) {
             PanelsAction::None => {}
+            PanelsAction::Paste => self.paste_from_clipboard(),
             PanelsAction::Close => self.close_file_panels(),
             PanelsAction::ChooseSource(side) => self.choose_panel_source(side),
             PanelsAction::StartCopy(plan) => self.start_copy(plan),
@@ -4614,6 +4642,16 @@ impl App {
             && self.ctrl_o_pending_session_id.is_none_or(|owner| owner == sid)
     }
 
+    /// Paste the system clipboard, if it can be read and has text.
+    fn paste_from_clipboard(&mut self) {
+        let text = arboard::Clipboard::new()
+            .and_then(|mut c| c.get_text())
+            .unwrap_or_default();
+        if !text.is_empty() {
+            self.paste_text(&text);
+        }
+    }
+
     /// Paste `text` from the clipboard into the current mode's input.
     ///
     /// - *Normal / Confirming*: insert at cursor position, update [`cursor_pos`].
@@ -4622,10 +4660,18 @@ impl App {
     ///   without logging or entering input history.
     /// - Other modes (Interactive, Thinking): no-op — handled elsewhere.
     pub fn paste_text(&mut self, text: &str) {
+        // Nor does a paste reach the panels under another window.
+        if self.file_panels.is_some() && self.window_over_panels() {
+            return;
+        }
         // A panel's masked prompt is on top of everything in the panels: a
         // pasted password goes nowhere else (#826 review).
         if let Some(prompt) = self.file_panels.as_mut().and_then(|fp| fp.prompt.as_mut()) {
             prompt.paste(text);
+            return;
+        }
+        if let Some((_, editor)) = self.file_panels.as_mut().and_then(|fp| fp.editor.as_mut()) {
+            editor.paste(text);
             return;
         }
         // Under the file viewer the chat input is not visible (#823).
@@ -5487,7 +5533,11 @@ impl App {
         // F2 toggles Explain (safe mode) — same availability as F1.
         // Intercepted before mode-specific handling so it works in Interactive
         // mode too (doesn't get sent to the terminal as \x1bOQ).
-        if key.code == KeyCode::F(2) && self.mode != AppMode::PasswordInput {
+        // In the file editor F2 saves, as in mc (#825).
+        if key.code == KeyCode::F(2)
+            && self.mode != AppMode::PasswordInput
+            && !self.editing_file()
+        {
             self.toggle_explain_mode();
             return;
         }
@@ -5535,7 +5585,7 @@ impl App {
 
         // A copy asks whether to replace an existing file (#536). Asked over
         // everything, panels open or not: the copy waits for the answer.
-        if self.file_copies.iter().any(|c| c.asking.is_some()) {
+        if self.copy_question_due() {
             use filar_transport::OverwriteDecision as D;
             let decision = match key.code {
                 KeyCode::Char('o' | 'O' | 'щ' | 'Щ') => Some(D::Overwrite),
@@ -5578,13 +5628,7 @@ impl App {
                 AppMode::Normal | AppMode::Confirming | AppMode::PasswordInput
             )
         {
-            if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                if let Ok(text) = clipboard.get_text() {
-                    if !text.is_empty() {
-                        self.paste_text(&text);
-                    }
-                }
-            }
+            self.paste_from_clipboard();
             return;
         }
 
@@ -6419,6 +6463,14 @@ impl App {
         // The file viewer (#823) covers its pane: it takes the mouse there
         // unless another window is over it.
         if !self.help_overlay_visible && !self.host_select_visible {
+            if let Some((_, editor)) = self.file_panels.as_mut().and_then(|fp| fp.editor.as_mut()) {
+                match m.kind {
+                    MouseEventKind::ScrollUp => editor.wheel(true),
+                    MouseEventKind::ScrollDown => editor.wheel(false),
+                    _ => {}
+                }
+                return;
+            }
             if let Some(viewer) = self.file_panels.as_mut().and_then(|fp| fp.viewer.as_mut()) {
                 match m.kind {
                     MouseEventKind::ScrollUp => viewer.wheel(true),
@@ -20192,6 +20244,48 @@ mod tests {
         assert!(app.session_select_visible);
     }
 
+    /// Keys that mean something else outside belong to the text while a file
+    /// is edited, and a copy's question waits (#825).
+    #[test]
+    fn the_editor_takes_f2_pastes_and_letters_from_a_copy_question() {
+        use crossterm::event::KeyCode;
+        let mut app = app_ready_to_copy();
+        app.handle_key(code_key(KeyCode::F(5)));
+        app.handle_key(code_key(KeyCode::Enter));
+        app.handle_key(code_key(KeyCode::F(4)));
+        let generation = app.file_panels.as_ref().and_then(|fp| fp.editor.as_ref()).expect("editor").1.generation;
+        if let Some(fp) = app.file_panels.as_mut() {
+            fp.apply(crate::file_panels::PanelEvent::EditLoaded {
+                generation,
+                host: String::new(),
+                result: Ok(crate::file_editor::FileBytes(b"".as_slice().into())),
+            });
+        }
+        let id = app.file_copies[0].id;
+        app.ask_copy_overwrite(id, "/dst/a.txt".into());
+        app.copy_requests.clear();
+        app.handle_key(code_key(KeyCode::Char('a')));
+        app.paste_text("b\nc");
+        // Under the help window the text is out of sight.
+        app.handle_key(code_key(KeyCode::F(1)));
+        app.paste_text("unseen");
+        app.handle_key(code_key(KeyCode::Esc));
+        assert!(app.copy_requests.is_empty(), "the letter did not answer");
+        assert!(app.input.is_empty());
+        let mode = app.confirm_mode;
+        app.handle_key(code_key(KeyCode::F(2)));
+        assert_eq!(app.confirm_mode, mode, "F2 saves here");
+        let editor = |app: &App| app.file_panels.as_ref().and_then(|fp| fp.editor.clone());
+        let (_, e) = editor(&app).expect("editor");
+        assert_eq!(e.buffer().expect("open").to_bytes(), b"ab\nc");
+        assert!(e.dialog.is_some());
+        app.handle_key(code_key(KeyCode::Esc));
+        app.handle_key(code_key(KeyCode::Esc));
+        app.handle_key(code_key(KeyCode::Char('n')));
+        assert!(editor(&app).is_none());
+        assert!(app.copy_question_due(), "asked once the editor is closed");
+    }
+
     // ── Copy from the file panels (#536) ───────────────────────────────
 
     /// Panels open: left local `/src` with `a.txt` under the cursor,
@@ -20224,6 +20318,7 @@ mod tests {
                 label: label.into(),
                 style: PathStyle::Posix,
                 read_only: false,
+                prod: false,
             });
             fp.apply(PanelEvent::Listed {
                 side,

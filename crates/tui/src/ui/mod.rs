@@ -32,6 +32,7 @@ mod bars;
 mod audit_view;
 mod chat;
 mod confirm;
+mod file_editor;
 mod file_panels;
 mod file_viewer;
 mod help;
@@ -300,7 +301,7 @@ fn render_session(f: &mut Frame, app: &mut App, area: Rect, view: View) {
         }
 
         // A copy's "file exists" question (#536), panels open or not.
-        if app.file_copies.iter().any(|c| c.asking.is_some()) {
+        if app.copy_question_due() {
             file_panels::render_overwrite(f, app, area);
         }
     }

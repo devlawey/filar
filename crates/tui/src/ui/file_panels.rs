@@ -21,6 +21,15 @@ pub(crate) fn render_file_panels(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(fp) = app.file_panels.as_mut() else {
         return;
     };
+    if let Some((_, editor)) = fp.editor.as_mut() {
+        let waits = copies.iter().any(|c| c.asking.is_some());
+        super::file_editor::render_file_editor(f, theme, editor, waits, area);
+        // Connecting again may need the secret.
+        if let Some(prompt) = fp.prompt.as_ref() {
+            render_prompt(f, theme, prompt, area);
+        }
+        return;
+    }
     if let Some(viewer) = fp.viewer.as_mut() {
         super::file_viewer::render_file_viewer(f, theme, viewer, area);
         // The other panel may still be connecting and ask for its secret.
@@ -291,7 +300,7 @@ pub(crate) fn render_overwrite(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
-fn centered(area: Rect, width: u16, height: u16) -> Rect {
+pub(super) fn centered(area: Rect, width: u16, height: u16) -> Rect {
     Rect::new(
         area.x + (area.width.saturating_sub(width)) / 2,
         area.y + (area.height.saturating_sub(height)) / 2,
@@ -383,10 +392,10 @@ fn render_prompt(f: &mut Frame, theme: &crate::ui::Theme, prompt: &SecretPrompt,
 /// The longest key hint that fits the width.
 fn fit_hint(width: usize) -> String {
     const VARIANTS: [&str; 6] = [
-        " Tab panel  Enter open  Bksp up  Space mark  F3/v view  F5/c copy  F7/m folder  r refresh  Ctrl+O host  Esc close ",
-        " Tab  Enter  Bksp  Space  F3/v view  F5/c copy  F7/m folder  r  ^O host  Esc ",
-        " Tab  Space  F3/v view  F5/c copy  F7/m folder  Esc ",
-        " F3 view  F5 copy  F7 folder  ^O host  Esc ",
+        " Tab panel  Enter open  Bksp up  Space mark  F3/v view  F4/e edit  F5/c copy  F7/m folder  r refresh  Ctrl+O host  Esc close ",
+        " Tab  Enter  Space  F3/v view  F4/e edit  F5/c copy  F7/m folder  r  ^O host  Esc ",
+        " F3/v view  F4/e edit  F5/c copy  F7/m folder  ^O host  Esc ",
+        " F3 view  F4 edit  F5 copy  F7 mkdir ",
         " Tab  Enter  Bksp  r  ^O host  Esc ",
         " Esc ",
     ];

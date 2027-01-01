@@ -15,6 +15,12 @@ dependency point for embedders (see `docs/ENGINE_API.md`).
 
 - File panels (Ctrl+G): `F3` or `v` views the file under the cursor, local or on an SSH host, with scrolling, line wrapping, search and a hex dump for binary files. The first 8 MB are read over SFTP and kept only in memory; control characters are shown, not obeyed. While the panels are open `F3` no longer opens the session list ([#823](https://github.com/devlawey/filar/issues/823)).
 - Engine: `replace_content()` gives an existing file new content over any `FileTransfer`, keeping its owner, permissions and symbolic links; it refuses when the file changed since it was read, or when something would be lost, until the caller allows it ([#824](https://github.com/devlawey/filar/issues/824)).
+- File panels (Ctrl+G): `F4` or `e` edits the text file under the cursor (UTF-8, up to 1 MB), local or on an SSH host, with undo, search and paste. Saving (`F2` or `Ctrl+S`) always asks, keeps the owner, permissions, links and line ends, and warns when someone else changed the file or when something cannot be kept. Nothing is written to a local temporary file, and the agent sees none of it ([#825](https://github.com/devlawey/filar/issues/825)).
+
+### Fixed
+
+- File panels: `r` after a dropped connection connects again, as documented; before, the panel kept using the dead connection ([#825](https://github.com/devlawey/filar/issues/825)).
+- File panels: a password or passphrase pasted into a panel's masked prompt goes there; before, it landed in the hidden chat input ([#823](https://github.com/devlawey/filar/issues/823)).
 
 ## [3.8.1] - 2026-12-31
 

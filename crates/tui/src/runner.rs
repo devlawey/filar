@@ -2014,6 +2014,11 @@ struct PanelConn {
     sftp: Option<Arc<filar_transport::SftpFileTransfer>>,
     /// Writes refused (read-only host group, #419).
     read_only: bool,
+    /// The host is tagged `prod`.
+    prod: bool,
+    /// Which machine and account this is: `user@host:port`, or `local`. A
+    /// tab's source may lead elsewhere after a reconnect (#828 review).
+    identity: String,
 }
 
 impl PanelConn {
@@ -2040,6 +2045,12 @@ enum PanelMsg {
         generation: u64,
         conn: PanelConn,
     },
+    /// The connection behind `conn` is gone: drop it, so that the next
+    /// request opens the source again.
+    Lost {
+        side: crate::file_panels::Side,
+        conn: PanelConn,
+    },
     /// State for the panel itself.
     Event(crate::file_panels::PanelEvent),
     /// Progress of copy `id` (#536).
@@ -2064,6 +2075,8 @@ enum PanelMsg {
 struct CopyTask {
     cancel: CancellationToken,
     reply: Option<tokio::sync::oneshot::Sender<filar_transport::OverwriteDecision>>,
+    /// Where it writes: the host, the folder and the names created there.
+    writes: (String, String, Vec<String>),
 }
 
 /// Forwards engine progress to the runner; asks overwrite questions through it.
@@ -2164,18 +2177,107 @@ fn handle_panel_msg(
                 conn.close();
             }
         }
+        PanelMsg::Lost { side, conn } => {
+            let slot = &mut sides[side_index(side)];
+            // Unless the panel has moved on to another connection.
+            if slot.as_ref().is_some_and(|c| Arc::ptr_eq(&c.ft, &conn.ft)) {
+                if let Some(old) = slot.take() {
+                    old.close();
+                }
+                if let Some(fp) = app.file_panels.as_mut() {
+                    fp.apply(crate::file_panels::PanelEvent::Lost { side });
+                }
+            }
+            conn.close();
+        }
         PanelMsg::Event(event) => {
+            let mut feed = Vec::new();
             if let Some(fp) = app.file_panels.as_mut() {
                 fp.apply(event);
+                feed = std::mem::take(&mut fp.feed);
+            }
+            for line in feed {
+                app.push_message(filar_core::ChatBlock::System(line));
             }
         }
     }
+}
+
+/// When `error` says the connection of `side` is gone, have it dropped.
+fn report_lost(
+    tx: &tokio::sync::mpsc::UnboundedSender<PanelMsg>,
+    side: crate::file_panels::Side,
+    conn: &PanelConn,
+    error: Option<&String>,
+) {
+    let Some(error) = error else { return };
+    if filar_transport::is_connection_lost(&CoreError::Other(error.clone())) {
+        warn!(error = %error, "file panel source lost its connection");
+        let _ = tx.send(PanelMsg::Lost {
+            side,
+            conn: conn.clone(),
+        });
+    }
+}
+
+/// Save an edited file, unless the connection or a running copy makes that
+/// wrong. `copies`: folders and names being written on the same host.
+async fn save_edited(
+    conn: &PanelConn,
+    path: &str,
+    job: &crate::file_editor::SaveJob,
+    copies: &[(String, Vec<String>)],
+) -> std::result::Result<filar_transport::ReplaceOutcome, filar_transport::ReplaceError> {
+    let refused = |error: String| filar_transport::ReplaceError {
+        error,
+        leftovers: Vec::new(),
+        cancelled: false,
+    };
+    if conn.read_only {
+        return Err(refused("the host is read-only".into()));
+    }
+    if conn.identity != job.host {
+        return Err(refused(format!(
+            "the panel is connected to {} now, the file is from {}",
+            conn.identity, job.host
+        )));
+    }
+    // A copy and a save of one file would share its `.filar-part`.
+    if !copies.is_empty() {
+        let style = conn.ft.path_style();
+        let fail = |e: CoreError| refused(e.to_string());
+        let real = conn.ft.canonicalize(path).await.map_err(fail)?;
+        for (dir, names) in copies {
+            let dir = conn.ft.canonicalize(dir).await.map_err(fail)?;
+            if names
+                .iter()
+                .any(|n| crate::file_panels::is_within(style, &real, &style.join(&dir, n)))
+            {
+                return Err(refused(
+                    "a copy is writing this file now — save when it ends".into(),
+                ));
+            }
+        }
+    }
+    filar_transport::replace_content(
+        &*conn.ft,
+        filar_transport::Replacement {
+            path,
+            original: &job.original.0,
+            content: &job.content.0,
+            allow_changed: job.allow_changed,
+            allow_metadata_loss: job.allow_metadata_loss,
+        },
+        &job.cancel,
+    )
+    .await
 }
 
 /// Start the panels' pending requests; close the sources of closed panels.
 fn drive_file_panels(
     app: &mut App,
     sides: &mut [Option<PanelConn>; 2],
+    copies: &HashMap<u64, CopyTask>,
     executors: &HashMap<SessionId, ExecutorEntry>,
     ctx: &PanelCtx,
 ) {
@@ -2283,8 +2385,76 @@ fn drive_file_panels(
                     // is dropped by its number.
                     let result =
                         crate::file_viewer::read_document(&*conn.ft, &path, &progress, &cancel).await;
+                    report_lost(&tx, side, &conn, result.as_ref().err());
                     let _ = tx.send(PanelMsg::Event(PanelEvent::ViewLoaded { generation, result }));
                     // The panel may have let go of the source meanwhile.
+                    conn.close();
+                });
+            }
+            PanelRequest::Edit {
+                side,
+                path,
+                generation,
+                cancel,
+            } => {
+                use crate::file_editor::{check_editable, FileBytes, EDIT_LIMIT};
+                use crate::file_panels::PanelEvent;
+                let tx = ctx.tx.clone();
+                let Some(conn) = sides[side_index(side)].clone() else {
+                    let _ = tx.send(PanelMsg::Event(PanelEvent::EditLoaded {
+                        generation,
+                        host: String::new(),
+                        result: Err("the panel lost its connection — refresh it (r)".into()),
+                    }));
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let read =
+                        crate::file_viewer::read_limited(&*conn.ft, &path, EDIT_LIMIT, &|_, _| {}, &cancel)
+                            .await;
+                    let result = read.and_then(|(bytes, _, truncated)| {
+                        check_editable(&bytes, truncated).map(|()| FileBytes(bytes.into()))
+                    });
+                    report_lost(&tx, side, &conn, result.as_ref().err());
+                    let _ = tx.send(PanelMsg::Event(PanelEvent::EditLoaded {
+                        generation,
+                        host: conn.identity.clone(),
+                        result,
+                    }));
+                    conn.close();
+                });
+            }
+            PanelRequest::Save {
+                side,
+                path,
+                generation,
+                job,
+            } => {
+                use crate::file_panels::PanelEvent;
+                let tx = ctx.tx.clone();
+                let Some(conn) = sides[side_index(side)].clone() else {
+                    let _ = tx.send(PanelMsg::Event(PanelEvent::Saved {
+                        generation,
+                        result: Err(filar_transport::ReplaceError {
+                            error: "no connection yet — try again in a moment".into(),
+                            leftovers: Vec::new(),
+                            cancelled: false,
+                        }),
+                    }));
+                    // A source that failed to open is opened again.
+                    fp.reopen_if_failed(side);
+                    continue;
+                };
+                let writing: Vec<_> = copies
+                    .values()
+                    .filter(|c| c.writes.0 == conn.identity)
+                    .map(|c| (c.writes.1.clone(), c.writes.2.clone()))
+                    .collect();
+                tokio::spawn(async move {
+                    let result = save_edited(&conn, &path, &job, &writing).await;
+                    let error = result.as_ref().err().map(|e| e.error.clone());
+                    let _ = tx.send(PanelMsg::Event(PanelEvent::Saved { generation, result }));
+                    report_lost(&tx, side, &conn, error.as_ref());
                     conn.close();
                 });
             }
@@ -2294,21 +2464,18 @@ fn drive_file_panels(
                 generation,
             } => match &sides[side_index(side)] {
                 Some(conn) => {
-                    let ft = conn.ft.clone();
+                    let conn = conn.clone();
                     let tx = ctx.tx.clone();
                     tokio::spawn(async move {
-                        let result = ft.list_dir(&path).await;
-                        if let Err(e) = &result {
-                            if filar_transport::is_connection_lost(e) {
-                                warn!(error = %e, "file panel source lost its connection");
-                            }
-                        }
+                        let result = conn.ft.list_dir(&path).await;
+                        report_lost(&tx, side, &conn, result.as_ref().err().map(|e| e.to_string()).as_ref());
                         let _ = tx.send(PanelMsg::Event(crate::file_panels::PanelEvent::Listed {
                             side,
                             generation,
                             path,
                             result: result.map_err(|e| e.to_string()),
                         }));
+                        conn.close();
                     });
                 }
                 // The source went away (closed, or never opened): open it
@@ -2369,11 +2536,17 @@ fn drive_copies(
                     continue;
                 };
                 let cancel = CancellationToken::new();
+                let names = plan
+                    .sources
+                    .iter()
+                    .map(|s| from.ft.path_style().file_name(&s.path))
+                    .collect();
                 copies.insert(
                     id,
                     CopyTask {
                         cancel: cancel.clone(),
                         reply: None,
+                        writes: (to.identity.clone(), plan.dst_dir.clone(), names),
                     },
                 );
                 let tx = ctx.tx.clone();
@@ -2462,6 +2635,7 @@ fn spawn_panel_open(
         };
         let ft = conn.ft.clone();
         let style = ft.path_style();
+        let prod = conn.prod;
         let _ = tx.send(PanelMsg::Ready {
             side,
             generation,
@@ -2473,6 +2647,7 @@ fn spawn_panel_open(
             label,
             style,
             read_only,
+            prod,
         }));
         // The wanted directory, else home when it is gone or unreadable.
         let mut listed = None;
@@ -2531,6 +2706,8 @@ async fn open_panel_source(
                     ft: Arc::new(filar_transport::LocalFileTransfer::new()),
                     sftp: None,
                     read_only: false,
+                    prod: false,
+                    identity: "local".into(),
                 },
                 label: "local".into(),
                 read_only: false,
@@ -2540,24 +2717,33 @@ async fn open_panel_source(
             let target = target.read().await.clone();
             let exec = exec.read().await.clone();
             match (exec, target) {
-                (Some(exec), Some(t)) => {
-                    return match exec.open_sftp().await {
-                        Ok(sftp) => ready_sftp(sftp, &t, host_groups),
-                        Err(e) => PanelOpened::Failed(e.to_string()),
-                    };
-                }
-                // Known host, but not its executor (e.g. a restored tab):
-                // a connection of the panel's own.
-                (None, Some(t)) => match fill_saved_secret(t, chain).await {
-                    Ok(SavedSecret::Ready(t)) => t,
-                    Ok(SavedSecret::Missing(t)) => {
-                        return PanelOpened::NeedSecret {
-                            target: t,
-                            retry: false,
+                (exec, Some(t)) => {
+                    if let Some(exec) = exec {
+                        match exec.open_sftp().await {
+                            Ok(sftp) => return ready_sftp(sftp, &t, host_groups),
+                            // A dropped tab connects again only with its next
+                            // command, and sshd may allow no more channels:
+                            // the panel does not depend on either (#825). If
+                            // the host is the problem, the connection below
+                            // says so.
+                            Err(e) => {
+                                debug!(error = %e, "no SFTP on the tab's connection, opening the panel's own");
+                            }
                         }
                     }
-                    Err(e) => return PanelOpened::Failed(e.to_string()),
-                },
+                    // Known host without a live executor (also a restored
+                    // tab): a connection of the panel's own.
+                    match fill_saved_secret(t, chain).await {
+                        Ok(SavedSecret::Ready(t)) => t,
+                        Ok(SavedSecret::Missing(t)) => {
+                            return PanelOpened::NeedSecret {
+                                target: t,
+                                retry: false,
+                            }
+                        }
+                        Err(e) => return PanelOpened::Failed(e.to_string()),
+                    }
+                }
                 _ => return PanelOpened::Failed("this tab is not on an SSH host".into()),
             }
         }
@@ -2611,6 +2797,8 @@ fn ready_sftp(
             ft: sftp.clone(),
             sftp: Some(sftp),
             read_only,
+            prod: target.tags.iter().any(|t| t.eq_ignore_ascii_case("prod")),
+            identity: format!("{}@{}:{}", target.user, target.host, target.port),
         },
         label: target.name.clone(),
         read_only,
@@ -3367,7 +3555,7 @@ async fn run_app(
                 handle_panel_msg(&mut app, &mut panel_sides, &mut copy_tasks, msg);
                 // An answer can queue work (a copy refreshes its target
                 // panel): run it now, not on the next key.
-                drive_file_panels(&mut app, &mut panel_sides, &executors, &panel_ctx);
+                drive_file_panels(&mut app, &mut panel_sides, &copy_tasks, &executors, &panel_ctx);
                 drive_copies(&mut app, &panel_sides, &mut copy_tasks, &panel_ctx);
                 needs_redraw = true;
             }
@@ -3552,7 +3740,7 @@ async fn run_app(
 
                 // File panels (#535): run their requests; drop the sources
                 // once they close.
-                drive_file_panels(&mut app, &mut panel_sides, &executors, &panel_ctx);
+                drive_file_panels(&mut app, &mut panel_sides, &copy_tasks, &executors, &panel_ctx);
                 drive_copies(&mut app, &panel_sides, &mut copy_tasks, &panel_ctx);
 
                 // Handle mode toggle (Ctrl+T).
@@ -6617,6 +6805,63 @@ async fn load_path_picker_dir(
 
 #[cfg(test)]
 mod compaction_tests;
+
+#[cfg(test)]
+mod save_edited_tests {
+    use super::*;
+    use crate::file_editor::{FileBytes, SaveJob};
+
+    fn conn(identity: &str) -> PanelConn {
+        PanelConn {
+            ft: Arc::new(filar_transport::LocalFileTransfer::new()),
+            sftp: None,
+            read_only: false,
+            prod: false,
+            identity: identity.into(),
+        }
+    }
+
+    fn job() -> SaveJob {
+        SaveJob {
+            original: FileBytes(b"old".as_slice().into()),
+            content: FileBytes(b"new".as_slice().into()),
+            host: "root@a:22".into(),
+            allow_changed: false,
+            allow_metadata_loss: false,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    /// The same file with the same content on another host must not be
+    /// written, and nothing may touch a file that a copy is writing.
+    #[tokio::test]
+    async fn only_the_files_own_host_is_written_and_not_during_its_copy() {
+        let dir = std::env::temp_dir().join(format!("filar-save-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let file = dir.join("sub").join("f");
+        std::fs::write(&file, "old").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let here = dir.to_string_lossy().into_owned();
+        let content = || std::fs::read_to_string(&file).unwrap();
+
+        let e = save_edited(&conn("root@b:22"), &path, &job(), &[]).await.unwrap_err();
+        assert!(e.error.contains("root@b:22") && e.error.contains("root@a:22"), "{e}");
+        let read_only = PanelConn {
+            read_only: true,
+            ..conn("root@a:22")
+        };
+        assert!(save_edited(&read_only, &path, &job(), &[]).await.is_err());
+        let copying = [(here.clone(), vec!["sub".to_string()])];
+        let e = save_edited(&conn("root@a:22"), &path, &job(), &copying).await.unwrap_err();
+        assert!(e.error.contains("a copy is writing"), "{e}");
+        assert_eq!(content(), "old");
+
+        let other = [(here, vec!["other".to_string()])];
+        assert!(save_edited(&conn("root@a:22"), &path, &job(), &other).await.is_ok());
+        assert_eq!(content(), "new");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
 
 #[cfg(test)]
 mod tests {

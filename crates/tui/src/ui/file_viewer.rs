@@ -95,7 +95,7 @@ pub(crate) fn render_file_viewer(f: &mut Frame, theme: &super::Theme, v: &mut Fi
             (
                 first_fitting(
                     &[
-                        " Up/Down PgUp/PgDn Home/End scroll  Left/Right long lines  w wrap  / search  n/N next/previous  F3/Esc close ",
+                        " Up/Down PgUp/PgDn Home/End scroll  Left/Right long lines  w wrap  / search  n/N next/previous  F4 edit  F3/Esc close ",
                         " PgUp/PgDn scroll  Left/Right  w wrap  / search  n/N next  F3/Esc close ",
                         " w wrap  / search  n/N next  Esc close ",
                         " / search  Esc ",
@@ -154,7 +154,7 @@ fn describe(v: &FileViewer, d: &Document) -> String {
 
 /// Columns `left..left + width` of a row, the match marked. A row that goes on
 /// past the edge ends with `>`.
-fn clip(
+pub(super) fn clip(
     text: &str,
     left: usize,
     width: usize,
